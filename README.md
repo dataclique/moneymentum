@@ -10,7 +10,7 @@ Moneymentum makes those exposures legible and adjustable.
 
 ## Status
 
-- **DataClique landing** at `/`: company site with product and ecosystem links.
+- **App entry** at `/` redirects to `/portfolio`.
 - **Frontend rebalancer** at `/portfolio` (working, used daily): weight-based
   positions, cross-account leverage, staged trade preview, execution against
   Hyperliquid perps.

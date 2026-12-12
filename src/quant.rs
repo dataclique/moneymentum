@@ -80,7 +80,7 @@ async fn compute(dir: &std::path::Path, settings: Settings) -> Result<Report, Fa
     let funding = funding.ok_or(BAD_DATA)?;
     tokio::task::spawn_blocking(move || {
         let now = chrono::Utc::now().timestamp_millis();
-        let mut candles = history(
+        let (mut candles, labels) = history(
             &prices,
             "ticker",
             "close",
@@ -94,7 +94,7 @@ async fn compute(dir: &std::path::Path, settings: Settings) -> Result<Report, Fa
             .max()
             .ok_or(BAD_DATA)?
             + step;
-        let rates = history(
+        let (rates, _) = history(
             &funding,
             "symbol",
             "funding_rate",
@@ -105,13 +105,14 @@ async fn compute(dir: &std::path::Path, settings: Settings) -> Result<Report, Fa
         let series = |symbol: &str, price: &Series| {
             returns(price, rates.get(symbol)?, step, cutoff, settings.beta)
         };
-        let reference = candles.remove(&settings.benchmark).ok_or(SHORT)?;
-        let index = series(&settings.benchmark, &reference).ok_or(SHORT)?;
+        let benchmark = settings.benchmark.to_ascii_uppercase();
+        let reference = candles.remove(&benchmark).ok_or(SHORT)?;
+        let index = series(&benchmark, &reference).ok_or(SHORT)?;
         let mut rows: Vec<_> = candles
             .iter()
             .filter_map(|(name, price)| {
                 let values = series(name, price)?;
-                score(name, &values, &index, &settings)
+                score(&labels.get(name)?.1, &values, &index, &settings)
             })
             .collect();
         if rows.len() < 2 {
@@ -142,6 +143,8 @@ fn stamp_ms(stamp: &str) -> Result<i64, Failure> {
         .map_err(|_| BAD_DATA)
 }
 
+type Labels = BTreeMap<String, (i64, String)>;
+
 fn history(
     df: &polars::prelude::DataFrame,
     key: &str,
@@ -149,7 +152,7 @@ fn history(
     step: i64,
     end: i64,
     window: i64,
-) -> Result<History, Failure> {
+) -> Result<(History, Labels), Failure> {
     use polars::prelude::DataType;
     let strings = |name: &str| {
         df.column(name)
@@ -168,12 +171,20 @@ fn history(
         .map_err(|_| BAD_DATA)?;
     let values = values.f64().map_err(|_| BAD_DATA)?;
     let mut out = History::new();
+    let mut labels = Labels::new();
+    let native = |name: &str, v: f64| !name.contains([':', '-']) && v.is_finite();
     // Limit the maps to the requested window even when archives span years.
     let start = if key == "ticker" {
         let latest = times
             .into_iter()
-            .flatten()
-            .filter_map(|t| stamp_ms(t).ok())
+            .zip(symbols)
+            .zip(values)
+            .filter_map(|((t, s), v)| {
+                if !native(s?, v?) {
+                    return None;
+                }
+                stamp_ms(t?).ok().map(|ms| ms.div_euclid(step) * step)
+            })
             .filter(|t| *t <= end)
             .max()
             .ok_or(BAD_DATA)?;
@@ -186,7 +197,7 @@ fn history(
             continue;
         };
         // Builder contracts use colons on the wire and hyphens in the archive.
-        if name.contains([':', '-']) || !v.is_finite() {
+        if !native(name, v) {
             continue;
         }
         let raw = stamp_ms(stamp)?;
@@ -194,7 +205,12 @@ fn history(
         if t < start || t > end {
             continue;
         }
-        let slot = out.entry(name.to_owned()).or_default().entry(t);
+        let canonical = name.to_ascii_uppercase();
+        // Use the latest candle spelling on screen, independent of funding casing.
+        if key == "ticker" && labels.get(&canonical).is_none_or(|(latest, _)| t > *latest) {
+            labels.insert(canonical.clone(), (t, name.to_owned()));
+        }
+        let slot = out.entry(canonical).or_default().entry(t);
         slot.and_modify(|old| {
             if old.to_bits() != v.to_bits() {
                 *old = f64::NAN;
@@ -202,7 +218,7 @@ fn history(
         })
         .or_insert(v);
     }
-    Ok(out)
+    Ok((out, labels))
 }
 
 fn returns(prices: &Series, rates: &Series, step: i64, end: i64, count: u32) -> Option<Vec<f64>> {
@@ -323,6 +339,10 @@ mod tests {
                 }
             }
         }
+        // A later builder bar must not push the first native close out of the sample.
+        candles.push_str("2026-01-01T05:00:00.000Z,xyz-NVDA,99.0\n");
+        candles = candles.replace("00:00:00.000Z,A,", "00:00:00.000Z,a,");
+        funding = funding.replace(",B,", ",b,");
         std::fs::write(dir.path().join("ohlcv_1h.csv"), candles).unwrap();
         std::fs::write(dir.path().join("funding_rate1h.csv"), funding).unwrap();
         let report = compute(

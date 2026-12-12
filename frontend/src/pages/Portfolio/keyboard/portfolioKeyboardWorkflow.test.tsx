@@ -71,7 +71,9 @@ const [leverages, setLeverages] = createSignal<Record<string, number>>({
 const [crossAccountLeverage, setCrossAccountLeverage] = createSignal(1)
 const [closing, setClosing] = createSignal<Record<string, boolean>>({})
 
+let quantActive = false
 const buildActions = (): PortfolioKeyboardActions => ({
+  isQuantActive: () => quantActive,
   activatePanel: panelId => {
     activatePanel(panelId)
   },
@@ -181,6 +183,7 @@ const Harness = (props: { children?: JSX.Element }) => (
 
 describe("portfolio keyboard workflow", () => {
   beforeEach(() => {
+    quantActive = false
     vi.clearAllMocks()
     setPinDialogOpen(false)
     setConnectionState("ready")
@@ -278,6 +281,25 @@ describe("portfolio keyboard workflow", () => {
     expect(screen.getByTestId("focused-panel").textContent).toBe("portfolio")
   })
 
+  it("does not edit positions from Quant Picks and allows keyboard navigation back", () => {
+    render(() => (
+      <Harness>
+        <section class="quant">
+          <summary tabIndex={0}>Quant results</summary>
+        </section>
+      </Harness>
+    ))
+    fireEvent.keyDown(window, { key: "j" })
+    quantActive = true
+    const target = screen.getByText("Quant results")
+    target.focus()
+    fireEvent.keyDown(target, { key: "d" })
+    fireEvent.keyDown(window, { key: "t" })
+    expect(onRemove).not.toHaveBeenCalled()
+    expect(onSideChange).not.toHaveBeenCalled()
+    fireEvent.keyDown(window, { key: "1" })
+    expect(activatePanel).toHaveBeenCalledWith("portfolio")
+  })
   it("toggles side with t and delete with d", () => {
     render(() => <Harness />)
     fireEvent.keyDown(window, { key: "j" })

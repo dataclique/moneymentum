@@ -28,6 +28,7 @@ import {
 } from "./portfolioCellFocus"
 
 export interface PortfolioKeyboardActions {
+  isQuantActive: () => boolean
   activatePanel: (panelId: KeyboardPanelId) => void
   getPortfolioSymbols: () => string[]
   getAllSymbolSymbols: () => readonly string[]
@@ -87,8 +88,8 @@ export const usePortfolioKeyboardContext =
 
 /** Returns undefined when rendered outside the provider (e.g. isolated panel tests). */
 export const tryUsePortfolioKeyboardContext = ():
-  | PortfolioKeyboardContextValue
-  | undefined => useContext(PortfolioKeyboardContext)
+  PortfolioKeyboardContextValue | undefined =>
+  useContext(PortfolioKeyboardContext)
 
 const moveIndex = (
   current: number | null,
@@ -276,6 +277,23 @@ export const PortfolioKeyboardProvider = (props: {
     const selectedIndex = selected === null ? -1 : symbols.indexOf(selected)
     const hasValidSelection =
       selectedIndex >= 0 && selectedIndex < symbols.length
+    // A read-only panel has no local shortcuts. Allow explicit panel navigation only.
+    if (props.actions.isQuantActive()) {
+      const panel = panelIdForDigitKey(event.key)
+      if (
+        panel &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !isEditableKeyboardTarget(event.target) &&
+        !props.actions.isPinDialogOpen()
+      ) {
+        event.preventDefault()
+        props.actions.activatePanel(panel)
+        onPanelActivated(panel)
+      }
+      return
+    }
     const leverageOpen = leverageEditorSymbol() !== null
 
     if (leverageOpen) {
@@ -470,6 +488,23 @@ export const PortfolioKeyboardProvider = (props: {
   }
 
   const handleKeyDown = (event: KeyboardEvent) => {
+    // A read-only panel has no local shortcuts. Allow explicit panel navigation only.
+    if (props.actions.isQuantActive()) {
+      const panel = panelIdForDigitKey(event.key)
+      if (
+        panel &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !isEditableKeyboardTarget(event.target) &&
+        !props.actions.isPinDialogOpen()
+      ) {
+        event.preventDefault()
+        props.actions.activatePanel(panel)
+        onPanelActivated(panel)
+      }
+      return
+    }
     const leverageOpen = leverageEditorSymbol() !== null
     const isPinField =
       event.target instanceof HTMLElement &&

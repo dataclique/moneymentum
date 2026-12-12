@@ -1110,6 +1110,7 @@ const PortfolioPage = () => {
   })
 
   const keyboardActions = (): PortfolioKeyboardActions => ({
+    isQuantActive: () => dockviewApi()?.activePanel?.id === "quant",
     activatePanel: (panelId: KeyboardPanelId) => {
       dockviewApi()?.getPanel(panelId)?.api.setActive()
     },

@@ -889,6 +889,9 @@ export const usePortfolioState = () => {
           symbol,
           side,
           notional,
+          contracts: 0,
+          markPrice: 0,
+          entryPrice: 0,
         })
       })
       return
@@ -903,6 +906,9 @@ export const usePortfolioState = () => {
         symbol,
         side,
         notional,
+        contracts: 0,
+        markPrice: 0,
+        entryPrice: 0,
       })
 
       setTargetTotalNotional(prev => prev + notional)
@@ -1079,6 +1085,23 @@ export const usePortfolioState = () => {
     }
 
     if (deriveActions.length > 0) {
+      // Derive reductions are reduce-only. A single order cannot cross zero.
+      // Reject the entire plan before the Hyperliquid leg can execute.
+      for (const action of deriveActions) {
+        const current = currentPortfolio[action.symbol]
+        const target = targetPortfolio[action.symbol]
+        if (
+          action.kind === "rebalance" &&
+          current !== undefined &&
+          target !== undefined &&
+          current.side !== target.side
+        ) {
+          toast.error(
+            `Close ${action.symbol} on Derive and refresh before opening the opposite side.`,
+          )
+          return
+        }
+      }
       const credentials = deriveSession()
       if (credentials === null) {
         toast.error("Unlock Derive before rebalancing Derive positions")

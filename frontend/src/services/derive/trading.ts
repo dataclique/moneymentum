@@ -768,10 +768,11 @@ export class DeriveTradingClient {
           return [apiOrderToCcxtOrder(order, unifiedSymbol)]
         }),
       ),
-      Effect.mapError((cause): TradingExchangeFailure =>
-        cause instanceof DeriveSubaccountMissing
-          ? cause
-          : new ExchangeRequestError({ cause }),
+      Effect.mapError(
+        (cause): TradingExchangeFailure =>
+          cause instanceof DeriveSubaccountMissing
+            ? cause
+            : new ExchangeRequestError({ cause }),
       ),
     )
   }

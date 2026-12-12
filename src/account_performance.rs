@@ -253,9 +253,8 @@ pub(crate) async fn load_wallet_performance(
 
 /// Parse Hyperliquid `portfolio` info payload into equity points.
 ///
-/// Unions every window (`day`, `week`, `month`, `allTime`, perp variants) so
-/// dense short-horizon samples are kept instead of discarding them for
-/// `allTime` alone.
+/// Combine short and long whole-account windows. Perp-only marks represent
+/// a different portfolio even when they share a timestamp.
 pub(crate) fn equity_points_from_hyperliquid_portfolio(
     payload: &serde_json::Value,
 ) -> Result<Vec<EquityPoint>, AccountPerformanceError> {
@@ -269,9 +268,12 @@ pub(crate) fn equity_points_from_hyperliquid_portfolio(
         let pair = entry
             .as_array()
             .ok_or(AccountPerformanceError::MissingAccountValueHistory)?;
-        let [_, history_value] = pair.as_slice() else {
+        let [window, history_value] = pair.as_slice() else {
             return Err(AccountPerformanceError::MissingAccountValueHistory);
         };
+        if !matches!(window.as_str(), Some("day" | "week" | "month" | "allTime")) {
+            continue;
+        }
         let Some(history) = history_value
             .get("accountValueHistory")
             .and_then(serde_json::Value::as_array)
@@ -527,11 +529,13 @@ mod tests {
     }
 
     #[test]
-    fn equity_points_union_all_portfolio_windows() {
+    fn equity_points_union_only_whole_account_windows() {
         let payload = serde_json::json!([
             ["day", {"accountValueHistory": [[10, "1.0"]]}],
             ["allTime", {"accountValueHistory": [[1, "2.5"], [2, "3.0"]]}],
-            ["week", {"accountValueHistory": [[5, "9.0"]]}]
+            ["week", {"accountValueHistory": [[5, "9.0"]]}],
+            ["perpDay", {"accountValueHistory": [[10, "0.1"]]}],
+            ["perpAllTime", {"accountValueHistory": [[3, "0.2"], [1, "0.1"]]}]
         ]);
         let points = equity_points_from_hyperliquid_portfolio(&payload).unwrap();
         assert_eq!(points.len(), 4);
@@ -542,6 +546,17 @@ mod tests {
         assert_eq!(points[2].value_usd, Decimal::from_str("9.0").unwrap());
         assert_eq!(points[3].timestamp_ms, 10);
         assert_eq!(points[3].value_usd, Decimal::from_str("1.0").unwrap());
+    }
+
+    #[test]
+    fn perp_only_history_cannot_replace_account_equity() {
+        let payload = serde_json::json!([
+            ["perpAllTime", {"accountValueHistory": [[1, "1.0"]]}]
+        ]);
+        assert!(matches!(
+            equity_points_from_hyperliquid_portfolio(&payload),
+            Err(AccountPerformanceError::MissingAccountValueHistory)
+        ));
     }
 
     #[test]

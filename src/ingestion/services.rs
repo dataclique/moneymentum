@@ -6,6 +6,7 @@ use crate::market_catalog::MarketCatalog;
 use crate::market_enablement::MarketEnablement;
 
 pub(crate) struct IngestionServices {
+    pub(crate) full_history: bool,
     pub(crate) hyperliquid: Arc<dyn Hyperliquid>,
     pub(crate) data_dir: PathBuf,
     pub(crate) max_concurrent_requests: usize,

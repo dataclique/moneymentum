@@ -131,7 +131,7 @@ pub(crate) async fn refresh_markets(
     catalog: &Store<MarketCatalog>,
     catalog_projection: &Projection<MarketCatalog>,
     enablement_projection: &Projection<MarketEnablement>,
-) -> Result<Vec<Market>, RefreshError> {
+) -> Result<(Vec<Market>, Option<HyperliquidError>), RefreshError> {
     let fetched = client.fetch_market_metadata().await?;
     let observed: Vec<CatalogMarket> = fetched
         .iter()
@@ -161,7 +161,13 @@ pub(crate) async fn refresh_markets(
         .map(|(id, _): (MarketId, MarketEnablement)| id.into_symbol())
         .collect();
 
-    let builders = client.fetch_builder_markets().await?;
+    let (builders, failure) = match client.fetch_builder_markets().await {
+        Ok(markets) => (markets, None),
+        Err(error) => {
+            tracing::warn!(%error,"builder discovery failed, continuing native ingestion");
+            (Vec::new(), Some(error))
+        }
+    };
     let tradable: Vec<Market> = fetched
         .iter()
         .map(|market| market.symbol.clone())
@@ -178,7 +184,7 @@ pub(crate) async fn refresh_markets(
         observed_at = ?observed_at,
         "markets metadata refreshed"
     );
-    Ok(tradable)
+    Ok((tradable, failure))
 }
 
 /// The tradable markets of a venue: catalog listings minus operator disables.
@@ -346,9 +352,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let history = refresh_markets(&client, &catalog, &projection, &flags)
+        let (history, failure) = refresh_markets(&client, &catalog, &projection, &flags)
             .await
             .unwrap();
+        assert!(failure.is_none());
         assert_eq!(symbols(&history), vec!["BTC", "io:NVDA"]);
         let native = projection
             .load(&VenueRef::Hyperliquid)
@@ -372,7 +379,7 @@ mod tests {
             ],
         };
 
-        let tradable = refresh_markets(
+        let (tradable, _) = refresh_markets(
             &client,
             &catalog,
             &catalog_projection,
@@ -398,7 +405,7 @@ mod tests {
             metadata: vec![metadata("BTC", 50, 0), metadata("ETH", 25, 1)],
         };
 
-        let tradable = refresh_markets(
+        let (tradable, _) = refresh_markets(
             &client,
             &catalog,
             &catalog_projection,
@@ -421,7 +428,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tradable = refresh_markets(
+        let (tradable, _) = refresh_markets(
             &client,
             &catalog,
             &catalog_projection,
@@ -446,7 +453,7 @@ mod tests {
             ],
         };
 
-        let tradable = refresh_markets(
+        let (tradable, _) = refresh_markets(
             &client,
             &catalog,
             &catalog_projection,

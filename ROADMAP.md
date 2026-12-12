@@ -190,6 +190,9 @@ dependent product experience is finished.
 - [x] Collect separate histories for Hyperliquid builder contracts --
       [#526](https://github.com/dataclique/moneymentum/issues/526) /
       [PR #525](https://github.com/dataclique/moneymentum/pull/525).
+- [x] Resume scheduled candle and funding history per market, preserving manual
+      backfills -- [#452](https://github.com/dataclique/moneymentum/issues/452)
+      / [PR #525](https://github.com/dataclique/moneymentum/pull/525).
 - [x] Replace ingestion's singleton state with a run ledger --
       [#339](https://github.com/dataclique/moneymentum/issues/339).
 - [x] Consolidate Rust factor analytics and the HTTP foundation --

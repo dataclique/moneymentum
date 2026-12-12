@@ -207,15 +207,17 @@ impl Job for IngestionJob {
             return Ok(());
         }
 
-        let candle_ingester = CandleIngester::new(
+        let mut candle_ingester = CandleIngester::new(
             Arc::clone(&services.hyperliquid),
             services.max_concurrent_requests,
         );
-        let funding_ingester = FundingRateIngester::new(
+        let mut funding_ingester = FundingRateIngester::new(
             Arc::clone(&services.hyperliquid),
             services.max_concurrent_requests,
         );
 
+        candle_ingester.full_history = services.full_history;
+        funding_ingester.full_history = services.full_history;
         match ingest_work(self.work, &candle_ingester, &funding_ingester, services).await {
             Ok((last_record, batch_outcome)) => {
                 self.record_ingestion_success(store, last_record, batch_outcome)
@@ -236,7 +238,7 @@ async fn ingest_work(
     funding_ingester: &FundingRateIngester<dyn Hyperliquid>,
     services: &IngestionServices,
 ) -> Result<(DateTime<Utc>, IngestBatchOutcome), RefreshError> {
-    let markets = crate::market_metadata::refresh_markets(
+    let (markets, discovery_failure) = crate::market_metadata::refresh_markets(
         services.hyperliquid.as_ref(),
         &services.market_catalog,
         &services.market_catalog_projection,
@@ -257,6 +259,9 @@ async fn ingest_work(
         }
     };
 
+    if let Some(error) = discovery_failure {
+        return Err(error.into());
+    }
     Ok((Utc::now(), batch_outcome))
 }
 

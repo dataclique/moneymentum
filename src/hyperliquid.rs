@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use backon::{ExponentialBuilder, Retryable};
-use chrono::{DateTime, Duration, Utc};
-use futures::stream::{self, StreamExt, TryStreamExt};
+use chrono::{DateTime, Utc};
+use futures::stream::{self, StreamExt};
 use hyperliquid_rust_sdk::InfoClient;
 use thiserror::Error;
 use tracing::{debug, info, instrument};
@@ -398,6 +398,69 @@ impl Hyperliquid for HyperliquidClient {
     }
 }
 
+/// Resume each instrument from its own archive, replaying one bar before the
+/// last observation to replace incomplete candles. CLI backfills pass no cache.
+async fn market_starts(
+    markets: &[Market],
+    existing: Option<&polars::prelude::DataFrame>,
+    key: &'static str,
+    interval: Timeframe,
+    now: DateTime<Utc>,
+) -> Result<Vec<(Market, DateTime<Utc>)>, HyperliquidError> {
+    let floor =
+        (now - interval.window_duration(MAX_HISTORY_ENTRIES)).max(DateTime::<Utc>::UNIX_EPOCH);
+    let mut latest = std::collections::BTreeMap::new();
+    if let Some(df) = existing {
+        use polars::prelude::{IntoLazy, col};
+        let frame = df.clone();
+        let checkpoints = tokio::task::spawn_blocking(move || {
+            frame
+                .lazy()
+                .group_by([col(key)])
+                .agg([col("timestamp").max()])
+                .collect()
+        })
+        .await
+        .map_err(DataFrameError::from)??;
+        let symbols = checkpoints.column(key)?.str()?;
+        let times = checkpoints.column("timestamp")?.str()?;
+        for (symbol, stamp) in symbols.into_iter().zip(times) {
+            if let (Some(name), Some(raw)) = (symbol, stamp)
+                && let Ok(t) = raw.parse::<DateTime<Utc>>()
+                && t <= now
+            {
+                let entry = latest.entry(name.to_ascii_uppercase()).or_insert(floor);
+                *entry = (*entry).max(t - interval.window_duration(1));
+            }
+        }
+    }
+    Ok(markets
+        .iter()
+        .map(|market| {
+            let name = finance::archive_base_ticker(market.as_str())
+                .as_str()
+                .to_ascii_uppercase();
+            (market.clone(), latest.get(&name).copied().unwrap_or(floor))
+        })
+        .collect())
+}
+
+fn collect_batches<T>(
+    batches: Vec<Result<Vec<T>, HyperliquidError>>,
+) -> (Vec<T>, Option<HyperliquidError>) {
+    let mut rows = Vec::new();
+    let mut failure = None;
+    for batch in batches {
+        match batch {
+            Ok(data) => rows.extend(data),
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    (rows, failure)
+}
+
 /// Fetches and persists OHLCV candle data for all markets.
 ///
 /// Performs incremental ingestion: reads existing data, fetches only new
@@ -406,6 +469,7 @@ impl Hyperliquid for HyperliquidClient {
 pub(crate) struct CandleIngester<H: ?Sized> {
     client: Arc<H>,
     max_concurrent_requests: usize,
+    pub(crate) full_history: bool,
 }
 
 impl<H: ?Sized + Hyperliquid> CandleIngester<H> {
@@ -413,6 +477,7 @@ impl<H: ?Sized + Hyperliquid> CandleIngester<H> {
         Self {
             client,
             max_concurrent_requests,
+            full_history: false,
         }
     }
 
@@ -432,27 +497,20 @@ impl<H: ?Sized + Hyperliquid> CandleIngester<H> {
             "starting candle ingestion"
         );
 
-        // Hyperliquid candleSnapshot returns at most 5000 candles per request
-        // for any interval ([docs](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#candle-snapshot)).
-        // To always fetch the maximum available history per symbol, we ignore
-        // existing data for the start time and request a 5000-candle window
-        // ending at "now". Any overlap with existing data is handled by
-        // merge_and_deduplicate. Weekly windows of 5000 bars predate the Unix
-        // epoch, and the candle API takes startTime as u64 ms, so clamp there.
-        let start_for_all_markets = (Utc::now() - timeframe.window_duration(MAX_HISTORY_ENTRIES))
-            .max(DateTime::<Utc>::UNIX_EPOCH);
-
-        let market_starts: Vec<(Market, DateTime<Utc>)> = markets
-            .iter()
-            .map(|market| (market.clone(), start_for_all_markets))
-            .collect();
-
-        let candle_batches: Vec<Vec<Candle>> = stream::iter(market_starts)
+        let market_starts = market_starts(
+            markets,
+            existing.as_ref().filter(|_| !self.full_history),
+            "ticker",
+            timeframe,
+            Utc::now(),
+        )
+        .await?;
+        let candle_batches = stream::iter(market_starts)
             .map(|(market, start)| {
                 let client = Arc::clone(&self.client);
                 async move {
                     debug!(market = market.as_str(), "fetching candles");
-                    let candles = client.fetch_candles(&market, timeframe, start).await?;
+                    let candles = client.fetch_candles(&market, timeframe, start).await.inspect_err(|error|tracing::warn!(market=market.as_str(),%error,"candle fetch failed"))?;
                     debug!(
                         market = market.as_str(),
                         count = candles.len(),
@@ -462,11 +520,13 @@ impl<H: ?Sized + Hyperliquid> CandleIngester<H> {
                 }
             })
             .buffer_unordered(self.max_concurrent_requests)
-            .try_collect()
-            .await?;
-
-        let all_candles: Vec<Candle> = candle_batches.into_iter().flatten().collect();
+            .collect::<Vec<_>>()
+            .await;
+        let (all_candles, failure) = collect_batches(candle_batches);
         if all_candles.is_empty() {
+            if let Some(error) = failure {
+                return Err(error);
+            }
             if markets.is_empty() {
                 info!("no markets to ingest; candle dataset unchanged");
                 return Ok(IngestBatchOutcome::Unchanged);
@@ -494,6 +554,10 @@ impl<H: ?Sized + Hyperliquid> CandleIngester<H> {
             "ingestion complete"
         );
 
+        // Publish healthy markets atomically but mark the partial run failed.
+        if let Some(error) = failure {
+            return Err(error);
+        }
         Ok(IngestBatchOutcome::Written {
             fetched_rows: candle_count,
         })
@@ -506,6 +570,7 @@ impl<H: ?Sized + Hyperliquid> CandleIngester<H> {
 pub(crate) struct FundingRateIngester<H: ?Sized> {
     client: Arc<H>,
     max_concurrent_requests: usize,
+    pub(crate) full_history: bool,
 }
 
 impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
@@ -513,6 +578,7 @@ impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
         Self {
             client,
             max_concurrent_requests,
+            full_history: false,
         }
     }
 
@@ -526,25 +592,20 @@ impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
         let existing = dataframe::read_csv(path.clone()).await?;
 
         info!(markets = markets.len(), "starting funding rate ingestion");
-        // Funding history endpoint returns a bounded window of historical
-        // funding rates. To always fetch the maximum available history per
-        // market, we ignore existing data for the start time and request a
-        // fixed window ending at "now". Any overlap with existing data is
-        // handled by merge_and_deduplicate.
-        let window = Duration::hours(MAX_HISTORY_ENTRIES);
-        let start_for_all_markets = Utc::now() - window;
-
-        let market_starts: Vec<(Market, DateTime<Utc>)> = markets
-            .iter()
-            .map(|market| (market.clone(), start_for_all_markets))
-            .collect();
-
-        let rate_batches: Vec<Vec<FundingRate>> = stream::iter(market_starts)
+        let market_starts = market_starts(
+            markets,
+            existing.as_ref().filter(|_| !self.full_history),
+            "symbol",
+            Timeframe::OneHour,
+            Utc::now(),
+        )
+        .await?;
+        let rate_batches = stream::iter(market_starts)
             .map(|(market, start)| {
                 let client = Arc::clone(&self.client);
                 async move {
                     debug!(market = market.as_str(), "fetching funding rates");
-                    let rates = client.fetch_funding_rates(&market, start).await?;
+                    let rates = client.fetch_funding_rates(&market, start).await.inspect_err(|error|tracing::warn!(market=market.as_str(),%error,"funding fetch failed"))?;
                     debug!(
                         market = market.as_str(),
                         count = rates.len(),
@@ -554,11 +615,13 @@ impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
                 }
             })
             .buffer_unordered(self.max_concurrent_requests)
-            .try_collect()
-            .await?;
-
-        let all_rates: Vec<FundingRate> = rate_batches.into_iter().flatten().collect();
+            .collect::<Vec<_>>()
+            .await;
+        let (all_rates, failure) = collect_batches(rate_batches);
         if all_rates.is_empty() {
+            if let Some(error) = failure {
+                return Err(error);
+            }
             if markets.is_empty() {
                 info!("no markets to ingest; funding dataset unchanged");
                 return Ok(IngestBatchOutcome::Unchanged);
@@ -590,6 +653,10 @@ impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
             "funding rate ingestion complete"
         );
 
+        // Publish healthy markets atomically but mark the partial run failed.
+        if let Some(error) = failure {
+            return Err(error);
+        }
         Ok(IngestBatchOutcome::Written {
             fetched_rows: rate_count,
         })
@@ -715,21 +782,77 @@ mod tests {
 
         async fn fetch_candles(
             &self,
-            _market: &Market,
+            market: &Market,
             _timeframe: Timeframe,
             _start: DateTime<Utc>,
         ) -> Result<Vec<Candle>, HyperliquidError> {
+            if market.as_str() == "io:BAD" {
+                return Err(HyperliquidError::EmptyFetch {
+                    kind: "mock",
+                    markets: 1,
+                });
+            }
             self.fetch_candles_calls.fetch_add(1, Ordering::Relaxed);
             Ok(self.candles.clone())
         }
 
         async fn fetch_funding_rates(
             &self,
-            _market: &Market,
+            market: &Market,
             _start: DateTime<Utc>,
         ) -> Result<Vec<FundingRate>, HyperliquidError> {
+            if market.as_str() == "io:BAD" {
+                return Err(HyperliquidError::EmptyFetch {
+                    kind: "mock",
+                    markets: 1,
+                });
+            }
             self.fetch_funding_calls.fetch_add(1, Ordering::Relaxed);
             Ok(self.funding_rates.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn healthy_markets_persist_when_a_builder_fails() {
+        let dir = TempDir::new().unwrap();
+        let mock = Arc::new(MockHyperliquid::new());
+        let markets = [Market::new("io:BAD".into()), Market::new("BTC".into())];
+        assert!(
+            CandleIngester::new(mock.clone(), 2)
+                .ingest_with_markets(Timeframe::OneHour, dir.path(), &markets)
+                .await
+                .is_err()
+        );
+        assert!(
+            FundingRateIngester::new(mock, 2)
+                .ingest_with_markets(dir.path(), &markets)
+                .await
+                .is_err()
+        );
+        for file in ["ohlcv_1h.csv", "funding_rate1h.csv"] {
+            assert!(
+                std::fs::read_to_string(dir.path().join(file))
+                    .unwrap()
+                    .contains("BTC")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoints_are_per_contract_and_replay_the_previous_bar() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap();
+        let markets = ["xyz:NVDA", "io:NVDA", "BTC"].map(|s| Market::new(s.into()));
+        for key in ["ticker", "symbol"] {
+            let frame=polars::df!(key=>["xyz-NVDA","io-NVDA","XYZ-NVDA"],"timestamp"=>["2026-12-12T11:00:00.000Z","2026-12-12T06:00:00.000Z","2026-12-12T03:00:00.000Z"]).unwrap();
+            let starts = market_starts(&markets, Some(&frame), key, Timeframe::OneHour, now)
+                .await
+                .unwrap();
+            assert_eq!(starts[0].1, now - chrono::Duration::hours(2));
+            assert_eq!(starts[1].1, now - chrono::Duration::hours(7));
+            assert_eq!(
+                starts[2].1,
+                now - chrono::Duration::hours(MAX_HISTORY_ENTRIES)
+            );
         }
     }
 

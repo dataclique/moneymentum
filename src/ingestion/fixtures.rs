@@ -155,6 +155,7 @@ pub(crate) async fn test_services_with_hyperliquid(
         .unwrap();
 
     IngestionServices {
+        full_history: false,
         hyperliquid,
         data_dir: unique_test_data_dir(),
         max_concurrent_requests: 10,

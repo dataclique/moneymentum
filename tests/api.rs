@@ -29,6 +29,10 @@ async fn mount_builder_mock(server: &MockServer) {
 
 async fn mount_meta_mock(server: &MockServer) {
     mount_builder_mock(server).await;
+    mount_native_meta(server).await;
+}
+
+async fn mount_native_meta(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/info"))
         .and(body_partial_json(json!({"type": "meta"})))
@@ -280,6 +284,96 @@ async fn local_ingest_writes_candles() {
         funding_row.contains("BTC") && funding_row.contains("0.0001"),
         "funding row should carry BTC rate from the mock: {funding_row}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn builder_history_persists_distinct_same_underlying_contracts() {
+    let mock_server = MockServer::start().await;
+    mount_native_meta(&mock_server).await;
+    Mock::given(body_partial_json(json!({"type":"allPerpMetas"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"universe":[]},{"universe":[{"name":"xyz:NVDA"}]},{"universe":[{"name":"io:NVDA"}]}
+        ])))
+        .mount(&mock_server)
+        .await;
+    for (coin, price, rate) in [
+        ("BTC", "41000", "0.0001"),
+        ("xyz:NVDA", "101", "0.0002"),
+        ("io:NVDA", "102", "0.0003"),
+    ] {
+        Mock::given(body_partial_json(
+            json!({"type":"candleSnapshot","req":{"coin":coin}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "t":1_700_000_000_000_u64,"T":1_700_003_600_000_u64,"s":coin,"i":"1h",
+            "o":price,"c":price,"h":price,"l":price,"v":"5","n":1
+        }])))
+        .mount(&mock_server)
+        .await;
+        Mock::given(body_partial_json(
+            json!({"type":"fundingHistory","coin":coin}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "coin":coin,"fundingRate":rate,"premium":"0.0","time":1_700_000_000_000_u64
+        }])))
+        .mount(&mock_server)
+        .await;
+    }
+    let data_dir = TempDir::new().unwrap();
+    let database_path = data_dir.path().join("moneymentum-test.db");
+    let toml_str = format!(
+        r#"
+        port = 0
+        data_dir = '{}'
+        database_url = 'sqlite://{}?mode=rwc'
+        hyperliquid_base_url = "{}"
+        hyperliquid_testnet_base_url = "{}"
+        log_level = "debug"
+        max_concurrent_requests = 3
+        max_retries = 2
+        "#,
+        data_dir.path().display(),
+        database_path.display(),
+        mock_server.uri(),
+        mock_server.uri()
+    );
+    let config: Config = toml::from_str(&toml_str).unwrap();
+    moneymentum::run_local_ingest(config).await.unwrap();
+
+    for (file, key, metric, expected) in [
+        ("ohlcv_1h.csv", "ticker", "close", ["101", "102"]),
+        (
+            "funding_rate1h.csv",
+            "symbol",
+            "funding_rate",
+            ["0.0002", "0.0003"],
+        ),
+    ] {
+        let csv = std::fs::read_to_string(data_dir.path().join(file)).unwrap();
+        let header = csv.lines().next().unwrap();
+        let column = |name: &str| header.split(',').position(|field| field == name).unwrap();
+        let symbol = column(key);
+        let value = column(metric);
+        for (ticker, expected_value) in ["xyz-NVDA", "io-NVDA"].into_iter().zip(expected) {
+            let values = csv
+                .lines()
+                .skip(1)
+                .filter(|row| row.split(',').nth(symbol) == Some(ticker))
+                .map(|row| {
+                    row.split(',')
+                        .nth(value)
+                        .unwrap()
+                        .parse::<rust_decimal::Decimal>()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                values,
+                [expected_value.parse::<rust_decimal::Decimal>().unwrap()],
+                "{file}: {csv}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

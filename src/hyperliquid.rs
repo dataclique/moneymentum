@@ -26,15 +26,15 @@ use crate::funding::{self, FundingError, FundingRate};
 use crate::market_metadata::MarketMetadata;
 use crate::timeframe::Timeframe;
 
-/// Maximum number of data points returned by Hyperliquid's historical data endpoints.
-///
-/// Both `candleSnapshot` and `funding_history` endpoints cap results at 5000 entries.
-/// See [candleSnapshot docs](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#candle-snapshot)
-/// and [funding_history docs](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals#retrieve-historical-funding-rates).
+/// Funding history is paginated within the 5,000-hour archive window.
+const FUNDING_PAGE_SIZE: usize = 500;
+/// Candle snapshot limit and target history depth for the funding archive.
 pub(crate) const MAX_HISTORY_ENTRIES: i64 = 5000;
 
 #[derive(Debug, Error)]
 pub(crate) enum HyperliquidError {
+    #[error("funding history cursor did not advance for {0}")]
+    FundingCursor(String),
     #[error(transparent)]
     Candle(#[from] CandleError),
     #[error(transparent)]
@@ -351,21 +351,35 @@ impl Hyperliquid for HyperliquidClient {
         let start_ms = u64::try_from(start.timestamp_millis())?;
         let end_ms = u64::try_from(Utc::now().timestamp_millis())?;
 
-        let response = (|| async {
-            self.info
-                .funding_history(market.as_str().to_string(), start_ms, Some(end_ms))
-                .await
-        })
-        .retry(
-            ExponentialBuilder::default()
-                .with_jitter()
-                .with_max_times(self.max_retries),
-        )
-        .notify(|err, dur| {
-            debug!(error = %err, delay = ?dur, "retrying funding rate fetch");
-        })
-        .await?;
+        let mut cursor = start_ms;
+        let mut response = Vec::new();
+        while cursor <= end_ms {
+            let page = (|| async {
+                self.info
+                    .funding_history(market.as_str().to_string(), cursor, Some(end_ms))
+                    .await
+            })
+            .retry(
+                ExponentialBuilder::default()
+                    .with_jitter()
+                    .with_max_times(self.max_retries),
+            )
+            .notify(|err, dur| {
+                debug!(error = %err, delay = ?dur, "retrying funding rate fetch");
+            })
+            .await?;
 
+            let full = page.len() >= FUNDING_PAGE_SIZE;
+            let last = page.iter().map(|entry| entry.time).max();
+            response.extend(page);
+            if !full {
+                break;
+            }
+            cursor = last
+                .filter(|time| *time >= cursor && *time <= end_ms)
+                .and_then(|time| time.checked_add(1))
+                .ok_or_else(|| HyperliquidError::FundingCursor(market.as_str().to_owned()))?;
+        }
         let rates = response
             .into_iter()
             .filter_map(|entry| {
@@ -585,6 +599,39 @@ impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn funding_history_continues_after_a_full_page() {
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::body_partial_json};
+        let server = MockServer::start().await;
+        let url = url::Url::parse(&server.uri()).unwrap();
+        let client = HyperliquidClient::new(Some(&url), 0).await.unwrap();
+        let start = 1_700_000_000_000_i64;
+        let entry = |hour: i64| json!({"coin":"xyz:NVDA","fundingRate":"0.0001","premium":"0.0","time":start+hour*3_600_000});
+        for (cursor, range) in [(start, 0..500), (start + 499 * 3_600_000 + 1, 500..501)] {
+            Mock::given(body_partial_json(
+                json!({"type":"fundingHistory","coin":"xyz:NVDA","startTime":cursor}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(range.map(entry).collect::<Vec<_>>()),
+            )
+            .mount(&server)
+            .await;
+        }
+        let rates = client
+            .fetch_funding_rates(
+                &Market::new("xyz:NVDA".to_owned()),
+                DateTime::from_timestamp_millis(start).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rates.len(), 501);
+        assert_eq!(
+            rates[500].timestamp.timestamp_millis(),
+            start + 500 * 3_600_000
+        );
+    }
 
     #[test]
     fn builder_history_keeps_the_exchange_contract_name() -> Result<(), serde_json::Error> {

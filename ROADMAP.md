@@ -46,6 +46,9 @@ performance and missing history shown explicitly.
       duplicates and conflicts --
       [#498](https://github.com/dataclique/moneymentum/issues/498) /
       [PR #505](https://github.com/dataclique/moneymentum/pull/505).
+- [x] Show all Hyperliquid perp venues and timestamped perp equity --
+      [#537](https://github.com/dataclique/moneymentum/issues/537) /
+      [PR #538](https://github.com/dataclique/moneymentum/pull/538).
 - [ ] Make historical drawdown available to the risk view --
       [#345](https://github.com/dataclique/moneymentum/issues/345) and
       [#209](https://github.com/dataclique/moneymentum/issues/209).

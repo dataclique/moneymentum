@@ -185,7 +185,8 @@ fn history(
         let (Some(stamp), Some(name), Some(v)) = (stamp, name, v) else {
             continue;
         };
-        if name.contains(':') || !v.is_finite() {
+        // Builder contracts use colons on the wire and hyphens in the archive.
+        if name.contains([':', '-']) || !v.is_finite() {
             continue;
         }
         let raw = stamp_ms(stamp)?;
@@ -312,6 +313,7 @@ mod tests {
             ("A", 104),
             ("B", 95),
             ("xyz:X", 102),
+            ("para-10Y", 105),
             ("C", 108),
         ] {
             for (hour, price) in [100, 101, 100, 103, last].iter().enumerate() {
@@ -370,7 +372,7 @@ mod tests {
     #[test]
     fn daily_bar_charges_each_hour_once() {
         let prices = Series::from([(0, 100.), (24 * HOUR, 100.)]);
-        let funding = Series::from_iter((25..=48).map(|h| (h * HOUR, 0.001)));
+        let funding = (25..=48).map(|h| (h * HOUR, 0.001)).collect::<Series>();
         let net = returns(&prices, &funding, 24 * HOUR, 48 * HOUR, 1).unwrap();
         assert!((net.first().unwrap() + 0.024).abs() < 1e-12);
     }
@@ -395,7 +397,7 @@ mod tests {
 
     #[test]
     fn funding_hits_only_the_settlement_bar() {
-        let prices = Series::from_iter((0..=4).map(|i| (i * HOUR / 4, 100.)));
+        let prices = (0..=4).map(|i| (i * HOUR / 4, 100.)).collect::<Series>();
         let funding = Series::from([(HOUR, 0.01)]);
         assert_eq!(
             returns(&prices, &funding, HOUR / 4, 5 * HOUR / 4, 4),

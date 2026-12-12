@@ -185,58 +185,7 @@ const isDeriveZeroLiquidityMessage = (message: string): boolean =>
   message.includes('"code": 11009') ||
   message.includes("Zero liquidity for market or IOC/FOK")
 
-const amountsMatch = (left: number, right: number): boolean =>
-  Math.abs(left - right) <= Math.max(1e-8, Math.abs(right) * 1e-8)
-
-const pricesMatch = (left: number, right: number): boolean =>
-  Math.abs(left - right) <= Math.max(1e-6, Math.abs(right) * 1e-6)
-
-const orderMarketId = (order: DeriveCcxtOrder): string => {
-  const instrumentName = order.info?.instrument_name
-  return typeof instrumentName === "string" && instrumentName.length > 0
-    ? instrumentName
-    : ""
-}
-
-const orderMatchesRequest = (
-  order: DeriveCcxtOrder,
-  symbol: string,
-  request: DeriveBatchOrderRequest,
-  marketId: string,
-): boolean => {
-  const orderSymbol = typeof order.symbol === "string" ? order.symbol : ""
-  const instrumentName = orderMarketId(order)
-  const symbolMatches =
-    orderSymbol === symbol ||
-    orderSymbol === request.symbol ||
-    (marketId.length > 0 && instrumentName === marketId) ||
-    instrumentName === request.symbol
-  if (!symbolMatches) {
-    return false
-  }
-  if (
-    marketId.length > 0 &&
-    instrumentName.length > 0 &&
-    instrumentName !== marketId
-  ) {
-    return false
-  }
-  if (order.side !== request.side) {
-    return false
-  }
-  if (
-    order.amount !== undefined &&
-    !amountsMatch(order.amount, request.amount)
-  ) {
-    return false
-  }
-  if (order.price !== undefined && !pricesMatch(order.price, request.price)) {
-    return false
-  }
-  return true
-}
-
-/** Project a Derive wire order onto the CCXT shape used by watch / recovery. */
+/** Project a Derive wire order onto the CCXT shape used by watching. */
 const apiOrderToCcxtOrder = (
   order: DeriveApiOrder,
   unifiedSymbol: string,
@@ -616,13 +565,6 @@ export class DeriveTradingClient {
           ? { reduceOnly: true as const, timeInForce: "ioc" as const }
           : {}),
       }
-      const sent: DeriveBatchOrderRequest = {
-        ...request,
-        symbol,
-        amount,
-        price,
-        maxFee,
-      }
       const created = yield* wrapExchange(() =>
         this.exchange.createOrder(
           symbol,
@@ -637,16 +579,17 @@ export class DeriveTradingClient {
           const cause =
             error instanceof ExchangeRequestError ? error.cause : error
           if (isCcxtRequestTimeout(cause)) {
-            return this.recoverTimedOutOrder(
-              symbol,
-              sent,
-              market?.id ?? "",
-            ).pipe(
-              Effect.flatMap(recovered =>
-                recovered === null
-                  ? Effect.fail(error)
-                  : Effect.succeed(recovered),
-              ),
+            // An identical resting order may predate this request, and an IOC
+            // may already have filled. Neither proves the submission outcome.
+            return Effect.fail(
+              new ExchangeRequestError({
+                cause: Object.assign(
+                  new Error(
+                    "Derive order outcome unknown. Check open orders and fills before retrying.",
+                  ),
+                  { cause },
+                ),
+              }),
             )
           }
           if (
@@ -671,21 +614,6 @@ export class DeriveTradingClient {
       console.debug("[derive] order accepted", { index, total })
       return created
     })
-  }
-
-  private recoverTimedOutOrder(
-    symbol: string,
-    request: DeriveBatchOrderRequest,
-    marketId: string,
-  ): Effect.Effect<DeriveCcxtOrder | null, TradingExchangeFailure> {
-    return this.fetchOpenOrders().pipe(
-      Effect.map(
-        openOrders =>
-          openOrders.find(order =>
-            orderMatchesRequest(order, symbol, request, marketId),
-          ) ?? null,
-      ),
-    )
   }
 
   private submitBatch(
@@ -840,11 +768,10 @@ export class DeriveTradingClient {
           return [apiOrderToCcxtOrder(order, unifiedSymbol)]
         }),
       ),
-      Effect.mapError(
-        (cause): TradingExchangeFailure =>
-          cause instanceof DeriveSubaccountMissing
-            ? cause
-            : new ExchangeRequestError({ cause }),
+      Effect.mapError((cause): TradingExchangeFailure =>
+        cause instanceof DeriveSubaccountMissing
+          ? cause
+          : new ExchangeRequestError({ cause }),
       ),
     )
   }

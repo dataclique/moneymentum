@@ -593,7 +593,7 @@ describe("DeriveTradingClient.createOrdersBatch", () => {
     ])
   })
 
-  it("recovers a timed-out createOrder from a matching open order", async () => {
+  it("leaves a timeout unresolved even with an identical open order", async () => {
     const timeout = new Error(
       "derive POST /derive-api-demo/private/order request timed out (10000 ms)",
     )
@@ -626,51 +626,6 @@ describe("DeriveTradingClient.createOrdersBatch", () => {
       ]),
     )
 
-    const orders = await Effect.runPromise(
-      client.createOrdersBatch([
-        { symbol: "ETH-PERP", side: "buy", amount: 0.01, price: 2000 },
-      ]),
-    )
-
-    expect(orders).toEqual([
-      expect.objectContaining({ id: "recovered", status: "open" }),
-    ])
-    expect(client.fetchOpenOrders).toHaveBeenCalled()
-  })
-
-  it("does not recover an open order whose symbol only overlaps by substring", async () => {
-    const timeout = new Error(
-      "derive POST /derive-api-demo/private/order request timed out (10000 ms)",
-    )
-    timeout.name = "RequestTimeout"
-    const createOrder = vi.fn().mockRejectedValue(timeout)
-
-    const client = new DeriveTradingClient(credentials())
-    const exchange = (
-      client as unknown as {
-        exchange: {
-          createOrder: typeof createOrder
-        }
-      }
-    ).exchange
-    exchange.createOrder = createOrder
-    vi.spyOn(client, "resolveSymbol").mockReturnValue(
-      Effect.succeed("ETH/USD:USDC"),
-    )
-    vi.spyOn(client, "fetchOpenOrders").mockReturnValue(
-      Effect.succeed([
-        {
-          id: "other",
-          symbol: "ETH/USD:USDC-260925-2000-C",
-          side: "buy",
-          amount: 0.01,
-          price: 2000,
-          status: "open",
-          info: { instrument_name: "ETH-20260925-2000-C" },
-        },
-      ]),
-    )
-
     const outcome = await Effect.runPromise(
       Effect.either(
         client.createOrdersBatch([
@@ -680,8 +635,16 @@ describe("DeriveTradingClient.createOrdersBatch", () => {
     )
     expect(outcome).toMatchObject({
       _tag: "Left",
-      left: { _tag: "ExchangeRequestError", cause: timeout },
+      left: {
+        _tag: "ExchangeRequestError",
+        cause: {
+          message: expect.stringContaining("outcome unknown"),
+          cause: timeout,
+        },
+      },
     })
+    expect(client.fetchOpenOrders).not.toHaveBeenCalled()
+    expect(createOrder).toHaveBeenCalledTimes(1)
   })
 
   it("snaps amount and price to market steps before createOrder", async () => {

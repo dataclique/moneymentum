@@ -73,6 +73,9 @@ organizing workflow.
       and risk -- [#323](https://github.com/dataclique/moneymentum/issues/323),
       [#329](https://github.com/dataclique/moneymentum/issues/329), and
       [#204](https://github.com/dataclique/moneymentum/issues/204).
+- [x] Rank crypto candidates by hedged momentum and reversion --
+      [#531](https://github.com/dataclique/moneymentum/issues/531) /
+      [PR #532](https://github.com/dataclique/moneymentum/pull/532).
 - [ ] Compare current and target allocations, screen by factor, and project
       staged portfolio metrics --
       [#330](https://github.com/dataclique/moneymentum/issues/330),

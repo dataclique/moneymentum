@@ -34,73 +34,6 @@ struct Row {
     score: f64,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn opposing_signals_cancel_and_ties_split_rank() {
-        assert!((rank(&[1., 2., 2.], 2.) - 0.5).abs() < 1e-12);
-        let mut rows = [(1., 1.), (2., 3.), (3., 2.)].map(|(trend, z)| Row {
-            asset: String::new(),
-            beta: 0.,
-            trend,
-            z,
-            momentum: 0.,
-            reversion: 0.,
-            score: 0.,
-        });
-        blend(&mut rows);
-        let scores = rows.map(|r| r.score);
-        assert!(
-            scores
-                .iter()
-                .zip([0.5, 0., -0.5])
-                .all(|(x, y)| (x - y).abs() < 1e-12)
-        );
-    }
-
-    #[test]
-    fn daily_bar_charges_each_hour_once() {
-        let prices = Series::from([(0, 100.), (24 * HOUR, 100.)]);
-        let funding = Series::from_iter((25..=48).map(|h| (h * HOUR, 0.001)));
-        let net = returns(&prices, &funding, 24 * HOUR, 48 * HOUR, 1).unwrap();
-        assert!((net.first().unwrap() + 0.024).abs() < 1e-12);
-    }
-
-    #[test]
-    fn trend_and_reversion_use_different_windows() {
-        let s = Settings {
-            interval: Timeframe::OneHour,
-            benchmark: "BTC".into(),
-            beta: 4,
-            momentum: 3,
-            reversion: 2,
-        };
-        let index = [0.01, -0.01, 0., 0.];
-        let row = score("X", &[0.01, -0.01, 0.1, -0.05], &index, &s).unwrap();
-        assert!((row.beta - 1.).abs() < 1e-12);
-        assert!((row.z - (1.045 - 1.05) / 0.005_f64.sqrt()).abs() < 1e-10);
-        assert!(
-            (row.trend - 0.045 * 1.045_f64.ln() / (1.1_f64.ln() - 0.95_f64.ln())).abs() < 1e-10
-        );
-    }
-
-    #[test]
-    fn funding_hits_only_the_settlement_bar() {
-        let prices = Series::from_iter((0..=4).map(|i| (i * HOUR / 4, 100.)));
-        let funding = Series::from([(HOUR, 0.01)]);
-        assert_eq!(
-            returns(&prices, &funding, HOUR / 4, 5 * HOUR / 4, 4),
-            Some(vec![0., 0., -0.01, 0.])
-        );
-        assert_eq!(
-            returns(&prices, &Series::new(), HOUR / 4, 5 * HOUR / 4, 4),
-            None
-        );
-    }
-}
-
 type Failure = (StatusCode, &'static str);
 const BAD_DATA: Failure = (
     StatusCode::UNPROCESSABLE_ENTITY,
@@ -147,7 +80,14 @@ async fn compute(dir: &std::path::Path, settings: Settings) -> Result<Report, Fa
     let funding = funding.ok_or(BAD_DATA)?;
     tokio::task::spawn_blocking(move || {
         let now = chrono::Utc::now().timestamp_millis();
-        let mut candles = history(&prices, "ticker", "close", step, now - step, i64::MIN)?;
+        let mut candles = history(
+            &prices,
+            "ticker",
+            "close",
+            step,
+            now - step,
+            step * i64::from(settings.beta),
+        )?;
         let cutoff = candles
             .values()
             .filter_map(|s| s.keys().next_back())
@@ -160,7 +100,7 @@ async fn compute(dir: &std::path::Path, settings: Settings) -> Result<Report, Fa
             "funding_rate",
             HOUR,
             cutoff,
-            cutoff - step * i64::from(settings.beta),
+            step * i64::from(settings.beta),
         )?;
         let series = |symbol: &str, price: &Series| {
             returns(price, rates.get(symbol)?, step, cutoff, settings.beta)
@@ -208,7 +148,7 @@ fn history(
     value: &str,
     step: i64,
     end: i64,
-    start: i64,
+    window: i64,
 ) -> Result<History, Failure> {
     use polars::prelude::DataType;
     let strings = |name: &str| {
@@ -237,9 +177,9 @@ fn history(
             .filter(|t| *t <= end)
             .max()
             .ok_or(BAD_DATA)?;
-        latest - step * 5001
+        latest - window
     } else {
-        start
+        end - window
     };
     for ((stamp, name), v) in times.into_iter().zip(symbols).zip(values) {
         let (Some(stamp), Some(name), Some(v)) = (stamp, name, v) else {
@@ -355,4 +295,115 @@ fn blend(rows: &mut [Row]) {
         r.score = r.momentum.midpoint(r.reversion);
     }
     rows.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.asset.cmp(&b.asset)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn archive_filters_builders_and_incomplete_history() {
+        use std::fmt::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut candles = String::from("timestamp,ticker,close\n");
+        let mut funding = String::from("timestamp,symbol,funding_rate\n");
+        for (name, last) in [
+            ("BTC", 101),
+            ("A", 104),
+            ("B", 95),
+            ("xyz:X", 102),
+            ("C", 108),
+        ] {
+            for (hour, price) in [100, 101, 100, 103, last].iter().enumerate() {
+                writeln!(candles, "2026-01-01T{hour:02}:00:00.000Z,{name},{price}.0").unwrap();
+                if name != "C" || hour != 2 {
+                    writeln!(funding, "2026-01-01T{:02}:00:00.025Z,{name},0.0", hour + 1).unwrap();
+                }
+            }
+        }
+        std::fs::write(dir.path().join("ohlcv_1h.csv"), candles).unwrap();
+        std::fs::write(dir.path().join("funding_rate1h.csv"), funding).unwrap();
+        let report = compute(
+            dir.path(),
+            Settings {
+                interval: Timeframe::OneHour,
+                benchmark: "BTC".into(),
+                beta: 4,
+                momentum: 3,
+                reversion: 2,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.excluded, 1);
+        assert_eq!(report.rows.len(), 2);
+        assert!(
+            report
+                .rows
+                .iter()
+                .all(|r| matches!(r.asset.as_str(), "A" | "B"))
+        );
+    }
+
+    #[test]
+    fn opposing_signals_cancel_and_ties_split_rank() {
+        assert!((rank(&[1., 2., 2.], 2.) - 0.5).abs() < 1e-12);
+        let mut rows = [(1., 1.), (2., 3.), (3., 2.)].map(|(trend, z)| Row {
+            asset: String::new(),
+            beta: 0.,
+            trend,
+            z,
+            momentum: 0.,
+            reversion: 0.,
+            score: 0.,
+        });
+        blend(&mut rows);
+        let scores = rows.map(|r| r.score);
+        assert!(
+            scores
+                .iter()
+                .zip([0.5, 0., -0.5])
+                .all(|(x, y)| (x - y).abs() < 1e-12)
+        );
+    }
+
+    #[test]
+    fn daily_bar_charges_each_hour_once() {
+        let prices = Series::from([(0, 100.), (24 * HOUR, 100.)]);
+        let funding = Series::from_iter((25..=48).map(|h| (h * HOUR, 0.001)));
+        let net = returns(&prices, &funding, 24 * HOUR, 48 * HOUR, 1).unwrap();
+        assert!((net.first().unwrap() + 0.024).abs() < 1e-12);
+    }
+
+    #[test]
+    fn trend_and_reversion_use_different_windows() {
+        let s = Settings {
+            interval: Timeframe::OneHour,
+            benchmark: "BTC".into(),
+            beta: 4,
+            momentum: 3,
+            reversion: 2,
+        };
+        let index = [0.01, -0.01, 0., 0.];
+        let row = score("X", &[0.01, -0.01, 0.1, -0.05], &index, &s).unwrap();
+        assert!((row.beta - 1.).abs() < 1e-12);
+        assert!((row.z - (1.045 - 1.05) / 0.005_f64.sqrt()).abs() < 1e-10);
+        assert!(
+            (row.trend - 0.045 * 1.045_f64.ln() / (1.1_f64.ln() - 0.95_f64.ln())).abs() < 1e-10
+        );
+    }
+
+    #[test]
+    fn funding_hits_only_the_settlement_bar() {
+        let prices = Series::from_iter((0..=4).map(|i| (i * HOUR / 4, 100.)));
+        let funding = Series::from([(HOUR, 0.01)]);
+        assert_eq!(
+            returns(&prices, &funding, HOUR / 4, 5 * HOUR / 4, 4),
+            Some(vec![0., 0., -0.01, 0.])
+        );
+        assert_eq!(
+            returns(&prices, &Series::new(), HOUR / 4, 5 * HOUR / 4, 4),
+            None
+        );
+    }
 }

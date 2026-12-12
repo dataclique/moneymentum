@@ -263,10 +263,35 @@ describe("usePortfolioState", () => {
     expect(result.targetPortfolio[btc]?.notional).toBe(600)
     result.handleWeightChange(btc, 50)
     expect(result.targetPortfolio[btc]?.notional).toBeCloseTo(750)
+    const trade = result.stagedTrades.find(t => t.underlying === btc)
+    expect(trade?.previousWeight).toBeCloseTo(0.4)
+    expect(trade?.newWeight).toBeCloseTo(0.5)
     result.handleCrossAccountLeverageChange(0.5)
     expect(result.targetTotalNotional).toBe(1000)
     result.handleCrossAccountLeverageChange(2)
     expect(result.targetTotalNotional).toBe(500)
+  })
+
+  it("blocks sizing on old equity even after a successful fetch", async () => {
+    const base = vi.mocked(useHyperliquidPositions)()
+    vi.mocked(useHyperliquidPositions).mockReturnValue({
+      ...base,
+      data: {
+        ...exchangePositions,
+        book: {
+          ...exchangePositions.book,
+          equity: [Date.now() - 360000, "500"],
+        },
+      },
+    } as ReturnType<typeof useHyperliquidPositions>)
+    const { result } = renderHook(() => usePortfolioState(), {
+      wrapper: createWrapper(),
+    })
+    await waitFor(() => {
+      expect(result.sizingBlocked).toBe(true)
+    })
+    expect(result.snapshotWarning).toContain("older than 5 min")
+    expect(result.canSubmit).toBe(false)
   })
 
   it("retains the last snapshot and blocks edits on refresh failure", async () => {

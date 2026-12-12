@@ -3,6 +3,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  onCleanup,
   untrack,
 } from "solid-js"
 import Decimal from "decimal.js"
@@ -190,9 +191,29 @@ export const usePortfolioState = () => {
       book()?.builders.reduce((sum, row) => sum + Math.abs(row.usd), 0) ?? 0,
   )
   const equity = () => Number(book()?.equity?.[1])
+  const maxEquityAgeMs = 5 * 60_000
+  const [expired, setExpired] = createSignal(false)
+  const equityAge = () => Date.now() - Number(book()?.equity?.[0])
+  const staleEquity = () =>
+    !Number.isFinite(equityAge()) ||
+    equityAge() >= maxEquityAgeMs ||
+    equityAge() < -60_000
+  createEffect(() => {
+    setExpired(staleEquity())
+    if (staleEquity()) return
+    const timer = setTimeout(
+      () => setExpired(true),
+      maxEquityAgeMs - equityAge(),
+    )
+    onCleanup(() => {
+      clearTimeout(timer)
+    })
+  })
   const sizingBlocked = () =>
     isHyperliquidConnected() &&
-    (positionsQuery.isError ||
+    (expired() ||
+      staleEquity() ||
+      positionsQuery.isError ||
       positionsQuery.isPaused ||
       !Number.isFinite(equity()) ||
       equity() <= 0)
@@ -763,8 +784,8 @@ export const usePortfolioState = () => {
 
   //Get staged trades directly for actions we will perform
   const stagedTrades = createMemo<StagedTradeItem[]>(() => {
-    const totalCurrent = currentTotalNotional()
-    const totalTarget = targetTotalNotional()
+    const totalCurrent = currentTotalNotional() + lockedNotional()
+    const totalTarget = targetTotalNotional() + lockedNotional()
 
     return actions().map(action => {
       const symbol = action.symbol
@@ -1302,6 +1323,9 @@ export const usePortfolioState = () => {
           "Stale portfolio · last updated " +
           new Date(positionsQuery.dataUpdatedAt).toLocaleTimeString()
         )
+      }
+      if (expired() || staleEquity()) {
+        return "Perp equity timestamp invalid or older than 5 min"
       }
       return "Perp equity unavailable or nonpositive"
     },

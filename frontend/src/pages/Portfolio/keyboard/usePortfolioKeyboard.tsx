@@ -87,8 +87,7 @@ export const usePortfolioKeyboardContext =
   }
 
 /** Returns undefined when rendered outside the provider (e.g. isolated panel tests). */
-export const tryUsePortfolioKeyboardContext = ():
-  PortfolioKeyboardContextValue | undefined =>
+export const tryUsePortfolioKeyboardContext = () =>
   useContext(PortfolioKeyboardContext)
 
 const moveIndex = (
@@ -277,23 +276,6 @@ export const PortfolioKeyboardProvider = (props: {
     const selectedIndex = selected === null ? -1 : symbols.indexOf(selected)
     const hasValidSelection =
       selectedIndex >= 0 && selectedIndex < symbols.length
-    // A read-only panel has no local shortcuts. Allow explicit panel navigation only.
-    if (props.actions.isQuantActive()) {
-      const panel = panelIdForDigitKey(event.key)
-      if (
-        panel &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        !event.altKey &&
-        !isEditableKeyboardTarget(event.target) &&
-        !props.actions.isPinDialogOpen()
-      ) {
-        event.preventDefault()
-        props.actions.activatePanel(panel)
-        onPanelActivated(panel)
-      }
-      return
-    }
     const leverageOpen = leverageEditorSymbol() !== null
 
     if (leverageOpen) {

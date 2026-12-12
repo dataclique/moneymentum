@@ -265,6 +265,7 @@ mod tests {
     }
 
     struct StubClient {
+        builders: Vec<Market>,
         metadata: Vec<MarketMetadata>,
     }
 
@@ -272,6 +273,10 @@ mod tests {
     impl Hyperliquid for StubClient {
         async fn fetch_market_metadata(&self) -> Result<Vec<MarketMetadata>, HyperliquidError> {
             Ok(self.metadata.clone())
+        }
+
+        async fn fetch_builder_markets(&self) -> Result<Vec<Market>, HyperliquidError> {
+            Ok(self.builders.clone())
         }
 
         async fn fetch_candles(
@@ -324,12 +329,42 @@ mod tests {
         markets.iter().map(Market::as_str).collect()
     }
 
+    #[tokio::test]
+    async fn builder_history_respects_disables_without_changing_trading_catalog() {
+        let (catalog, projection, enablement, flags) = market_stores().await;
+        let client = StubClient {
+            metadata: vec![metadata("BTC", 50, 0)],
+            builders: vec![
+                Market::new("xyz:NVDA".into()),
+                Market::new("io:NVDA".into()),
+            ],
+        };
+        enablement
+            .send(
+                &MarketId::new(VenueRef::Hyperliquid, Symbol::from_raw("xyz:NVDA")),
+                MarketEnablementCommand::Disable { reason: None },
+            )
+            .await
+            .unwrap();
+        let history = refresh_markets(&client, &catalog, &projection, &flags)
+            .await
+            .unwrap();
+        assert_eq!(symbols(&history), vec!["BTC", "io:NVDA"]);
+        let native = projection
+            .load(&VenueRef::Hyperliquid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(native.markets().len(), 1);
+    }
+
     #[traced_test]
     #[tokio::test]
     async fn refresh_preserves_exchange_native_market_casing() {
         let (catalog, catalog_projection, _enablement, enablement_projection) =
             market_stores().await;
         let client = StubClient {
+            builders: vec![],
             metadata: vec![
                 metadata("BTC", 50, 0),
                 metadata("kPEPE", 10, 1),
@@ -359,6 +394,7 @@ mod tests {
         let (catalog, catalog_projection, enablement, enablement_projection) =
             market_stores().await;
         let client = StubClient {
+            builders: vec![],
             metadata: vec![metadata("BTC", 50, 0), metadata("ETH", 25, 1)],
         };
 
@@ -402,6 +438,7 @@ mod tests {
         let (catalog, catalog_projection, _enablement, enablement_projection) =
             market_stores().await;
         let client = StubClient {
+            builders: vec![],
             metadata: vec![
                 metadata("BTC", 50, 0),
                 metadata("ETH", 25, 1),
@@ -433,6 +470,7 @@ mod tests {
         let (catalog, catalog_projection, enablement, enablement_projection) =
             market_stores().await;
         let client = StubClient {
+            builders: vec![],
             metadata: vec![metadata("BTC", 50, 0), metadata("ETH", 25, 1)],
         };
         refresh_markets(

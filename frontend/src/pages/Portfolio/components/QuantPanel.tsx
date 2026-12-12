@@ -53,7 +53,16 @@ export const QuantPanel = () => {
         Effect.runPromise(
           postJson<Report>(`${import.meta.env.BASE_URL}api/quant`, body, {
             signal,
-          }),
+          }).pipe(
+            Effect.catchTag("HttpStatusError", error =>
+              Effect.fail(
+                new Error(
+                  error.detail ??
+                    `Ranking request failed (HTTP ${error.status})`,
+                ),
+              ),
+            ),
+          ),
         ),
     }
   })
@@ -139,8 +148,7 @@ export const QuantPanel = () => {
       </Show>
       <Show when={results.isError}>
         <p role="alert">
-          Could not rank this window. Check candle and hourly funding coverage
-          or shorten the lookbacks.
+          {results.error?.message ?? "Ranking request failed."}
         </p>
       </Show>
       <Show when={results.data}>

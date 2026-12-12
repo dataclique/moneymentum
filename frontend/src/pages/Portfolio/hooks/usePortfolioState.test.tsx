@@ -91,6 +91,13 @@ describe("usePortfolioState", () => {
   }>
 
   const exchangePositions = {
+    book: {
+      rows: [],
+      builders: [],
+      long: 1000,
+      short: 0,
+      equity: [Date.now(), "1000"] as [number, string],
+    },
     positions: [
       {
         symbol: "BTC/USDC:USDC",
@@ -227,6 +234,65 @@ describe("usePortfolioState", () => {
 
   it("exports MIN_USD", () => {
     expect(MIN_USD).toBe(11)
+  })
+
+  it("reserves fixed builder notional for leverage and weight edits", async () => {
+    const base = vi.mocked(useHyperliquidPositions)()
+    const builder = { coin: "xyz:GOLD", dex: "xyz", usd: 500, leverage: 2 }
+    vi.mocked(useHyperliquidPositions).mockReturnValue({
+      ...base,
+      data: {
+        ...exchangePositions,
+        book: {
+          rows: [builder],
+          builders: [builder],
+          long: 1500,
+          short: 0,
+          equity: [Date.now(), "500"],
+        },
+      },
+    } as ReturnType<typeof useHyperliquidPositions>)
+    const { result } = renderHook(() => usePortfolioState(), {
+      wrapper: createWrapper(),
+    })
+    const btc = "BTC/USDC:USDC"
+    await waitFor(() => {
+      expect(result.currentCrossAccountLeverage).toBe(3)
+    })
+    result.handleWeightChange(btc, 70)
+    expect(result.targetPortfolio[btc]?.notional).toBe(600)
+    result.handleWeightChange(btc, 50)
+    expect(result.targetPortfolio[btc]?.notional).toBeCloseTo(750)
+    result.handleCrossAccountLeverageChange(0.5)
+    expect(result.targetTotalNotional).toBe(1000)
+    result.handleCrossAccountLeverageChange(2)
+    expect(result.targetTotalNotional).toBe(500)
+  })
+
+  it("retains the last snapshot and blocks edits on refresh failure", async () => {
+    const base = vi.mocked(useHyperliquidPositions)()
+    vi.mocked(useHyperliquidPositions).mockReturnValue({
+      ...base,
+      isError: true,
+      isRefetchError: true,
+      status: "error",
+      isSuccess: false,
+      error: new Error("venue unavailable"),
+    } as ReturnType<typeof useHyperliquidPositions>)
+    const { result } = renderHook(() => usePortfolioState(), {
+      wrapper: createWrapper(),
+    })
+    const btc = "BTC/USDC:USDC"
+    await waitFor(() => {
+      expect(result.currentPortfolio[btc]?.notional).toBe(600)
+    })
+    expect(result.sizingBlocked).toBe(true)
+    expect(result.snapshotWarning).toContain("Stale portfolio")
+    result.handleNotionalChange(btc, 50)
+    result.handleWeightChange(btc, 10)
+    result.handleCrossAccountLeverageChange(2)
+    expect(result.targetPortfolio[btc]?.notional).toBe(600)
+    expect(result.canSubmit).toBe(false)
   })
 
   it("loads current and target portfolios from exchange positions", async () => {

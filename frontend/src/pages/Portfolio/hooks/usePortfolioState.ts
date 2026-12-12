@@ -114,7 +114,6 @@ export const writeManualWeightEntry = (isManualWeightEntry: boolean): void => {
   )
 }
 
-const MAX_CROSS_ACCOUNT_LEVERAGE = 5
 const DEFAULT_CROSS_ACCOUNT_LEVERAGE = 1
 const POSITION_CLOSE_EPSILON = 0.01
 
@@ -139,7 +138,7 @@ const calcLeverage = (totalNotional: number, accountValue: number): number => {
     .div(accountValue)
     .toDecimalPlaces(4, Decimal.ROUND_HALF_UP)
     .toNumber()
-  return Math.min(MAX_CROSS_ACCOUNT_LEVERAGE, leverage)
+  return leverage
 }
 
 const omitVenueFromPortfolio = (
@@ -184,6 +183,20 @@ export const usePortfolioState = () => {
   const deriveAccountQuery = useDeriveAccountSnapshot()
   const deriveSession = useDeriveSessionCredentials()
   const positionsQuery = useHyperliquidPositions()
+  const book = () =>
+    isHyperliquidConnected() ? positionsQuery.data?.book : undefined
+  const lockedNotional = createMemo(
+    () =>
+      book()?.builders.reduce((sum, row) => sum + Math.abs(row.usd), 0) ?? 0,
+  )
+  const equity = () => Number(book()?.equity?.[1])
+  const sizingBlocked = () =>
+    isHyperliquidConnected() &&
+    (positionsQuery.isError ||
+      positionsQuery.isPaused ||
+      !Number.isFinite(equity()) ||
+      equity() <= 0)
+
   const leverageLimitsQuery = useHyperliquidLeverageLimits()
   // Mutations
   const rebalanceHyperliquidMutation = useRebalanceHyperliquidPositions()
@@ -463,14 +476,14 @@ export const usePortfolioState = () => {
   // Keep displayed target leverage in sync with planned target notional.
   createEffect(() => {
     setTargetCrossAccountLeverage(
-      calcLeverage(targetTotalNotional(), accountValue()),
+      calcLeverage(targetTotalNotional() + lockedNotional(), accountValue()),
     )
   })
 
   // Keep displayed current leverage in sync with current notional on the exchange.
   createEffect(() => {
     setCurrentCrossAccountLeverage(
-      calcLeverage(currentTotalNotional(), accountValue()),
+      calcLeverage(currentTotalNotional() + lockedNotional(), accountValue()),
     )
   })
 
@@ -491,7 +504,9 @@ export const usePortfolioState = () => {
   // subaccount; split per-venue sizing later if staged math diverges.
   const accountValue = createMemo(() => {
     const hyperliquidValue = isHyperliquidConnected()
-      ? (accountSummaryQuery.data?.accountValue ?? 0)
+      ? Number.isFinite(equity())
+        ? equity()
+        : 0
       : 0
     const deriveValue =
       isDeriveConnected() && !isDeriveLocked()
@@ -562,9 +577,10 @@ export const usePortfolioState = () => {
       }
 
       const hyperliquidPositions =
-        positionsRefresh.status === "fulfilled"
+        positionsRefresh.status === "fulfilled" &&
+        !positionsRefresh.value?.isError
           ? positionsRefresh.value?.data?.positions
-          : positionsQuery.data?.positions
+          : undefined
 
       if (hyperliquidWanted && hyperliquidPositions === undefined) {
         console.error(
@@ -685,7 +701,7 @@ export const usePortfolioState = () => {
       setTargetPortfolio(reconcile(structuredClone(exchangeSnapshot.map)))
 
       const initialLeverage = calcLeverage(
-        exchangeSnapshot.totalNotional,
+        exchangeSnapshot.totalNotional + lockedNotional(),
         accountValue(),
       )
       setTargetTotalNotional(exchangeSnapshot.totalNotional)
@@ -838,6 +854,7 @@ export const usePortfolioState = () => {
     venue: PortfolioVenue,
     options?: { side?: OrderSide; notional?: number },
   ) => {
+    if (sizingBlocked()) return
     if (!isConnected()) return
 
     if (kind === "perp") {
@@ -916,6 +933,7 @@ export const usePortfolioState = () => {
   }
 
   const handleRemoveToken = (symbol: string) => {
+    if (sizingBlocked()) return
     const targetPosition = targetPortfolio[symbol]
     if (!targetPosition) return
 
@@ -935,6 +953,7 @@ export const usePortfolioState = () => {
   }
 
   const handleUndoRemoveToken = (symbol: string) => {
+    if (sizingBlocked()) return
     const archivedPosition = deletedArchive[symbol]
     const currentPosition = currentPortfolio[symbol]
 
@@ -954,11 +973,13 @@ export const usePortfolioState = () => {
   }
 
   const handleSideChange = (symbol: string, side: OrderSide) => {
+    if (sizingBlocked()) return
     clearRebalanceErrorForSymbol(symbol)
     setTargetPortfolio(symbol, "side", side)
   }
 
   const handleLeverageChange = (symbol: string, leverage: number) => {
+    if (sizingBlocked()) return
     clearRebalanceErrorForSymbol(symbol)
     const target = targetPortfolio[symbol]
     if (target === undefined || !isPerpPosition(target)) {
@@ -972,6 +993,7 @@ export const usePortfolioState = () => {
   }
 
   const handleNotionalChange = (symbol: string, newNotional: number) => {
+    if (sizingBlocked()) return
     clearRebalanceErrorForSymbol(symbol)
     if (targetPortfolio[symbol] === undefined) {
       return
@@ -992,7 +1014,22 @@ export const usePortfolioState = () => {
     })
   }
 
-  const handleWeightChange = (changedSymbol: string, newPercentage: number) => {
+  const handleWeightChange = (
+    changedSymbol: string,
+    grossPercentage: number,
+  ) => {
+    const editable = targetTotalNotional()
+    if (sizingBlocked() || editable <= 0) return
+    const maximum = (100 * editable) / (editable + lockedNotional())
+    if (
+      !Number.isFinite(grossPercentage) ||
+      grossPercentage < 0 ||
+      grossPercentage > maximum
+    ) {
+      toast.error("Maximum editable weight is " + maximum.toFixed(2) + "%")
+      return
+    }
+    const newPercentage = (100 * grossPercentage) / maximum
     clearRebalanceErrorForSymbol(changedSymbol)
     if (!isManualWeightEntry()) {
       redistributeWeights(changedSymbol, newPercentage)
@@ -1011,7 +1048,12 @@ export const usePortfolioState = () => {
   // When leverage changes: totalNotional = leverage * accountValue
   // Weights stay fixed, notionals are recalculated from weights and new total
   const handleCrossAccountLeverageChange = (newLeverage: number) => {
-    const newTotal = accountValue() * newLeverage
+    if (sizingBlocked()) return
+    const newTotal = accountValue() * newLeverage - lockedNotional()
+    if (!Number.isFinite(newTotal) || newTotal < 0) {
+      toast.error("Target leverage cannot cover the read-only positions")
+      return
+    }
     const oldTotal = targetTotalNotional()
 
     if (oldTotal === 0) {
@@ -1052,6 +1094,7 @@ export const usePortfolioState = () => {
   }
 
   const handleRebalancePositions = () => {
+    if (sizingBlocked()) return
     if (
       isRebalancingUi() ||
       rebalanceHyperliquidMutation.isPending ||
@@ -1210,6 +1253,7 @@ export const usePortfolioState = () => {
   }
 
   const canSubmit = () => {
+    if (sizingBlocked()) return false
     const isPortfolioValid =
       Object.keys(targetPortfolio).length + Object.keys(deletedArchive).length >
       0
@@ -1241,6 +1285,26 @@ export const usePortfolioState = () => {
   }
 
   return {
+    get book() {
+      return book()
+    },
+    get lockedNotional() {
+      return lockedNotional()
+    },
+    get sizingBlocked() {
+      return sizingBlocked()
+    },
+    get snapshotWarning() {
+      if (positionsQuery.isLoading) return "Loading positions"
+      if (!book()) return "Portfolio unavailable"
+      if (positionsQuery.isError || positionsQuery.isPaused) {
+        return (
+          "Stale portfolio · last updated " +
+          new Date(positionsQuery.dataUpdatedAt).toLocaleTimeString()
+        )
+      }
+      return "Perp equity unavailable or nonpositive"
+    },
     get accountValue() {
       return accountValue()
     },

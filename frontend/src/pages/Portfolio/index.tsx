@@ -1,10 +1,4 @@
-import { useQuery } from "@tanstack/solid-query"
-import {
-  portfolioTitle,
-  builderPositions,
-  loadExposure,
-  type Exposure,
-} from "./exposure"
+import { portfolioTitle, builderPositions, type Exposure } from "./exposure"
 import {
   createEffect,
   createMemo,
@@ -652,23 +646,7 @@ const PortfolioPage = () => {
   const screenerSymbols = () => tickersQuery.data ?? []
   const fundingRatesByBaseSymbol = () => fundingRatesQuery.data ?? {}
 
-  const settings = useWalletSettings()
-  const address = () =>
-    settings.data().venues.find(v => v.id === "hyperliquid" && v.connected)
-      ?.address
-  const exposure = useQuery(() => ({
-    queryKey: ["all-perp-exposure", address(), settings.data().isTestnet],
-    enabled: !!address(),
-    queryFn: ({ signal }) =>
-      loadExposure(
-        address() ?? "",
-        settings.data().isTestnet ? "testnet" : "mainnet",
-        signal,
-      ),
-    refetchInterval: 60000,
-    retry: 1,
-  }))
-  const book = () => (exposure.isError ? undefined : exposure.data)
+  const book = () => portfolio.book
   const builders = () => book()?.builders ?? []
   const extra = createMemo(() => builderPositions(builders()))
   const displayTargets = createMemo(() => ({
@@ -801,12 +779,7 @@ const PortfolioPage = () => {
       <KeyboardAwareDockviewProviders>
         <div class="portfolio-dockview-panel-body">
           <div class="flex h-full flex-col">
-            <Show when={exposure.isError}>
-              <p class="text-amber-500">
-                Incomplete portfolio · additional venues unavailable
-              </p>
-            </Show>
-            <div class="min-h-0 flex-1">
+            <div class="min-h-0 flex-1" inert={portfolio.sizingBlocked}>
               <PositionsPanel
                 currentPortfolio={displayCurrent()}
                 targetPortfolio={displayTargets()}
@@ -823,14 +796,7 @@ const PortfolioPage = () => {
                 onSideChange={portfolio.handleSideChange}
                 onLeverageChange={portfolio.handleLeverageChange}
                 onNotionalChange={portfolio.handleNotionalChange}
-                onWeightChange={(symbol, percent) => {
-                  if (portfolio.targetTotalNotional > 0) {
-                    portfolio.handleWeightChange(
-                      symbol,
-                      (percent * gross()) / portfolio.targetTotalNotional,
-                    )
-                  }
-                }}
+                onWeightChange={portfolio.handleWeightChange}
                 fundingRatesByBaseSymbol={fundingRatesByBaseSymbol()}
                 targetTotalNotional={gross()}
                 symbolsBelowMinimum={portfolio.symbolsBelowMinimum}
@@ -927,8 +893,10 @@ const PortfolioPage = () => {
         <div class="portfolio-dockview-panel-body">
           <StagedChangesPanel
             stagedTrades={portfolio.stagedTrades}
-            currentTotalNotional={portfolio.currentTotalNotional}
-            targetTotalNotional={portfolio.targetTotalNotional}
+            currentTotalNotional={
+              portfolio.currentTotalNotional + portfolio.lockedNotional
+            }
+            targetTotalNotional={gross()}
             currentCrossAccountLeverage={portfolio.currentCrossAccountLeverage}
             targetCrossAccountLeverage={portfolio.targetCrossAccountLeverage}
             onPrimaryAction={handlePrimaryStagedAction}
@@ -1305,6 +1273,11 @@ const PortfolioPage = () => {
             />
             <div class="h-4 border-l border-border" />
             <VenueBalancesHeader book={book()} />
+            <Show when={portfolio.sizingBlocked}>
+              <span class="text-amber-500">
+                {portfolio.snapshotWarning} · editing paused
+              </span>
+            </Show>
             <div class="flex gap-1.5">
               <span class="text-muted-foreground">Target notional</span>
               <span class="font-mono">${gross().toFixed(2)}</span>

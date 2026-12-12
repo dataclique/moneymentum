@@ -1,3 +1,4 @@
+import { loadExposure } from "@/pages/Portfolio/exposure"
 import * as Effect from "effect/Effect"
 import { createMemo, onCleanup } from "solid-js"
 import { useQuery, useMutation, useQueryClient } from "@tanstack/solid-query"
@@ -129,37 +130,37 @@ export const useHyperliquidAccountSummary = () => {
 }
 
 export const useHyperliquidPositions = () => {
-  const { client, credentials, networkMode, isConnected } =
-    useHyperliquidClient()
-
-  return useQuery(() => ({
-    queryKey: [
-      ...QUERY_KEYS.positions,
-      credentials()?.accountAddress,
-      networkMode(),
-    ],
-    queryFn: () =>
-      Effect.runPromise(
-        Hyperliquid.getCurrentPositions(client()).pipe(
-          Effect.map(positions => {
-            const totalNotional = positions.reduce(
-              (sum, pos) => sum + pos.notional,
-              0,
-            )
-            return {
-              positions: positions.map(pos => ({
-                ...pos,
-                percentage:
-                  totalNotional > 0 ? (pos.notional / totalNotional) * 100 : 0,
-              })),
-              totalNotional,
-            }
-          }),
-        ),
-      ),
-    enabled: isConnected() && client() !== null,
-    staleTime: DATA_STALE_TIME_MS,
-  }))
+  const { credentials, mainAddress, networkMode, isHyperliquidConnected } =
+    useWallet()
+  return useQuery(() => {
+    const user = credentials()?.accountAddress ?? mainAddress()
+    const network = networkMode()
+    return {
+      queryKey: [...QUERY_KEYS.positions, user, network],
+      enabled: isHyperliquidConnected() && !!user,
+      staleTime: DATA_STALE_TIME_MS,
+      refetchInterval: 60000,
+      retry: 1,
+      queryFn: async ({ signal }: { signal: AbortSignal }) => {
+        if (!user) throw new Error("Missing account")
+        const book = await loadExposure(user, network, signal)
+        const native = book.rows.filter(row => !row.dex)
+        const totalNotional = native.reduce(
+          (sum, row) => sum + Math.abs(row.usd),
+          0,
+        )
+        const positions = native.map(row => ({
+          symbol: row.coin.toUpperCase() + "/USDC:USDC",
+          side: row.usd > 0 ? ("buy" as const) : ("sell" as const),
+          leverage: row.leverage,
+          notional: Math.abs(row.usd),
+          percentage:
+            totalNotional > 0 ? (Math.abs(row.usd) * 100) / totalNotional : 0,
+        }))
+        return { book, positions, totalNotional }
+      },
+    }
+  })
 }
 
 export const useHyperliquidTickers = () => {

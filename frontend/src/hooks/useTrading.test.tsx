@@ -1,3 +1,5 @@
+import { loadExposure } from "@/pages/Portfolio/exposure"
+vi.mock("@/pages/Portfolio/exposure", () => ({ loadExposure: vi.fn() }))
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
 import * as Effect from "effect/Effect"
 import { renderHook, waitFor } from "@solidjs/testing-library"
@@ -271,24 +273,16 @@ describe("useTrading hooks", () => {
     })
 
     it("fetches positions and calculates percentages", async () => {
-      mockMethods.getCurrentPositions.mockResolvedValue([
-        {
-          symbol: "BTC/USDC:USDC",
-          side: "buy",
-          notional: 500,
-          entryPrice: 45000,
-          unrealizedPnl: 50,
-          leverage: 2,
-        },
-        {
-          symbol: "ETH/USDC:USDC",
-          side: "sell",
-          notional: 500,
-          entryPrice: 3000,
-          unrealizedPnl: -25,
-          leverage: 1,
-        },
-      ])
+      vi.mocked(loadExposure).mockResolvedValue({
+        rows: [
+          { coin: "BTC", dex: "", usd: 500, leverage: 2 },
+          { coin: "ETH", dex: "", usd: -500, leverage: 1 },
+        ],
+        builders: [],
+        long: 500,
+        short: 500,
+        equity: [Date.now(), "500"],
+      })
 
       const { result } = renderHook(
         () => {

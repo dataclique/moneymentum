@@ -651,23 +651,20 @@ export const PositionsPanelRow = (props: {
                           props.onCellEditFocus?.()
                         }}
                         onBlur={event => {
+                          const raw = event.currentTarget.value
+                          if (raw !== "" && raw !== weight()) {
+                            props.onWeightChange(
+                              props.position().symbol,
+                              Number(raw),
+                            )
+                          }
                           setIsWeightFocused(false)
                           setWeightInput(weight())
                           props.onCellEditBlur?.(event)
                         }}
-                        onInput={inputEvent => {
-                          const raw = inputEvent.currentTarget.value
-                          setWeightInput(raw)
-                          const parsed = raw === "" ? 0 : Number.parseFloat(raw)
-                          const isValid =
-                            Number.isFinite(parsed) &&
-                            parsed >= 0 &&
-                            parsed <= 100
-
-                          if (!isValid) return
-
-                          props.onWeightChange(props.position().symbol, parsed)
-                        }}
+                        onInput={event =>
+                          setWeightInput(event.currentTarget.value)
+                        }
                         step={0.5}
                         min={0}
                         max={100}

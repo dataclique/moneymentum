@@ -64,6 +64,9 @@ combinations by their effect on the whole portfolio, including cost and
 constraints. Contract browsing supports that decision; it is not the product's
 organizing workflow.
 
+- [x] Default to the largest open interest for each portfolio underlying --
+      [#529](https://github.com/dataclique/moneymentum/issues/529) /
+      [PR #530](https://github.com/dataclique/moneymentum/pull/530).
 - [ ] Define portfolio-goal selection across instruments and combinations --
       [#495](https://github.com/dataclique/moneymentum/issues/495).
 - [ ] Account for read-only BTC holdings and target ending BTC beta --

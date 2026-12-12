@@ -34,6 +34,14 @@ export const loadExposure = async (
   const equity = history
     .find(([key]) => key === "perpDay")?.[1]
     .accountValueHistory.slice(-1)[0]
+  if (
+    equity &&
+    (!Number.isSafeInteger(equity[0]) ||
+      !Number.isFinite(new Date(equity[0]).getTime()) ||
+      !Number.isFinite(Number(equity[1])))
+  ) {
+    throw new Error("Invalid perp equity snapshot")
+  }
   const groups = await Promise.all(
     ["", ...dexes.flatMap(d => (d?.name ? [d.name] : []))].map(async dex => {
       const state = await info<State>({ type: "clearinghouseState", dex, user })

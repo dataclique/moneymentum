@@ -7,7 +7,7 @@ vi.mock("@/services/hyperliquid-client", () => ({
 afterEach(() => {
   vi.unstubAllGlobals()
 })
-const mockVenue = (fail = false) => {
+const mockVenue = (fail = false, timestamp = 2) => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (_url: string, opts: RequestInit) => {
@@ -23,7 +23,7 @@ const mockVenue = (fail = false) => {
             {
               accountValueHistory: [
                 [1, "500"],
-                [2, "600"],
+                [timestamp, "600"],
               ],
             },
           ],
@@ -67,4 +67,10 @@ it("rejects incomplete coverage", async () => {
   await expect(
     loadExposure("test", "mainnet", new AbortController().signal),
   ).rejects.toThrow("Hyperliquid data unavailable")
+})
+it("rejects out-of-range timestamps before rendering the header", async () => {
+  mockVenue(false, Number.MAX_SAFE_INTEGER)
+  await expect(
+    loadExposure("test", "mainnet", new AbortController().signal),
+  ).rejects.toThrow("Invalid perp equity snapshot")
 })

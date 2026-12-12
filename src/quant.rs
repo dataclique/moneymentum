@@ -20,6 +20,7 @@ pub(super) struct Settings {
 #[derive(Serialize, Debug)]
 pub(super) struct Report {
     cutoff: i64,
+    lag_bars: i64,
     excluded: usize,
     rows: Vec<Row>,
 }
@@ -80,57 +81,70 @@ async fn compute(dir: &std::path::Path, settings: Settings) -> Result<Report, Fa
     let funding = funding.ok_or(BAD_DATA)?;
     tokio::task::spawn_blocking(move || {
         let now = chrono::Utc::now().timestamp_millis();
-        let (mut candles, labels) = history(
-            &prices,
-            "ticker",
-            "close",
-            step,
-            now - step,
-            step * i64::from(settings.beta),
-        )?;
-        let cutoff = candles
-            .values()
-            .filter_map(|s| s.keys().next_back())
-            .max()
-            .ok_or(BAD_DATA)?
-            + step;
-        let (rates, _) = history(
-            &funding,
-            "symbol",
-            "funding_rate",
-            HOUR,
-            cutoff,
-            step * i64::from(settings.beta),
-        )?;
-        let series = |symbol: &str, price: &Series| {
-            returns(price, rates.get(symbol)?, step, cutoff, settings.beta)
-        };
         let benchmark = settings.benchmark.to_ascii_uppercase();
-        let reference = candles.remove(&benchmark).ok_or(SHORT)?;
-        let index = series(&benchmark, &reference).ok_or(SHORT)?;
-        let mut rows: Vec<_> = candles
-            .iter()
-            .filter_map(|(name, price)| {
-                let values = series(name, price)?;
-                score(&labels.get(name)?.1, &values, &index, &settings)
-            })
-            .collect();
-        if rows.len() < 2 {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Fewer than two eligible assets. Check coverage or shorten lookbacks.",
-            ));
-        }
-        blend(&mut rows);
-        Ok(Report {
-            cutoff,
-            excluded: candles
+        let mut end = now - step;
+        // Read bounded chunks with a full lookback overlap, so a delayed settlement
+        // or a gap never shortens the requested beta horizon.
+        let chunk = i64::from(settings.beta).max(96);
+        let window = step * (chunk + i64::from(settings.beta));
+        loop {
+            let (mut candles, labels) = history(&prices, "ticker", "close", step, end, window)?;
+            let newest = candles
                 .values()
-                .filter(|s| s.contains_key(&(cutoff - step)))
-                .count()
-                .saturating_sub(rows.len()),
-            rows,
-        })
+                .filter_map(|s| s.keys().next_back())
+                .max()
+                .copied()
+                .ok_or(SHORT)?;
+            let (rates, _) = history(
+                &funding,
+                "symbol",
+                "funding_rate",
+                HOUR,
+                newest + step,
+                window,
+            )?;
+            let first = newest - (chunk - 1) * step;
+            if let Some(reference) = candles.remove(&benchmark)
+                && let Some(settlements) = rates.get(&benchmark)
+            {
+                for &open in reference.range(first..).rev().map(|(t, _)| t) {
+                    let cutoff = open + step;
+                    let Some(index) = returns(&reference, settlements, step, cutoff, settings.beta)
+                    else {
+                        continue;
+                    };
+                    let mut rows: Vec<_> = candles
+                        .iter()
+                        .filter_map(|(name, price)| {
+                            let values =
+                                returns(price, rates.get(name)?, step, cutoff, settings.beta)?;
+                            score(&labels.get(name)?.1, &values, &index, &settings)
+                        })
+                        .collect();
+                    if rows.len() < 2 {
+                        continue;
+                    }
+                    blend(&mut rows);
+                    return Ok(Report {
+                        cutoff,
+                        lag_bars: (now - cutoff) / step,
+                        excluded: candles
+                            .values()
+                            .filter(|s| s.contains_key(&open))
+                            .count()
+                            .saturating_sub(rows.len()),
+                        rows,
+                    });
+                }
+            }
+            if !candles
+                .values()
+                .any(|s| s.first_key_value().is_some_and(|(t, _)| *t < first))
+            {
+                return Err(SHORT);
+            }
+            end = first - step;
+        }
     })
     .await
     .map_err(|_| BAD_DATA)?
@@ -187,7 +201,7 @@ fn history(
             })
             .filter(|t| *t <= end)
             .max()
-            .ok_or(BAD_DATA)?;
+            .ok_or(SHORT)?;
         latest - window
     } else {
         end - window
@@ -341,6 +355,8 @@ mod tests {
         }
         // A later builder bar must not push the first native close out of the sample.
         candles.push_str("2026-01-01T05:00:00.000Z,xyz-NVDA,99.0\n");
+        // The new native close arrived before the funding settlement.
+        candles.push_str("2026-01-01T05:00:00.000Z,BTC,105.0\n");
         candles = candles.replace("00:00:00.000Z,A,", "00:00:00.000Z,a,");
         funding = funding.replace(",B,", ",b,");
         std::fs::write(dir.path().join("ohlcv_1h.csv"), candles).unwrap();
@@ -357,6 +373,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(report.cutoff, stamp_ms("2026-01-01T05:00:00Z").unwrap());
         assert_eq!(report.excluded, 1);
         assert_eq!(report.rows.len(), 2);
         assert!(

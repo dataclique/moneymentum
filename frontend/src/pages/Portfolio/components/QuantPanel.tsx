@@ -15,6 +15,7 @@ interface PickRow {
 }
 interface Report {
   cutoff: number
+  lag_bars: number
   excluded: number
   rows: PickRow[]
 }
@@ -213,6 +214,13 @@ export const QuantPanel = () => {
       <Show when={results.data}>
         {report => (
           <>
+            <Show when={report().lag_bars > 0}>
+              <p role="status" class="text-amber-500">
+                Stale · {report().lag_bars} completed bars behind at refresh.
+                Showing the latest eligible window with complete prices and
+                hourly funding for ranked assets.
+              </p>
+            </Show>
             <p class="summary">
               {params().benchmark} · {params().interval} · {params().beta} /{" "}
               {params().momentum} / {params().reversion} bars ·{" "}

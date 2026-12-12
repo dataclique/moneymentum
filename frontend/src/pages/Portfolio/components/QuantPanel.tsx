@@ -1,5 +1,5 @@
 import * as Effect from "effect/Effect"
-import { createSignal, For, Show } from "solid-js"
+import { createEffect, createSignal, For, Show } from "solid-js"
 import { useQuery } from "@tanstack/solid-query"
 import { postJson } from "@/lib/http"
 import "./quant.css"
@@ -29,20 +29,69 @@ const signed = (n: number) => (n > 0 ? "+" : "") + n.toFixed(3)
 const tone = (n: number) => (n > 0 ? "positive" : n < 0 ? "negative" : "")
 const windows = ["beta", "momentum", "reversion"] as const
 
+const key = "moneymentum.quant-picks.v1"
+const read = (name: string) => {
+  try {
+    return localStorage.getItem(key + name)
+  } catch {
+    return null
+  }
+}
+const validWindows = (v: typeof defaults) =>
+  windows.every(k => Number.isInteger(v[k])) &&
+  v.beta <= 5000 &&
+  v.beta >= v.momentum &&
+  v.momentum > v.reversion &&
+  v.reversion >= 2
+const lookbacks = (interval: string) => {
+  const values = read("." + interval)
+    ?.split(",")
+    .map(Number)
+  if (values?.length === 3) {
+    const [beta = 0, momentum = 0, reversion = 0] = values
+    if (validWindows({ ...defaults, beta, momentum, reversion })) {
+      return { beta, momentum, reversion }
+    }
+  }
+  return interval === "1d"
+    ? { beta: 20, momentum: 10, reversion: 4 }
+    : { beta: 480, momentum: 240, reversion: 48 }
+}
+
 export const QuantPanel = () => {
-  const [draft, setDraft] = createSignal(defaults)
-  const [params, setParams] = createSignal(defaults)
-  const [count, setCount] = createSignal(10)
+  const interval =
+    ["15m", "1h", "1d"].find(v => v === read(".interval")) ?? defaults.interval
+  const benchmark =
+    ["BTC", "ETH", "SOL"].find(v => v === read(".benchmark")) ??
+    defaults.benchmark
+  const initial = { interval, benchmark, ...lookbacks(interval) }
+  const [draft, setDraft] = createSignal(initial)
+  const [params, setParams] = createSignal(initial)
+  const [count, setCount] = createSignal(
+    [5, 10, 20, 50].find(v => v === Number(read(".count"))) ?? 10,
+  )
+  // createEffect: persist selections across Dockview remounts, ignoring partial number edits.
+  createEffect(() => {
+    const v = draft()
+    try {
+      localStorage.setItem(key + ".interval", v.interval)
+      localStorage.setItem(key + ".benchmark", v.benchmark)
+      localStorage.setItem(key + ".count", String(count()))
+      if (validWindows(v)) {
+        localStorage.setItem(
+          key + "." + v.interval,
+          windows.map(k => v[k]).join(","),
+        )
+      }
+    } catch {
+      /* Storage can be disabled. */
+    }
+  })
   const dirty = () =>
     windows.some(k => draft()[k] !== params()[k]) ||
     draft().interval !== params().interval ||
     draft().benchmark !== params().benchmark
-  const valid = () =>
-    windows.every(k => Number.isInteger(draft()[k])) &&
-    draft().beta <= 5000 &&
-    draft().beta >= draft().momentum &&
-    draft().momentum > draft().reversion &&
-    draft().reversion >= 2
+  const valid = () => validWindows(draft())
   const results = useQuery(() => {
     const body = params()
     return {
@@ -98,9 +147,7 @@ export const QuantPanel = () => {
               setDraft({
                 ...draft(),
                 interval,
-                ...(interval === "1d"
-                  ? { beta: 20, momentum: 10, reversion: 4 }
-                  : { beta: 480, momentum: 240, reversion: 48 }),
+                ...lookbacks(interval),
               })
             }}
           >
@@ -128,7 +175,7 @@ export const QuantPanel = () => {
         <label>
           Per side
           <select
-            value={count()}
+            value={String(count())}
             onChange={e => setCount(Number(e.currentTarget.value))}
           >
             <option>5</option>

@@ -191,7 +191,7 @@ export const PositionsPanel = (props: PositionsPanelProps): JSX.Element => {
     }
   }
 
-  const positionsTableMeta = createMemo((): PositionsTableMeta => ({
+  const positionsTableMeta = createMemo<PositionsTableMeta>(() => ({
     currentPortfolio: props.currentPortfolio,
     targetPortfolio: props.targetPortfolio,
     deletedArchive: props.deletedArchive,

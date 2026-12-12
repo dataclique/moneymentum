@@ -446,17 +446,26 @@ async fn market_starts(
 }
 
 fn collect_batches<T>(
+    kind: &'static str,
     batches: Vec<Result<Vec<T>, HyperliquidError>>,
 ) -> (Vec<T>, Option<HyperliquidError>) {
     let mut rows = Vec::new();
     let mut failure = None;
+    let mut empty = 0;
     for batch in batches {
         match batch {
+            Ok(data) if data.is_empty() => empty += 1,
             Ok(data) => rows.extend(data),
             Err(error) => {
                 failure.get_or_insert(error);
             }
         }
+    }
+    if empty > 0 {
+        failure.get_or_insert(HyperliquidError::EmptyFetch {
+            kind,
+            markets: empty,
+        });
     }
     (rows, failure)
 }
@@ -522,7 +531,7 @@ impl<H: ?Sized + Hyperliquid> CandleIngester<H> {
             .buffer_unordered(self.max_concurrent_requests)
             .collect::<Vec<_>>()
             .await;
-        let (all_candles, failure) = collect_batches(candle_batches);
+        let (all_candles, failure) = collect_batches("candle", candle_batches);
         if all_candles.is_empty() {
             if let Some(error) = failure {
                 return Err(error);
@@ -617,7 +626,7 @@ impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
             .buffer_unordered(self.max_concurrent_requests)
             .collect::<Vec<_>>()
             .await;
-        let (all_rates, failure) = collect_batches(rate_batches);
+        let (all_rates, failure) = collect_batches("funding", rate_batches);
         if all_rates.is_empty() {
             if let Some(error) = failure {
                 return Err(error);
@@ -666,6 +675,16 @@ impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_empty_fetch_retains_rows_and_reports_missing_markets() {
+        let (rows, error) = collect_batches("funding", vec![Ok(vec![1]), Ok(vec![])]);
+        assert_eq!(rows, vec![1]);
+        assert!(matches!(
+            error,
+            Some(HyperliquidError::EmptyFetch { markets: 1, .. })
+        ));
+    }
 
     #[tokio::test]
     async fn funding_history_continues_after_a_full_page() {

@@ -22,6 +22,7 @@ pub(super) struct Report {
     cutoff: i64,
     lag_bars: i64,
     excluded: usize,
+    missing_close: Vec<String>,
     rows: Vec<Row>,
 }
 #[derive(Serialize, Debug)]
@@ -128,9 +129,25 @@ async fn compute(dir: &std::path::Path, settings: Settings) -> Result<Report, Fa
                     return Ok(Report {
                         cutoff,
                         lag_bars: (now - cutoff) / step,
+                        missing_close: candles
+                            .iter()
+                            .filter(|(_, series)| {
+                                !series.contains_key(&open)
+                                    && series
+                                        .range((open - step * i64::from(settings.beta))..open)
+                                        .next()
+                                        .is_some()
+                            })
+                            .map(|(name, _)| name.clone())
+                            .collect(),
                         excluded: candles
                             .values()
-                            .filter(|s| s.contains_key(&open))
+                            .filter(|series| {
+                                series
+                                    .range((open - step * i64::from(settings.beta))..=open)
+                                    .next()
+                                    .is_some()
+                            })
                             .count()
                             .saturating_sub(rows.len()),
                         rows,
@@ -353,6 +370,7 @@ mod tests {
                 }
             }
         }
+        candles.push_str("2026-01-01T03:00:00.000Z,D,100.0\n");
         // A later builder bar must not push the first native close out of the sample.
         candles.push_str("2026-01-01T05:00:00.000Z,xyz-NVDA,99.0\n");
         // The new native close arrived before the funding settlement.
@@ -374,7 +392,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(report.cutoff, stamp_ms("2026-01-01T05:00:00Z").unwrap());
-        assert_eq!(report.excluded, 1);
+        assert_eq!(report.excluded, 2);
+        assert_eq!(report.missing_close, ["D"]);
         assert_eq!(report.rows.len(), 2);
         assert!(
             report

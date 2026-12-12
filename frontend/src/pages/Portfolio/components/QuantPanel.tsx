@@ -17,6 +17,7 @@ interface Report {
   cutoff: number
   lag_bars: number
   excluded: number
+  missing_close?: string[]
   rows: PickRow[]
 }
 const defaults = {
@@ -232,13 +233,21 @@ export const QuantPanel = () => {
                 .replace("T", " ")}{" "}
               UTC
             </p>
+            <Show when={report().missing_close?.length}>
+              <p role="status" class="text-amber-500">
+                Included in exclusions · missing cutoff candle for{" "}
+                {report().missing_close?.join(", ")}
+              </p>
+            </Show>
             <details>
               <summary>How the scores work</summary>
               <p>
-                Each bar uses close-to-close return minus hourly funding settled
-                during that bar. Estimate beta as covariance with the benchmark
-                divided by its variance. Subtract beta times benchmark return
-                from each return.
+                Coverage counts native assets with at least one candle in the
+                beta window, excluding the benchmark. Each bar uses
+                close-to-close return minus hourly funding settled during that
+                bar. Estimate beta as covariance with the benchmark divided by
+                its variance. Subtract beta times benchmark return from each
+                return.
               </p>
               <p>
                 Momentum is compounded hedged return multiplied by path

@@ -16,6 +16,7 @@ export type PortfolioVenue = "hyperliquid" | "derive"
 /** Hyperliquid or Derive perp row in the unified portfolio model. */
 export interface PerpPortfolioPosition {
   kind: "perp"
+  readOnly?: boolean
   venue: PortfolioVenue
   symbol: string
   side: OrderSide

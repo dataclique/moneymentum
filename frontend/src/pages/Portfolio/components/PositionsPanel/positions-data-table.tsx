@@ -257,7 +257,10 @@ export const PositionsDataTable = (
 
   // createEffect: keep keyboard navigation order in sync with displayed rows
   createEffect(() => {
-    const symbols = rowSymbols()
+    const symbols = rowSymbols().filter(symbol => {
+      const p = local.meta.targetPortfolio[symbol]
+      return !(p?.kind === "perp" && p.readOnly)
+    })
     keyboard?.setPortfolioSymbolOrder(symbols)
     if (keyboard?.focusedPanel() === "portfolio") {
       keyboard.ensurePortfolioSelection()

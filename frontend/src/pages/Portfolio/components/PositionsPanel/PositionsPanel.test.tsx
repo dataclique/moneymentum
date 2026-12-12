@@ -1,8 +1,9 @@
+import { portfolioTitle, builderPositions } from "../../exposure"
 import { render, screen, within } from "@solidjs/testing-library"
 import userEvent from "@testing-library/user-event"
 import { QueryClient, QueryClientProvider } from "@tanstack/solid-query"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { type ParentProps } from "solid-js"
+import { createSignal, type ParentProps } from "solid-js"
 
 import type { FactorScore } from "../../hooks/useFactorScores"
 import type { PortfolioInterface } from "../../hooks/usePortfolioState"
@@ -399,6 +400,48 @@ describe("PositionsPanel", () => {
     )
   })
 
+  it("sorts all 60 positions together and uses gross weights without builder controls", () => {
+    const native = Object.fromEntries(
+      Array.from({ length: 48 }, (_, i) => {
+        const symbol = `N${i}/USDC:USDC`
+        return [symbol, { ...bitcoinPosition, symbol, notional: 10 }]
+      }),
+    )
+    const extra = builderPositions(
+      Array.from({ length: 12 }, (_, i) => ({
+        coin: `xyz:T${i}`,
+        dex: "xyz",
+        usd: i === 0 ? -100 : 20,
+        leverage: 3,
+      })),
+    )
+    const [loaded, setLoaded] = createSignal(false)
+    const positions = () => (loaded() ? { ...native, ...extra } : native)
+    render(
+      () => (
+        <>
+          <span>{portfolioTitle(positions(), positions())}</span>
+          <PositionsPanel
+            {...positionsPanelProps()}
+            currentPortfolio={positions()}
+            targetPortfolio={positions()}
+            targetTotalNotional={loaded() ? 800 : 480}
+          />
+        </>
+      ),
+      { wrapper: createWrapper() },
+    )
+    expect(screen.getByText("PORTFOLIO (48)")).toBeInTheDocument()
+    setLoaded(true)
+    expect(screen.getByText("PORTFOLIO (60)")).toBeInTheDocument()
+    const table = screen.getByRole("table", { hidden: true })
+    const rows = table.querySelectorAll("[data-portfolio-row]")
+    expect(rows).toHaveLength(60)
+    expect(rows[0]).toHaveTextContent("xyz:T0")
+    expect(rows[0]).toHaveTextContent("12.50%")
+    expect(rows[0].querySelector("input,button")).toBeNull()
+    expect(within(table).getAllByDisplayValue("1.25")).toHaveLength(48)
+  })
   it("renders a row for every current and target position", () => {
     renderPositionsPanel()
 

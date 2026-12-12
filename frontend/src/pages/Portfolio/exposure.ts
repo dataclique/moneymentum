@@ -3,7 +3,12 @@ import type { NetworkMode } from "@/contexts/wallet-context"
 
 interface State {
   assetPositions: {
-    position: { coin: string; szi: string; positionValue: string }
+    position: {
+      coin: string
+      szi: string
+      positionValue: string
+      leverage?: { value: number }
+    }
   }[]
 }
 type History = [string, { accountValueHistory: [number, string][] }][]
@@ -40,7 +45,14 @@ export const loadExposure = async (
         }
         return size === 0
           ? []
-          : [{ coin: p.coin, dex, usd: Math.sign(size) * value }]
+          : [
+              {
+                coin: p.coin,
+                leverage: p.leverage?.value ?? 0,
+                dex,
+                usd: Math.sign(size) * value,
+              },
+            ]
       })
     }),
   )
@@ -51,3 +63,22 @@ export const loadExposure = async (
   return { rows, builders, long, short, equity }
 }
 export type Exposure = Awaited<ReturnType<typeof loadExposure>>
+
+export const builderPositions = (rows: Exposure["builders"]) =>
+  Object.fromEntries(
+    rows.map(row => [
+      row.coin,
+      {
+        kind: "perp" as const,
+        venue: "hyperliquid" as const,
+        symbol: row.coin,
+        side: row.usd > 0 ? ("buy" as const) : ("sell" as const),
+        notional: Math.abs(row.usd),
+        leverage: row.leverage,
+        readOnly: true as const,
+      },
+    ]),
+  )
+
+export const portfolioTitle = (current: object, target: object) =>
+  `PORTFOLIO (${new Set([...Object.keys(current), ...Object.keys(target)]).size})`

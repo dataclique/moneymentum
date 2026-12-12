@@ -1,5 +1,10 @@
 import { useQuery } from "@tanstack/solid-query"
-import { loadExposure, type Exposure } from "./exposure"
+import {
+  portfolioTitle,
+  builderPositions,
+  loadExposure,
+  type Exposure,
+} from "./exposure"
 import {
   createEffect,
   createMemo,
@@ -303,6 +308,7 @@ const LockedTab = (props: IDockviewPanelHeaderProps) => {
 
 const LockedTabWithDigit = (
   props: IDockviewPanelHeaderProps & {
+    displayTitle?: string
     digit: string
     trailing?: import("solid-js").JSX.Element
   },
@@ -315,7 +321,7 @@ const LockedTabWithDigit = (
       class="dv-default-tab portfolio-dockview-tab"
     >
       <span class="dv-default-tab-content portfolio-dockview-tab-title">
-        {title()}
+        {props.displayTitle ?? title()}
       </span>
       <kbd class="ml-1 rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
         {props.digit}
@@ -641,12 +647,6 @@ const PortfolioPage = () => {
     writeDeriveGreeksVisible(deriveGreeksVisible())
   })
 
-  const betaResult = useBeta(
-    () => portfolio.targetPortfolio,
-    () => portfolio.readonlyBetaPositions,
-    () => bitcoinBetaBenchmark,
-  )
-
   const tickersQuery = useHyperliquidTickers()
   const fundingRatesQuery = useHyperliquidFundingRates()
   const screenerSymbols = () => tickersQuery.data ?? []
@@ -670,14 +670,33 @@ const PortfolioPage = () => {
   }))
   const book = () => (exposure.isError ? undefined : exposure.data)
   const builders = () => book()?.builders ?? []
-  const targetPositionCount = createMemo(
-    () => Object.keys(portfolio.targetPortfolio).length + builders().length,
+  const extra = createMemo(() => builderPositions(builders()))
+  const displayTargets = createMemo(() => ({
+    ...portfolio.targetPortfolio,
+    ...extra(),
+  }))
+  const displayCurrent = createMemo(() => ({
+    ...portfolio.currentPortfolio,
+    ...extra(),
+  }))
+  const tabTitle = createMemo(() =>
+    portfolioTitle(displayCurrent(), displayTargets()),
+  )
+  const gross = createMemo(
+    () =>
+      portfolio.targetTotalNotional +
+      builders().reduce((sum, r) => sum + Math.abs(r.usd), 0),
+  )
+  const betaResult = useBeta(
+    () => displayTargets(),
+    () => portfolio.readonlyBetaPositions,
+    () => bitcoinBetaBenchmark,
   )
 
   // createEffect: keep PORTFOLIO tab title count in sync
   createEffect(() => {
-    const count = targetPositionCount()
-    dockviewApi()?.getPanel("portfolio")?.api.setTitle(`PORTFOLIO (${count})`)
+    const label = tabTitle()
+    dockviewApi()?.getPanel("portfolio")?.api.setTitle(label)
   })
 
   onMount(() => {
@@ -721,6 +740,7 @@ const PortfolioPage = () => {
     <KeyboardAwareDockviewProviders>
       <LockedTabWithDigit
         {...props}
+        displayTitle={tabTitle()}
         digit={PANEL_DIGIT_BY_ID.portfolio}
         trailing={
           <PortfolioSettingsMenu
@@ -786,32 +806,10 @@ const PortfolioPage = () => {
                 Incomplete portfolio · additional venues unavailable
               </p>
             </Show>
-            <Show when={builders().length}>
-              <details
-                open
-                class="max-h-[30%] shrink-0 overflow-auto border-b border-border px-2"
-              >
-                <summary class="cursor-pointer py-1">
-                  HIP-3 ({builders().length}) · read-only · excluded from
-                  staging and beta
-                </summary>
-                <For each={builders()}>
-                  {r => (
-                    <div class="flex justify-between font-mono py-1">
-                      <span>{r.coin}</span>
-                      <span>
-                        {r.usd > 0 ? "LONG" : "SHORT"} $
-                        {Math.abs(r.usd).toFixed(2)}
-                      </span>
-                    </div>
-                  )}
-                </For>
-              </details>
-            </Show>
             <div class="min-h-0 flex-1">
               <PositionsPanel
-                currentPortfolio={portfolio.currentPortfolio}
-                targetPortfolio={portfolio.targetPortfolio}
+                currentPortfolio={displayCurrent()}
+                targetPortfolio={displayTargets()}
                 deletedArchive={portfolio.deletedArchive}
                 errorsBySymbol={portfolio.errorsBySymbol}
                 isLoading={portfolio.isPositionsLoading}
@@ -825,9 +823,16 @@ const PortfolioPage = () => {
                 onSideChange={portfolio.handleSideChange}
                 onLeverageChange={portfolio.handleLeverageChange}
                 onNotionalChange={portfolio.handleNotionalChange}
-                onWeightChange={portfolio.handleWeightChange}
+                onWeightChange={(symbol, percent) => {
+                  if (portfolio.targetTotalNotional > 0) {
+                    portfolio.handleWeightChange(
+                      symbol,
+                      (percent * gross()) / portfolio.targetTotalNotional,
+                    )
+                  }
+                }}
                 fundingRatesByBaseSymbol={fundingRatesByBaseSymbol()}
-                targetTotalNotional={portfolio.targetTotalNotional}
+                targetTotalNotional={gross()}
                 symbolsBelowMinimum={portfolio.symbolsBelowMinimum}
                 symbolsDeltaBelowMinimum={portfolio.symbolsDeltaBelowMinimum}
                 hasTotalWeightExceeded={portfolio.hasTotalWeightExceeded}
@@ -993,7 +998,7 @@ const PortfolioPage = () => {
       id: portfolioConfig.id,
       component: portfolioConfig.component,
       tabComponent: portfolioConfig.tabComponent,
-      title: `PORTFOLIO (${targetPositionCount()})`,
+      title: tabTitle(),
     })
 
     api.addPanel({
@@ -1302,13 +1307,7 @@ const PortfolioPage = () => {
             <VenueBalancesHeader book={book()} />
             <div class="flex gap-1.5">
               <span class="text-muted-foreground">Target notional</span>
-              <span class="font-mono">
-                $
-                {(
-                  portfolio.targetTotalNotional +
-                  builders().reduce((sum, r) => sum + Math.abs(r.usd), 0)
-                ).toFixed(2)}
-              </span>
+              <span class="font-mono">${gross().toFixed(2)}</span>
             </div>
           </div>
           <ModeToggle />

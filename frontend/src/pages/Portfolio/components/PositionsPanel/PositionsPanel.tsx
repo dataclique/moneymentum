@@ -139,7 +139,9 @@ export const PositionsPanel = (props: PositionsPanelProps): JSX.Element => {
         props.deletedArchive,
       )
       const baseSymbol = symbol.split("/")[0] ?? symbol
-      const factors = factorScoresByTicker().get(baseSymbol.toUpperCase())
+      const factors = factorScoresByTicker().get(
+        baseSymbol.replace(":", "-").toUpperCase(),
+      )
 
       return {
         symbol,
@@ -189,28 +191,26 @@ export const PositionsPanel = (props: PositionsPanelProps): JSX.Element => {
     }
   }
 
-  const positionsTableMeta = createMemo(
-    (): PositionsTableMeta => ({
-      currentPortfolio: props.currentPortfolio,
-      targetPortfolio: props.targetPortfolio,
-      deletedArchive: props.deletedArchive,
-      errorsBySymbol: props.errorsBySymbol,
-      leverageLimitsMap: props.leverageLimitsMap,
-      leverageLimitsIsLoading: props.leverageLimitsIsLoading,
-      isPrecise: props.isPrecise,
-      fundingIsLoading: props.fundingIsLoading,
-      fundingRatesByBaseSymbol: props.fundingRatesByBaseSymbol,
-      targetTotalNotional: props.targetTotalNotional,
-      symbolsBelowMinimum: props.symbolsBelowMinimum,
-      symbolsDeltaBelowMinimum: props.symbolsDeltaBelowMinimum,
-      onRemove: props.onRemove,
-      onUndoRemove: props.onUndoRemove,
-      onSideChange: props.onSideChange,
-      onLeverageChange: props.onLeverageChange,
-      onNotionalChange: props.onNotionalChange,
-      onWeightChange: props.onWeightChange,
-    }),
-  )
+  const positionsTableMeta = createMemo((): PositionsTableMeta => ({
+    currentPortfolio: props.currentPortfolio,
+    targetPortfolio: props.targetPortfolio,
+    deletedArchive: props.deletedArchive,
+    errorsBySymbol: props.errorsBySymbol,
+    leverageLimitsMap: props.leverageLimitsMap,
+    leverageLimitsIsLoading: props.leverageLimitsIsLoading,
+    isPrecise: props.isPrecise,
+    fundingIsLoading: props.fundingIsLoading,
+    fundingRatesByBaseSymbol: props.fundingRatesByBaseSymbol,
+    targetTotalNotional: props.targetTotalNotional,
+    symbolsBelowMinimum: props.symbolsBelowMinimum,
+    symbolsDeltaBelowMinimum: props.symbolsDeltaBelowMinimum,
+    onRemove: props.onRemove,
+    onUndoRemove: props.onUndoRemove,
+    onSideChange: props.onSideChange,
+    onLeverageChange: props.onLeverageChange,
+    onNotionalChange: props.onNotionalChange,
+    onWeightChange: props.onWeightChange,
+  }))
 
   return (
     <div

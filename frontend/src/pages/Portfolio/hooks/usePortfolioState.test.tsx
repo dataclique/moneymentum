@@ -7,6 +7,7 @@ import {
 } from "@tanstack/solid-query"
 import { createSignal, type ParentProps } from "solid-js"
 
+import { toast } from "solid-sonner"
 import { MIN_USD, usePortfolioState } from "./usePortfolioState"
 import {
   useDeriveAccountSnapshot,
@@ -244,7 +245,7 @@ describe("usePortfolioState", () => {
     expect(result.targetTotalNotional).toBe(1000)
   })
 
-  it("merges derive open positions into current and target portfolios", async () => {
+  const renderBothVenues = async () => {
     vi.mocked(useWallet).mockReturnValue({
       networkMode: () => "testnet",
       isConnected: () => true,
@@ -325,6 +326,33 @@ describe("usePortfolioState", () => {
       expect(result.currentPortfolio["ETH-PERP"]).toBeDefined()
     })
 
+    return result
+  }
+
+  it.each([
+    ["ETH-PERP", "buy"],
+    ["ETH-20260327-2000-C", "sell"],
+  ] as const)(
+    "blocks a Derive reversal of %s before either venue submits",
+    async (symbol, side) => {
+      const error = vi.spyOn(toast, "error")
+      const submitDerive = vi.fn(async () => [])
+      vi.mocked(useRebalanceDerivePositions).mockReturnValue({
+        mutateAsync: submitDerive,
+        isPending: false,
+      } as unknown as ReturnType<typeof useRebalanceDerivePositions>)
+      const result = await renderBothVenues()
+      result.handleNotionalChange("BTC/USDC:USDC", 700)
+      result.handleSideChange(symbol, side)
+      result.handleRebalancePositions()
+      expect(mutateAsync).not.toHaveBeenCalled()
+      expect(submitDerive).not.toHaveBeenCalled()
+      expect(error).toHaveBeenCalledWith(expect.stringContaining(symbol))
+    },
+  )
+
+  it("merges derive open positions into current and target portfolios", async () => {
+    const result = await renderBothVenues()
     expect(result.currentPortfolio["ETH-20260327-2000-C"]).toMatchObject({
       kind: "option",
       venue: "derive",

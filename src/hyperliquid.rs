@@ -108,12 +108,39 @@ impl HyperliquidClients {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct PerpDex {
+    universe: Vec<HistoryContract>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryContract {
+    name: String,
+    is_delisted: Option<bool>,
+}
+
+fn builder_markets(dexes: Vec<PerpDex>) -> Vec<Market> {
+    // allPerpMetas puts the native DEX first. It already has a trading catalog.
+    dexes
+        .into_iter()
+        .skip(1)
+        .flat_map(|dex| dex.universe)
+        .filter(|contract| contract.is_delisted != Some(true))
+        .map(|contract| Market::new(contract.name))
+        .collect()
+}
+
 /// Abstraction over Hyperliquid's market data API.
 ///
 /// Enables testing with mock implementations.
 #[async_trait]
 pub(crate) trait Hyperliquid: Send + Sync {
     async fn fetch_market_metadata(&self) -> Result<Vec<MarketMetadata>, HyperliquidError>;
+
+    async fn fetch_builder_markets(&self) -> Result<Vec<Market>, HyperliquidError> {
+        Ok(Vec::new())
+    }
 
     async fn fetch_candles(
         &self,
@@ -168,6 +195,28 @@ impl HyperliquidClient {
 
 #[async_trait]
 impl Hyperliquid for HyperliquidClient {
+    #[instrument(skip(self))]
+    async fn fetch_builder_markets(&self) -> Result<Vec<Market>, HyperliquidError> {
+        let url = format!("{}/info", self.info.http_client.base_url);
+        let dexes = (|| async {
+            self.http
+                .post(&url)
+                .json(&serde_json::json!({"type":"allPerpMetas"}))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Vec<PerpDex>>()
+                .await
+        })
+        .retry(
+            ExponentialBuilder::default()
+                .with_jitter()
+                .with_max_times(self.max_retries),
+        )
+        .await?;
+        Ok(builder_markets(dexes))
+    }
+
     #[instrument(skip(self))]
     async fn fetch_market_metadata(&self) -> Result<Vec<MarketMetadata>, HyperliquidError> {
         // The SDK's typed `meta()` drops `maxLeverage`, so request the raw `meta`
@@ -536,6 +585,24 @@ impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builder_history_keeps_the_exchange_contract_name() -> Result<(), serde_json::Error> {
+        let dexes = serde_json::from_str(
+            r#"[
+            {"universe":[{"name":"BTC"}]},
+            {"universe":[{"name":"xyz:NVDA"},{"name":"xyz:OLD","isDelisted":true}]},
+            {"universe":[]},
+            {"universe":[{"name":"io:NVDA"},{"name":"para:2Y"}]}
+        ]"#,
+        )?;
+        let markets = builder_markets(dexes);
+        assert_eq!(
+            markets.iter().map(Market::as_str).collect::<Vec<_>>(),
+            ["xyz:NVDA", "io:NVDA", "para:2Y"]
+        );
+        Ok(())
+    }
     use chrono::TimeZone;
     use rust_decimal_macros::dec;
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -18,7 +18,17 @@ use tempfile::TempDir;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+async fn mount_builder_mock(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/info"))
+        .and(body_partial_json(json!({"type": "allPerpMetas"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"universe": []}])))
+        .mount(server)
+        .await;
+}
+
 async fn mount_meta_mock(server: &MockServer) {
+    mount_builder_mock(server).await;
     Mock::given(method("POST"))
         .and(path("/info"))
         .and(body_partial_json(json!({"type": "meta"})))
@@ -395,6 +405,7 @@ async fn restart_abandons_running_ingestion_and_scheduler_recovers() {
 }
 
 async fn mount_meta_mock_with_universe(server: &MockServer, universe: serde_json::Value) {
+    mount_builder_mock(server).await;
     Mock::given(method("POST"))
         .and(path("/info"))
         .and(body_partial_json(json!({"type": "meta"})))

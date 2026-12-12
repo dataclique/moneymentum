@@ -116,8 +116,8 @@ pub(crate) enum RefreshError {
     Enablement(#[from] ProjectionError<MarketEnablement>),
 }
 
-/// Refreshes the Hyperliquid universe from the live exchange and returns the
-/// tradable markets: every listed market the operator has not disabled.
+/// Refresh the native trading catalog and return enabled history sources.
+/// Builder contracts are data sources only. They must never inherit native asset IDs.
 ///
 /// Returned [`Market`] values keep the exchange-native coin casing from the
 /// live fetch. Hyperliquid's `candleSnapshot` and `fundingHistory` info
@@ -161,10 +161,12 @@ pub(crate) async fn refresh_markets(
         .map(|(id, _): (MarketId, MarketEnablement)| id.into_symbol())
         .collect();
 
+    let builders = client.fetch_builder_markets().await?;
     let tradable: Vec<Market> = fetched
         .iter()
-        .filter(|market| !disabled.contains(&Symbol::from_raw(market.symbol.as_str())))
         .map(|market| market.symbol.clone())
+        .chain(builders)
+        .filter(|market| !disabled.contains(&Symbol::from_raw(market.as_str())))
         .collect();
 
     let observed_at = catalog_projection
@@ -172,7 +174,7 @@ pub(crate) async fn refresh_markets(
         .await?
         .map(|catalog| catalog.observed_at());
     info!(
-        markets = fetched.len(),
+        markets = tradable.len(),
         observed_at = ?observed_at,
         "markets metadata refreshed"
     );

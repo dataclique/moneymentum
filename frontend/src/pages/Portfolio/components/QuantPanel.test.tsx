@@ -1,3 +1,4 @@
+import userEvent from "@testing-library/user-event"
 import { afterEach, expect, it, vi } from "vitest"
 import { render, screen, fireEvent } from "@solidjs/testing-library"
 import { QuantPanel } from "./QuantPanel"
@@ -32,4 +33,27 @@ it("restores selections and keeps valid windows separately per timeframe", () =>
   expect(screen.getByLabelText("Beta")).toHaveValue(60)
   expect(screen.getByLabelText("Momentum")).toHaveValue(30)
   expect(screen.getByLabelText("Reversion")).toHaveValue(14)
+})
+
+it("applies a lookback with Enter before the dashboard blur shortcut", async () => {
+  const user = userEvent.setup()
+  const blurShortcut = (event: KeyboardEvent) => {
+    if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
+      event.preventDefault()
+      event.target.blur()
+    }
+  }
+  window.addEventListener("keydown", blurShortcut)
+  try {
+    render(() => <QuantPanel />)
+    const input = screen.getByLabelText("Beta")
+    await user.clear(input)
+    await user.type(input, "600")
+    expect(screen.getByRole("button", { name: "Apply" })).toBeEnabled()
+    await user.keyboard("{Enter}")
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled()
+    expect(input).toHaveFocus()
+  } finally {
+    window.removeEventListener("keydown", blurShortcut)
+  }
 })

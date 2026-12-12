@@ -122,6 +122,15 @@ export const QuantPanel = () => {
   return (
     <section class="quant">
       <form
+        on:keydown={event => {
+          // Keep native Enter submission ahead of the dashboard's blur shortcut.
+          if (
+            event.key === "Enter" &&
+            event.target instanceof HTMLInputElement
+          ) {
+            event.stopPropagation()
+          }
+        }}
         onSubmit={e => {
           e.preventDefault()
           if (valid()) apply()
@@ -184,8 +193,11 @@ export const QuantPanel = () => {
             <option>50</option>
           </select>
         </label>
-        <button disabled={!valid() || results.isFetching}>
-          {results.isFetching ? "Loading…" : dirty() ? "Apply" : "Refresh"}
+        <button
+          type="submit"
+          disabled={!valid() || (!dirty() && results.isFetching)}
+        >
+          {dirty() ? "Apply" : results.isFetching ? "Loading…" : "Refresh"}
         </button>
       </form>
       <Show when={!valid()}>

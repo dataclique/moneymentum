@@ -126,30 +126,13 @@ async fn compute(dir: &std::path::Path, settings: Settings) -> Result<Report, Fa
                         continue;
                     }
                     blend(&mut rows);
+                    let start = open - step * i64::from(settings.beta);
+                    let (excluded, missing_close) = coverage(&candles, start, open, rows.len());
                     return Ok(Report {
                         cutoff,
                         lag_bars: (now - cutoff) / step,
-                        missing_close: candles
-                            .iter()
-                            .filter(|(_, series)| {
-                                !series.contains_key(&open)
-                                    && series
-                                        .range((open - step * i64::from(settings.beta))..open)
-                                        .next()
-                                        .is_some()
-                            })
-                            .map(|(name, _)| name.clone())
-                            .collect(),
-                        excluded: candles
-                            .values()
-                            .filter(|series| {
-                                series
-                                    .range((open - step * i64::from(settings.beta))..=open)
-                                    .next()
-                                    .is_some()
-                            })
-                            .count()
-                            .saturating_sub(rows.len()),
+                        missing_close,
+                        excluded,
                         rows,
                     });
                 }
@@ -165,6 +148,20 @@ async fn compute(dir: &std::path::Path, settings: Settings) -> Result<Report, Fa
     })
     .await
     .map_err(|_| BAD_DATA)?
+}
+
+fn coverage(candles: &History, start: i64, open: i64, ranked: usize) -> (usize, Vec<String>) {
+    let mut observed = 0_usize;
+    let mut missing = Vec::new();
+    for (name, series) in candles {
+        if let Some((&latest, _)) = series.range(start..=open).next_back() {
+            observed += 1;
+            if latest < open {
+                missing.push(name.clone());
+            }
+        }
+    }
+    (observed.saturating_sub(ranked), missing)
 }
 
 fn stamp_ms(stamp: &str) -> Result<i64, Failure> {

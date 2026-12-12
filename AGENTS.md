@@ -147,8 +147,8 @@ mechanism. No prefixes like `feat:` or `fix:`.
 
 **Descriptions**: Follow the current
 [pull request template](./.github/PULL_REQUEST_TEMPLATE.md). Read the template
-before drafting or updating a PR and verify the published description against
-it before requesting review.
+before drafting or updating a PR and verify the published description against it
+before requesting review.
 
 ### Every PR is tracked by an issue and the roadmap
 

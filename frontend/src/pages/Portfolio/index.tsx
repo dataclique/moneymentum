@@ -62,6 +62,7 @@ import {
   readDeriveGreeksVisible,
   writeDeriveGreeksVisible,
 } from "@/components/derive-options/deriveChromeStorage"
+import { QuantPanel } from "./components/QuantPanel"
 import { RiskPanel } from "./components/RiskPanel"
 import {
   StagedChangesPanel,
@@ -109,8 +110,9 @@ type PortfolioPanelId =
   | "staged"
   | "factors"
   | "risk"
+  | "quant"
 
-type ClosablePanelId = "performance" | "factors" | "risk"
+type ClosablePanelId = "performance" | "factors" | "risk" | "quant"
 
 type PanelCatalogEntry =
   | {
@@ -163,6 +165,13 @@ const panelCatalog: PanelCatalogEntry[] = [
     component: "staged",
     tabComponent: "stagedTab",
     closable: false,
+  },
+  {
+    id: "quant",
+    title: "QUANT PICKS",
+    component: "quant",
+    tabComponent: "closableTab",
+    closable: true,
   },
   {
     id: "factors",
@@ -853,6 +862,13 @@ const PortfolioPage = () => {
             connectionState={stagedConnectionState()}
             onClearAll={portfolio.handleResetToCurrent}
           />
+        </div>
+      </KeyboardAwareDockviewProviders>
+    ),
+    quant: () => (
+      <KeyboardAwareDockviewProviders>
+        <div class="portfolio-dockview-panel-body">
+          <QuantPanel />
         </div>
       </KeyboardAwareDockviewProviders>
     ),

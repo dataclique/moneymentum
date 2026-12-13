@@ -1044,15 +1044,20 @@ export const usePortfolioState = () => {
     const editable = targetTotalNotional()
     if (sizingBlocked() || editable <= 0) return
     const maximum = (100 * editable) / (editable + lockedNotional())
+    const displayedMaximum = new Decimal(maximum).toFixed(2)
+    const atDisplayedLimit =
+      grossPercentage > 0 && grossPercentage === Number(displayedMaximum)
     if (
       !Number.isFinite(grossPercentage) ||
       grossPercentage < 0 ||
-      grossPercentage > maximum
+      (grossPercentage > maximum && !atDisplayedLimit)
     ) {
-      toast.error("Maximum editable weight is " + maximum.toFixed(2) + "%")
+      toast.error("Maximum editable weight is " + displayedMaximum + "%")
       return
     }
-    const newPercentage = (100 * grossPercentage) / maximum
+    const newPercentage = atDisplayedLimit
+      ? 100
+      : (100 * grossPercentage) / maximum
     clearRebalanceErrorForSymbol(changedSymbol)
     if (!isManualWeightEntry()) {
       redistributeWeights(changedSymbol, newPercentage)

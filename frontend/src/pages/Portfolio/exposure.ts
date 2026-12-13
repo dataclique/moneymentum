@@ -22,6 +22,11 @@ type PerpDex = { readonly name: string } | null
 const invalidSnapshot = (cause: string) =>
   Effect.fail(new ExchangeRequestError({ cause }))
 
+const isNumericString = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.trim() !== "" &&
+  Number.isFinite(Number(value))
+
 const perpEquity = (history: History) => {
   const equity = history
     .find(([period]) => period === "perpDay")?.[1]
@@ -33,7 +38,7 @@ const perpEquity = (history: History) => {
   if (
     !Number.isSafeInteger(timestamp) ||
     !Number.isFinite(new Date(timestamp).getTime()) ||
-    !Number.isFinite(Number(accountValue))
+    !isNumericString(accountValue)
   ) {
     return invalidSnapshot("Invalid perp equity snapshot")
   }
@@ -42,17 +47,16 @@ const perpEquity = (history: History) => {
 }
 
 const signedPosition = (position: VenuePosition, dex: string) => {
+  if (
+    !isNumericString(position.szi) ||
+    !isNumericString(position.positionValue)
+  ) {
+    return invalidSnapshot("Invalid position")
+  }
+
   const size = Number(position.szi)
   const notional = Number(position.positionValue)
-
-  if (
-    !position.szi.trim() ||
-    !position.positionValue.trim() ||
-    (size !== 0 && notional === 0) ||
-    !Number.isFinite(size) ||
-    !Number.isFinite(notional) ||
-    notional < 0
-  ) {
+  if (notional < 0 || (size === 0) !== (notional === 0)) {
     return invalidSnapshot("Invalid position")
   }
 

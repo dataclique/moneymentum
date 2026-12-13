@@ -14,10 +14,14 @@ afterEach(() => {
 const mockVenue = ({
   failedVenue = "",
   timestamp = 2,
+  equity = "600",
+  size,
   positionValue = "2",
 }: {
   failedVenue?: string
   timestamp?: number
+  equity?: string | null
+  size?: string
   positionValue?: string
 } = {}) => {
   vi.stubGlobal(
@@ -35,7 +39,7 @@ const mockVenue = ({
             {
               accountValueHistory: [
                 [1, "500"],
-                [timestamp, "600"],
+                [timestamp, equity],
               ],
             },
           ],
@@ -54,7 +58,7 @@ const mockVenue = ({
           (_, index) => ({
             position: {
               coin: `${dex}${index}`,
-              szi: dex ? "-1" : "1",
+              szi: size ?? (dex ? "-1" : "1"),
               positionValue,
             },
           }),
@@ -106,3 +110,28 @@ it.each(["", " ", "0"])(
     expect(getErrorMessage(failure)).toContain("Invalid position")
   },
 )
+
+it.each([null, "", "  "])("rejects missing equity %j", async equity => {
+  mockVenue({ equity })
+  const failure = await Effect.runPromise(
+    Effect.flip(loadExposure("test", "mainnet", new AbortController().signal)),
+  )
+  expect(getErrorMessage(failure)).toContain("Invalid perp equity snapshot")
+})
+
+it("rejects zero size with outstanding notional", async () => {
+  mockVenue({ size: "0" })
+  const failure = await Effect.runPromise(
+    Effect.flip(loadExposure("test", "mainnet", new AbortController().signal)),
+  )
+  expect(getErrorMessage(failure)).toContain("Invalid position")
+})
+
+it("retains true zero equity and omits flat positions", async () => {
+  mockVenue({ size: "0", positionValue: "0", equity: "0" })
+  const snapshot = await Effect.runPromise(
+    loadExposure("test", "mainnet", new AbortController().signal),
+  )
+  expect(snapshot.equity).toEqual([2, "0"])
+  expect(snapshot.rows).toEqual([])
+})

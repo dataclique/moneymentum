@@ -56,7 +56,7 @@ jobs:
           ZONE: ${{ secrets.GCP_ZONE }}
           PROJECT: ${{ secrets.GCP_PROJECT }}
           HOST_KEY: ${{ secrets.SHARED_HOST_KEY }}
-          DEPLOY_KEY: ${{ secrets.SHARED_DEPLOY_KEY }}
+          DEPLOY_KEY: ${{ secrets.SSH_KEY }}
         run: |
           set -euo pipefail
           umask 077

@@ -300,6 +300,7 @@ describe("portfolio keyboard workflow", () => {
     fireEvent.keyDown(window, { key: "1" })
     expect(activatePanel).toHaveBeenCalledWith("portfolio")
   })
+
   it("toggles side with t and delete with d", () => {
     render(() => <Harness />)
     fireEvent.keyDown(window, { key: "j" })

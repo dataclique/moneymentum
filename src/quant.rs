@@ -1,11 +1,28 @@
 //! Read-only native perpetual research. All horizons count completed bars.
-use crate::{AppState, dataframe, timeframe::Timeframe};
+
+mod signals;
+
 use axum::{Json, extract::State, http::StatusCode};
+use chrono::{DateTime, ParseError, Utc};
+use polars::prelude::{DataFrame, DataType, Float64Chunked, PolarsError, StringChunked};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
+use thiserror::Error;
+use tokio::task::{JoinError, spawn_blocking};
+use tracing::warn;
+
+use crate::{
+    AppState,
+    dataframe::{self, DataFrameError},
+    funding,
+    timeframe::Timeframe,
+};
+use signals::{blend, score};
 
 const HOUR: i64 = 3_600_000;
+
 type Series = BTreeMap<i64, f64>;
 type History = BTreeMap<String, Series>;
 
@@ -17,6 +34,7 @@ pub(super) struct Settings {
     momentum: u32,
     reversion: u32,
 }
+
 #[derive(Serialize, Debug)]
 pub(super) struct Report {
     cutoff: i64,
@@ -25,333 +43,404 @@ pub(super) struct Report {
     missing_close: Vec<String>,
     rows: Vec<Row>,
 }
+
 #[derive(Serialize, Debug)]
 struct Row {
     asset: String,
     beta: f64,
     trend: f64,
-    z: f64,
+    #[serde(rename = "z")]
+    path_z_score: f64,
     momentum: f64,
     reversion: f64,
     score: f64,
 }
 
-type Failure = (StatusCode, &'static str);
-const BAD_DATA: Failure = (
-    StatusCode::UNPROCESSABLE_ENTITY,
-    "Missing or invalid market history",
-);
-const SHORT: Failure = (
-    StatusCode::UNPROCESSABLE_ENTITY,
-    "Incomplete benchmark prices or funding. Shorten the beta window or refresh history.",
-);
+#[derive(Debug, Error)]
+enum RankingError {
+    #[error(transparent)]
+    Archive(#[from] DataFrameError),
+    #[error(transparent)]
+    Column(#[from] PolarsError),
+    #[error(transparent)]
+    Worker(#[from] JoinError),
+    #[error(transparent)]
+    Timestamp(#[from] ParseError),
+    #[error("Timestamp outside the supported market history range")]
+    InvalidTimestamp,
+    #[error("Missing candle or funding archive")]
+    MissingArchive,
+    #[error("Incomplete benchmark prices or funding. Shorten the beta window or refresh history.")]
+    IncompleteHistory,
+    #[error(
+        "Use a native ticker and 2 <= reversion < momentum <= beta <= 5000 bars on 15m, 1h or 1d."
+    )]
+    InvalidSettings,
+}
+
+impl RankingError {
+    fn response(self) -> (StatusCode, String) {
+        match self {
+            Self::InvalidSettings => (StatusCode::BAD_REQUEST, self.to_string()),
+            Self::IncompleteHistory | Self::MissingArchive => {
+                (StatusCode::UNPROCESSABLE_ENTITY, self.to_string())
+            }
+            Self::Archive(_)
+            | Self::Column(_)
+            | Self::Worker(_)
+            | Self::Timestamp(_)
+            | Self::InvalidTimestamp => {
+                warn!(error = %self, "Could not rank market history");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to process market history".to_owned(),
+                )
+            }
+        }
+    }
+}
 
 pub(super) async fn picks(
     State(state): State<Arc<AppState>>,
     Json(settings): Json<Settings>,
-) -> Result<Json<Report>, Failure> {
-    let report = compute(&state.config.data_dir, settings).await?;
-    Ok(Json(report))
+) -> Result<Json<Report>, (StatusCode, String)> {
+    compute(&state.config.data_dir, settings)
+        .await
+        .map(Json)
+        .map_err(RankingError::response)
 }
 
-async fn compute(dir: &std::path::Path, settings: Settings) -> Result<Report, Failure> {
-    let step = match settings.interval {
-        Timeframe::FifteenMin => HOUR / 4,
-        Timeframe::OneHour => HOUR,
-        Timeframe::OneDay => 24 * HOUR,
-        Timeframe::OneWeek => return Err(BAD_DATA),
-    };
-    if settings.beta > 5000
-        || settings.beta < settings.momentum
-        || settings.momentum <= settings.reversion
-        || settings.reversion < 2
-        || settings.benchmark.contains(':')
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Require 2 <= reversion < momentum <= beta <= 5000 bars",
-        ));
-    }
-    let load = |file| dataframe::read_csv(dir.join(file));
+async fn compute(directory: &Path, settings: Settings) -> Result<Report, RankingError> {
+    let step = settings.bar_millis()?;
+    let load = |file| dataframe::read_csv(directory.join(file));
     let (prices, funding) = tokio::try_join!(
         load(settings.interval.file_name()),
-        load(crate::funding::file_name())
-    )
-    .map_err(|_| BAD_DATA)?;
-    let prices = prices.ok_or(BAD_DATA)?;
-    let funding = funding.ok_or(BAD_DATA)?;
-    tokio::task::spawn_blocking(move || {
-        let now = chrono::Utc::now().timestamp_millis();
-        let benchmark = settings.benchmark.to_ascii_uppercase();
-        let mut end = now - step;
-        // Read bounded chunks with a full lookback overlap, so a delayed settlement
-        // or a gap never shortens the requested beta horizon.
+        load(funding::file_name())
+    )?;
+
+    let archives = Archives {
+        prices: prices.ok_or(RankingError::MissingArchive)?,
+        funding: funding.ok_or(RankingError::MissingArchive)?,
+    };
+
+    spawn_blocking(move || archives.latest_report(&settings, step, Utc::now().timestamp_millis()))
+        .await?
+}
+
+impl Settings {
+    fn bar_millis(&self) -> Result<i64, RankingError> {
+        if self.beta > 5000
+            || self.beta < self.momentum
+            || self.momentum <= self.reversion
+            || self.reversion < 2
+            || self.benchmark.is_empty()
+            || !self
+                .benchmark
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(RankingError::InvalidSettings);
+        }
+
+        match self.interval {
+            Timeframe::FifteenMin => Ok(HOUR / 4),
+            Timeframe::OneHour => Ok(HOUR),
+            Timeframe::OneDay => Ok(24 * HOUR),
+            Timeframe::OneWeek => Err(RankingError::InvalidSettings),
+        }
+    }
+}
+
+struct Archives {
+    prices: DataFrame,
+    funding: DataFrame,
+}
+
+struct RankingWindow {
+    prices: History,
+    rates: History,
+    labels: Labels,
+    step: i64,
+    newest: i64,
+}
+
+impl Archives {
+    fn latest_report(
+        &self,
+        settings: &Settings,
+        step: i64,
+        now: i64,
+    ) -> Result<Report, RankingError> {
+        // Overlap chunks by a full beta window. Never shorten a requested horizon.
         let chunk = i64::from(settings.beta).max(96);
-        let window = step * (chunk + i64::from(settings.beta));
+        let span = step * (chunk + i64::from(settings.beta));
+        let mut end = now - step;
+
         loop {
-            let (mut candles, labels) = history(&prices, "ticker", "close", step, end, window)?;
-            let newest = candles
-                .values()
-                .filter_map(|s| s.keys().next_back())
-                .max()
-                .copied()
-                .ok_or(SHORT)?;
-            let (rates, _) = history(
-                &funding,
-                "symbol",
-                "funding_rate",
-                HOUR,
-                newest + step,
-                window,
-            )?;
-            let first = newest - (chunk - 1) * step;
-            if let Some(reference) = candles.remove(&benchmark)
-                && let Some(settlements) = rates.get(&benchmark)
-            {
-                for &open in reference.range(first..).rev().map(|(t, _)| t) {
-                    let cutoff = open + step;
-                    let Some(index) = returns(&reference, settlements, step, cutoff, settings.beta)
-                    else {
-                        continue;
-                    };
-                    let mut rows: Vec<_> = candles
-                        .iter()
-                        .filter_map(|(name, price)| {
-                            let values =
-                                returns(price, rates.get(name)?, step, cutoff, settings.beta)?;
-                            score(&labels.get(name)?.1, &values, &index, &settings)
-                        })
-                        .collect();
-                    if rows.len() < 2 {
-                        continue;
-                    }
-                    blend(&mut rows);
-                    let start = open - step * i64::from(settings.beta);
-                    let (excluded, missing_close) = coverage(&candles, start, open, rows.len());
-                    return Ok(Report {
-                        cutoff,
-                        lag_bars: (now - cutoff) / step,
-                        missing_close,
-                        excluded,
-                        rows,
-                    });
-                }
+            let window = self.window(step, end, span)?;
+            let first = window.newest - (chunk - 1) * step;
+
+            if let Some(report) = window.rank_latest(settings, first, now) {
+                return Ok(report);
             }
-            if !candles
+
+            if !window
+                .prices
                 .values()
-                .any(|s| s.first_key_value().is_some_and(|(t, _)| *t < first))
+                .any(|series| series.range(..first).next().is_some())
             {
-                return Err(SHORT);
+                return Err(RankingError::IncompleteHistory);
             }
+
             end = first - step;
         }
-    })
-    .await
-    .map_err(|_| BAD_DATA)?
-}
-
-fn coverage(candles: &History, start: i64, open: i64, ranked: usize) -> (usize, Vec<String>) {
-    let mut observed = 0_usize;
-    let mut missing = Vec::new();
-    for (name, series) in candles {
-        if let Some((&latest, _)) = series.range(start..=open).next_back() {
-            observed += 1;
-            if latest < open {
-                missing.push(name.clone());
-            }
-        }
     }
-    (observed.saturating_sub(ranked), missing)
+
+    fn window(&self, step: i64, end: i64, span: i64) -> Result<RankingWindow, RankingError> {
+        let candles = Observations::candles(&self.prices, step)?;
+        let newest = candles
+            .readings()
+            .try_fold(None, |latest: Option<i64>, reading| {
+                let time = reading?.time;
+                Ok::<_, RankingError>(latest.max((time <= end).then_some(time)))
+            })?
+            .ok_or(RankingError::IncompleteHistory)?;
+
+        let (prices, labels) = candles.between(newest - span, end)?;
+        let cutoff = newest + step;
+        let (rates, _) = Observations::funding(&self.funding)?.between(cutoff - span, cutoff)?;
+
+        Ok(RankingWindow {
+            prices,
+            rates,
+            labels,
+            step,
+            newest,
+        })
+    }
 }
 
-fn stamp_ms(stamp: &str) -> Result<i64, Failure> {
-    stamp
-        .parse::<i64>()
-        .or_else(|_| chrono::DateTime::parse_from_rfc3339(stamp).map(|d| d.timestamp_millis()))
-        .map_err(|_| BAD_DATA)
+impl RankingWindow {
+    fn rank_latest(&self, settings: &Settings, first: i64, now: i64) -> Option<Report> {
+        let benchmark = settings.benchmark.to_ascii_uppercase();
+        self.prices
+            .get(&benchmark)?
+            .range(first..)
+            .rev()
+            .find_map(|(&open, _)| self.rank_at(settings, &benchmark, open, now))
+    }
+
+    fn net_returns(&self, name: &str, cutoff: i64, count: u32) -> Option<Vec<f64>> {
+        returns(
+            self.prices.get(name)?,
+            self.rates.get(name)?,
+            self.step,
+            cutoff,
+            count,
+        )
+    }
+
+    fn rank_at(&self, settings: &Settings, benchmark: &str, open: i64, now: i64) -> Option<Report> {
+        let cutoff = open + self.step;
+        let index = self.net_returns(benchmark, cutoff, settings.beta)?;
+        let mut rows: Vec<_> = self
+            .prices
+            .keys()
+            .filter(|name| name.as_str() != benchmark)
+            .filter_map(|name| {
+                let asset = self.net_returns(name, cutoff, settings.beta)?;
+                let label = &self.labels.get(name)?.spelling;
+                score(label, &asset, &index, settings)
+            })
+            .collect();
+
+        if rows.len() < 2 {
+            return None;
+        }
+
+        blend(&mut rows);
+        let start = open - self.step * i64::from(settings.beta);
+        let observed = self
+            .prices
+            .iter()
+            .filter(|(name, _)| name.as_str() != benchmark)
+            .filter_map(|(name, series)| {
+                series
+                    .range(start..=open)
+                    .next_back()
+                    .map(|(&latest, _)| (name, latest))
+            })
+            .collect::<Vec<_>>();
+        let missing_close = observed
+            .iter()
+            .filter(|(_, latest)| *latest < open)
+            .map(|(name, _)| name.to_string())
+            .collect();
+
+        Some(Report {
+            cutoff,
+            lag_bars: (now - cutoff) / self.step,
+            excluded: observed.len().saturating_sub(rows.len()),
+            missing_close,
+            rows,
+        })
+    }
 }
 
-type Labels = BTreeMap<String, (i64, String)>;
+struct Label {
+    time: i64,
+    spelling: String,
+}
 
-fn history(
-    df: &polars::prelude::DataFrame,
-    key: &str,
-    value: &str,
+type Labels = BTreeMap<String, Label>;
+
+struct Reading<'archive> {
+    time: i64,
+    name: &'archive str,
+    measurement: f64,
+}
+
+struct Observations<'archive> {
+    timestamps: StringChunked,
+    symbols: &'archive StringChunked,
+    measurements: Float64Chunked,
     step: i64,
-    end: i64,
-    window: i64,
-) -> Result<(History, Labels), Failure> {
-    use polars::prelude::DataType;
-    let strings = |name: &str| {
-        df.column(name)
-            .and_then(polars::prelude::Column::str)
-            .map_err(|_| BAD_DATA)
-    };
-    let times = df
-        .column("timestamp")
-        .and_then(|c| c.cast(&DataType::String))
-        .map_err(|_| BAD_DATA)?;
-    let times = times.str().map_err(|_| BAD_DATA)?;
-    let symbols = strings(key)?;
-    let values = df
-        .column(value)
-        .and_then(|c| c.cast(&DataType::Float64))
-        .map_err(|_| BAD_DATA)?;
-    let values = values.f64().map_err(|_| BAD_DATA)?;
-    let mut out = History::new();
-    let mut labels = Labels::new();
-    let native = |name: &str, v: f64| !name.contains([':', '-']) && v.is_finite();
-    // Limit the maps to the requested window even when archives span years.
-    let start = if key == "ticker" {
-        let latest = times
+}
+
+impl<'archive> Observations<'archive> {
+    fn candles(archive: &'archive DataFrame, step: i64) -> Result<Self, RankingError> {
+        Self::load(archive, "ticker", "close", step)
+    }
+
+    fn funding(archive: &'archive DataFrame) -> Result<Self, RankingError> {
+        Self::load(archive, "symbol", "funding_rate", HOUR)
+    }
+
+    fn load(
+        archive: &'archive DataFrame,
+        symbol_column: &str,
+        measurement_column: &str,
+        step: i64,
+    ) -> Result<Self, RankingError> {
+        let timestamps = archive.column("timestamp")?.cast(&DataType::String)?;
+        let symbols = archive.column(symbol_column)?.str()?;
+        let measurements = archive
+            .column(measurement_column)?
+            .cast(&DataType::Float64)?;
+        Ok(Self {
+            timestamps: timestamps.str()?.clone(),
+            symbols,
+            measurements: measurements.f64()?.clone(),
+            step,
+        })
+    }
+
+    fn readings(&self) -> impl Iterator<Item = Result<Reading<'_>, RankingError>> {
+        self.timestamps
             .into_iter()
-            .zip(symbols)
-            .zip(values)
-            .filter_map(|((t, s), v)| {
-                if !native(s?, v?) {
+            .zip(self.symbols)
+            .zip(&self.measurements)
+            .filter_map(|((timestamp, name), measurement)| {
+                let name = name?;
+                let measurement = measurement?;
+                // Builder contracts use colons on the wire and hyphens in the archive.
+                if name.contains([':', '-']) || !measurement.is_finite() {
                     return None;
                 }
-                stamp_ms(t?).ok().map(|ms| ms.div_euclid(step) * step)
+
+                Some(stamp_ms(timestamp?).map(|millis| Reading {
+                    time: millis.div_euclid(self.step) * self.step,
+                    name,
+                    measurement,
+                }))
             })
-            .filter(|t| *t <= end)
-            .max()
-            .ok_or(SHORT)?;
-        latest - window
-    } else {
-        end - window
-    };
-    for ((stamp, name), v) in times.into_iter().zip(symbols).zip(values) {
-        let (Some(stamp), Some(name), Some(v)) = (stamp, name, v) else {
-            continue;
-        };
-        // Builder contracts use colons on the wire and hyphens in the archive.
-        if !native(name, v) {
-            continue;
-        }
-        let raw = stamp_ms(stamp)?;
-        let t = raw.div_euclid(step) * step;
-        if t < start || t > end {
-            continue;
-        }
-        let canonical = name.to_ascii_uppercase();
-        // Use the latest candle spelling on screen, independent of funding casing.
-        if key == "ticker" && labels.get(&canonical).is_none_or(|(latest, _)| t > *latest) {
-            labels.insert(canonical.clone(), (t, name.to_owned()));
-        }
-        let slot = out.entry(canonical).or_default().entry(t);
-        slot.and_modify(|old| {
-            if old.to_bits() != v.to_bits() {
-                *old = f64::NAN;
-            }
-        })
-        .or_insert(v);
     }
-    Ok((out, labels))
+
+    fn between(&self, start: i64, end: i64) -> Result<(History, Labels), RankingError> {
+        let mut history = History::new();
+        let mut labels = Labels::new();
+
+        for reading in self.readings() {
+            let Reading {
+                time,
+                name,
+                measurement,
+            } = reading?;
+            if !(start..=end).contains(&time) {
+                continue;
+            }
+
+            let canonical = name.to_ascii_uppercase();
+            if labels.get(&canonical).is_none_or(|label| time > label.time) {
+                labels.insert(
+                    canonical.clone(),
+                    Label {
+                        time,
+                        spelling: name.to_owned(),
+                    },
+                );
+            }
+
+            // Conflicting duplicate readings invalidate the bar.
+            history
+                .entry(canonical)
+                .or_default()
+                .entry(time)
+                .and_modify(|previous| {
+                    if previous.to_bits() != measurement.to_bits() {
+                        *previous = f64::NAN;
+                    }
+                })
+                .or_insert(measurement);
+        }
+
+        Ok((history, labels))
+    }
+}
+
+fn stamp_ms(stamp: &str) -> Result<i64, RankingError> {
+    let millis = match stamp.parse::<i64>() {
+        Ok(value) => value,
+        Err(_) => DateTime::parse_from_rfc3339(stamp)?.timestamp_millis(),
+    };
+    (0..=DateTime::<Utc>::MAX_UTC.timestamp_millis())
+        .contains(&millis)
+        .then_some(millis)
+        .ok_or(RankingError::InvalidTimestamp)
 }
 
 fn returns(prices: &Series, rates: &Series, step: i64, end: i64, count: u32) -> Option<Vec<f64>> {
     (0..count)
         .rev()
-        .map(|i| {
-            let close = end - i64::from(i) * step;
-            let p = *prices.get(&(close - step))?;
+        .map(|offset| {
+            let close = end - i64::from(offset) * step;
+            let price = *prices.get(&(close - step))?;
             let prior = *prices.get(&(close - 2 * step))?;
-            let mut net = p / prior - 1.;
+            let mut net = price / prior - 1.;
+
             for hour in ((close - step) / HOUR + 1)..=close / HOUR {
                 net -= rates.get(&(hour * HOUR))?;
             }
-            (prior > 0. && p > 0. && net.is_finite()).then_some(net)
+
+            (prior > 0. && price > 0. && net.is_finite()).then_some(net)
         })
         .collect()
 }
 
-fn score(name: &str, asset: &[f64], index: &[f64], s: &Settings) -> Option<Row> {
-    let mean = index.iter().sum::<f64>() / f64::from(s.beta);
-    let variance = index.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
-    let beta = asset
-        .iter()
-        .zip(index)
-        .map(|(a, b)| a * (b - mean))
-        .sum::<f64>()
-        / variance;
-    let mut total = 0.;
-    let mut length = 0.;
-    let mut path = 1.;
-    let mut average = 0.;
-    let mut squares = 0.;
-    for (i, (a, b)) in asset
-        .iter()
-        .zip(index)
-        .rev()
-        .take(s.momentum as usize)
-        .rev()
-        .enumerate()
-    {
-        let r = a - beta * b;
-        if r <= -1. {
-            return None;
-        }
-        let log = r.ln_1p();
-        total += log;
-        length += log.abs();
-        let n = u32::try_from(i).ok()? + 1;
-        if n > s.momentum - s.reversion {
-            let delta = path - average;
-            average += delta / f64::from(n - (s.momentum - s.reversion));
-            squares = delta.mul_add(path - average, squares);
-            path *= 1. + r;
-        }
-    }
-    let z = (path - average) / (squares / f64::from(s.reversion - 1)).sqrt();
-    let trend = total.exp_m1() * total.abs() / length;
-    (trend.is_finite() && z.is_finite()).then(|| Row {
-        asset: name.to_owned(),
-        beta,
-        trend,
-        z,
-        momentum: 0.,
-        reversion: 0.,
-        score: 0.,
-    })
-}
-
-fn rank(values: &[f64], x: f64) -> f64 {
-    let balance = values
-        .iter()
-        .map(|v| {
-            if *v < x {
-                1.
-            } else if *v > x {
-                -1.
-            } else {
-                0.
-            }
-        })
-        .sum::<f64>();
-    balance / f64::from(u32::try_from(values.len() - 1).unwrap_or(u32::MAX))
-}
-
-fn blend(rows: &mut [Row]) {
-    let trend: Vec<_> = rows.iter().map(|r| r.trend).collect();
-    let z: Vec<_> = rows.iter().map(|r| r.z).collect();
-    for r in rows.iter_mut() {
-        r.momentum = rank(&trend, r.trend);
-        r.reversion = -rank(&z, r.z);
-        r.score = r.momentum.midpoint(r.reversion);
-    }
-    rows.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.asset.cmp(&b.asset)));
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write;
+    use std::fs;
+    use tempfile::tempdir;
+
     use super::*;
 
     #[tokio::test]
     async fn archive_filters_builders_and_incomplete_history() {
-        use std::fmt::Write;
-        let dir = tempfile::tempdir().unwrap();
+        let archive_dir = tempdir().unwrap();
         let mut candles = String::from("timestamp,ticker,close\n");
         let mut funding = String::from("timestamp,symbol,funding_rate\n");
+
         for (name, last) in [
             ("BTC", 101),
             ("A", 104),
@@ -368,16 +457,18 @@ mod tests {
             }
         }
         candles.push_str("2026-01-01T03:00:00.000Z,D,100.0\n");
+
         // A later builder bar must not push the first native close out of the sample.
         candles.push_str("2026-01-01T05:00:00.000Z,xyz-NVDA,99.0\n");
         // The new native close arrived before the funding settlement.
         candles.push_str("2026-01-01T05:00:00.000Z,BTC,105.0\n");
         candles = candles.replace("00:00:00.000Z,A,", "00:00:00.000Z,a,");
         funding = funding.replace(",B,", ",b,");
-        std::fs::write(dir.path().join("ohlcv_1h.csv"), candles).unwrap();
-        std::fs::write(dir.path().join("funding_rate1h.csv"), funding).unwrap();
+        fs::write(archive_dir.path().join("ohlcv_1h.csv"), candles).unwrap();
+        fs::write(archive_dir.path().join("funding_rate1h.csv"), funding).unwrap();
+
         let report = compute(
-            dir.path(),
+            archive_dir.path(),
             Settings {
                 interval: Timeframe::OneHour,
                 benchmark: "BTC".into(),
@@ -388,6 +479,7 @@ mod tests {
         )
         .await
         .unwrap();
+
         assert_eq!(report.cutoff, stamp_ms("2026-01-01T05:00:00Z").unwrap());
         assert_eq!(report.excluded, 2);
         assert_eq!(report.missing_close, ["D"]);
@@ -396,43 +488,30 @@ mod tests {
             report
                 .rows
                 .iter()
-                .all(|r| matches!(r.asset.as_str(), "A" | "B"))
+                .all(|row| matches!(row.asset.as_str(), "A" | "B"))
         );
     }
 
     #[test]
-    fn opposing_signals_cancel_and_ties_split_rank() {
-        assert!((rank(&[1., 2., 2.], 2.) - 0.5).abs() < 1e-12);
-        let mut rows = [(1., 1.), (2., 3.), (3., 2.)].map(|(trend, z)| Row {
-            asset: String::new(),
-            beta: 0.,
-            trend,
-            z,
-            momentum: 0.,
-            reversion: 0.,
-            score: 0.,
-        });
-        blend(&mut rows);
-        let scores = rows.map(|r| r.score);
-        assert!(
-            scores
-                .iter()
-                .zip([0.5, 0., -0.5])
-                .all(|(x, y)| (x - y).abs() < 1e-12)
-        );
+    fn rejects_out_of_range_timestamps_before_bucketing() {
+        assert!(stamp_ms(&i64::MIN.to_string()).is_err());
+        assert!(stamp_ms(&i64::MAX.to_string()).is_err());
     }
 
     #[test]
     fn daily_bar_charges_each_hour_once() {
         let prices = Series::from([(0, 100.), (24 * HOUR, 100.)]);
-        let funding = (25..=48).map(|h| (h * HOUR, 0.001)).collect::<Series>();
+        let funding = (25..=48)
+            .map(|hour| (hour * HOUR, 0.001))
+            .collect::<Series>();
         let net = returns(&prices, &funding, 24 * HOUR, 48 * HOUR, 1).unwrap();
+
         assert!((net.first().unwrap() + 0.024).abs() < 1e-12);
     }
 
     #[test]
     fn trend_and_reversion_use_different_windows() {
-        let s = Settings {
+        let settings = Settings {
             interval: Timeframe::OneHour,
             benchmark: "BTC".into(),
             beta: 4,
@@ -440,9 +519,10 @@ mod tests {
             reversion: 2,
         };
         let index = [0.01, -0.01, 0., 0.];
-        let row = score("X", &[0.01, -0.01, 0.1, -0.05], &index, &s).unwrap();
+        let row = score("X", &[0.01, -0.01, 0.1, -0.05], &index, &settings).unwrap();
+
         assert!((row.beta - 1.).abs() < 1e-12);
-        assert!((row.z - (1.045 - 1.05) / 0.005_f64.sqrt()).abs() < 1e-10);
+        assert!((row.path_z_score - (1.045 - 1.05) / 0.005_f64.sqrt()).abs() < 1e-10);
         assert!(
             (row.trend - 0.045 * 1.045_f64.ln() / (1.1_f64.ln() - 0.95_f64.ln())).abs() < 1e-10
         );
@@ -450,8 +530,11 @@ mod tests {
 
     #[test]
     fn funding_hits_only_the_settlement_bar() {
-        let prices = (0..=4).map(|i| (i * HOUR / 4, 100.)).collect::<Series>();
+        let prices = (0..=4)
+            .map(|bar| (bar * HOUR / 4, 100.))
+            .collect::<Series>();
         let funding = Series::from([(HOUR, 0.01)]);
+
         assert_eq!(
             returns(&prices, &funding, HOUR / 4, 5 * HOUR / 4, 4),
             Some(vec![0., 0., -0.01, 0.])

@@ -1,25 +1,28 @@
 import * as Effect from "effect/Effect"
-import { createEffect, createSignal, For, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js"
 import { useQuery } from "@tanstack/solid-query"
+import { getErrorMessage } from "@/lib/error-message"
 import { postJson } from "@/lib/http"
 import "./quant.css"
 
 interface PickRow {
-  asset: string
-  beta: number
-  trend: number
-  z: number
-  momentum: number
-  reversion: number
-  score: number
+  readonly asset: string
+  readonly beta: number
+  readonly trend: number
+  readonly z: number
+  readonly momentum: number
+  readonly reversion: number
+  readonly score: number
 }
+
 interface Report {
-  cutoff: number
-  lag_bars: number
-  excluded: number
-  missing_close?: string[]
-  rows: PickRow[]
+  readonly cutoff: number
+  readonly lag_bars: number
+  readonly excluded: number
+  readonly missing_close?: string[]
+  readonly rows: PickRow[]
 }
+
 const defaults = {
   interval: "1h",
   benchmark: "BTC",
@@ -27,73 +30,136 @@ const defaults = {
   momentum: 240,
   reversion: 48,
 }
-const signed = (n: number) => (n > 0 ? "+" : "") + n.toFixed(3)
-const tone = (n: number) => (n > 0 ? "positive" : n < 0 ? "negative" : "")
+
+const signed = (score: number) => (score > 0 ? "+" : "") + score.toFixed(3)
+
+const tone = (score: number) =>
+  score > 0 ? "positive" : score < 0 ? "negative" : ""
+
 const windows = ["beta", "momentum", "reversion"] as const
 
 const key = "moneymentum.quant-picks.v1"
-const read = (name: string) => {
-  try {
-    return localStorage.getItem(key + name)
-  } catch {
-    return null
-  }
-}
-const validWindows = (v: typeof defaults) =>
-  windows.every(k => Number.isInteger(v[k])) &&
-  v.beta <= 5000 &&
-  v.beta >= v.momentum &&
-  v.momentum > v.reversion &&
-  v.reversion >= 2
+
+const read = (name: string) =>
+  Effect.try(() => localStorage.getItem(key + name)).pipe(
+    Effect.orElseSucceed(() => null),
+    Effect.runSync,
+  )
+
+const validBenchmark = (ticker: string) => /^[a-zA-Z0-9_]+$/.test(ticker)
+
+const validWindows = (settings: typeof defaults) =>
+  windows.every(windowName => Number.isInteger(settings[windowName])) &&
+  settings.beta <= 5000 &&
+  settings.beta >= settings.momentum &&
+  settings.momentum > settings.reversion &&
+  settings.reversion >= 2
+
 const lookbacks = (interval: string) => {
   const values = read("." + interval)
     ?.split(",")
     .map(Number)
+
   if (values?.length === 3) {
     const [beta = 0, momentum = 0, reversion = 0] = values
     if (validWindows({ ...defaults, beta, momentum, reversion })) {
       return { beta, momentum, reversion }
     }
   }
+
   return interval === "1d"
     ? { beta: 20, momentum: 10, reversion: 4 }
     : { beta: 480, momentum: 240, reversion: 48 }
 }
 
+const RankedSide = (props: {
+  readonly side: "Long" | "Short"
+  readonly rows: readonly PickRow[]
+  readonly count: number
+}) => {
+  const picks = createMemo(() => {
+    const ranked =
+      props.side === "Long"
+        ? props.rows.filter(row => row.score > 0)
+        : props.rows.filter(row => row.score < 0).reverse()
+
+    return ranked.slice(0, props.count)
+  })
+
+  return (
+    <div>
+      <h3 class={props.side === "Long" ? "positive" : "negative"}>
+        {props.side} <small>{picks().length}</small>
+      </h3>
+      <div class="rank header">
+        <span>Asset</span>
+        <span>Momentum</span>
+        <span>Reversion</span>
+        <span>Blend</span>
+      </div>
+      <For each={picks()} fallback={<p>No qualifying scores</p>}>
+        {row => (
+          <details>
+            <summary class="rank">
+              <strong>{row.asset}</strong>
+              <For each={[row.momentum, row.reversion, row.score]}>
+                {score => <span class={tone(score)}>{signed(score)}</span>}
+              </For>
+            </summary>
+            <p>
+              Beta {signed(row.beta)} · Efficiency-adjusted return{" "}
+              {signed(row.trend * 100)}% · Path z {signed(row.z)}
+            </p>
+          </details>
+        )}
+      </For>
+    </div>
+  )
+}
+
 export const QuantPanel = () => {
   const interval =
-    ["15m", "1h", "1d"].find(v => v === read(".interval")) ?? defaults.interval
+    ["15m", "1h", "1d"].find(option => option === read(".interval")) ??
+    defaults.interval
+  const savedBenchmark = read(".benchmark")
   const benchmark =
-    ["BTC", "ETH", "SOL"].find(v => v === read(".benchmark")) ??
-    defaults.benchmark
+    savedBenchmark && validBenchmark(savedBenchmark)
+      ? savedBenchmark
+      : defaults.benchmark
   const initial = { interval, benchmark, ...lookbacks(interval) }
   const [draft, setDraft] = createSignal(initial)
   const [params, setParams] = createSignal(initial)
   const [count, setCount] = createSignal(
-    [5, 10, 20, 50].find(v => v === Number(read(".count"))) ?? 10,
+    [5, 10, 20, 50].find(option => option === Number(read(".count"))) ?? 10,
   )
+
   // createEffect: persist selections across Dockview remounts, ignoring partial number edits.
   createEffect(() => {
-    const v = draft()
-    try {
-      localStorage.setItem(key + ".interval", v.interval)
-      localStorage.setItem(key + ".benchmark", v.benchmark)
-      localStorage.setItem(key + ".count", String(count()))
-      if (validWindows(v)) {
+    const settings = draft()
+    const perSide = count()
+
+    Effect.try(() => {
+      localStorage.setItem(key + ".interval", settings.interval)
+      if (validBenchmark(settings.benchmark)) {
+        localStorage.setItem(key + ".benchmark", settings.benchmark)
+      }
+      localStorage.setItem(key + ".count", String(perSide))
+      if (validWindows(settings)) {
         localStorage.setItem(
-          key + "." + v.interval,
-          windows.map(k => v[k]).join(","),
+          key + "." + settings.interval,
+          windows.map(windowName => settings[windowName]).join(","),
         )
       }
-    } catch {
-      /* Storage can be disabled. */
-    }
+    }).pipe(Effect.ignore, Effect.runSync)
   })
+
   const dirty = () =>
-    windows.some(k => draft()[k] !== params()[k]) ||
+    windows.some(windowName => draft()[windowName] !== params()[windowName]) ||
     draft().interval !== params().interval ||
     draft().benchmark !== params().benchmark
-  const valid = () => validWindows(draft())
+
+  const valid = () => validBenchmark(draft().benchmark) && validWindows(draft())
+
   const results = useQuery(() => {
     const body = params()
     return {
@@ -104,23 +170,16 @@ export const QuantPanel = () => {
         Effect.runPromise(
           postJson<Report>(`${import.meta.env.BASE_URL}api/quant`, body, {
             signal,
-          }).pipe(
-            Effect.catchTag("HttpStatusError", error =>
-              Effect.fail(
-                new Error(
-                  error.detail ??
-                    `Ranking request failed (HTTP ${error.status})`,
-                ),
-              ),
-            ),
-          ),
+          }),
         ),
     }
   })
+
   const apply = () => {
     if (dirty()) setParams({ ...draft() })
     else void results.refetch()
   }
+
   return (
     <section class="quant">
       <form
@@ -133,28 +192,35 @@ export const QuantPanel = () => {
             event.stopPropagation()
           }
         }}
-        onSubmit={e => {
-          e.preventDefault()
+        onSubmit={event => {
+          event.preventDefault()
           if (valid()) apply()
         }}
       >
         <label>
           Benchmark
-          <select
+          <input
+            list="quant-benchmarks"
             value={draft().benchmark}
-            onChange={e =>
-              setDraft({ ...draft(), benchmark: e.currentTarget.value })
+            onInput={event =>
+              setDraft({
+                ...draft(),
+                benchmark: event.currentTarget.value.trim(),
+              })
             }
-          >
-            <For each={["BTC", "ETH", "SOL"]}>{b => <option>{b}</option>}</For>
-          </select>
+          />
+          <datalist id="quant-benchmarks">
+            <For each={["BTC", "ETH", "SOL"]}>
+              {benchmarkName => <option value={benchmarkName} />}
+            </For>
+          </datalist>
         </label>
         <label>
           Bars
           <select
             value={draft().interval}
-            onChange={e => {
-              const interval = e.currentTarget.value
+            onChange={event => {
+              const interval = event.currentTarget.value
               setDraft({
                 ...draft(),
                 interval,
@@ -168,16 +234,19 @@ export const QuantPanel = () => {
           </select>
         </label>
         <For each={windows}>
-          {k => (
+          {windowName => (
             <label>
-              {k.charAt(0).toUpperCase() + k.slice(1)}
+              {windowName.charAt(0).toUpperCase() + windowName.slice(1)}
               <input
                 type="number"
                 min="2"
                 max="5000"
-                value={draft()[k]}
-                onInput={e =>
-                  setDraft({ ...draft(), [k]: e.currentTarget.valueAsNumber })
+                value={draft()[windowName]}
+                onInput={event =>
+                  setDraft({
+                    ...draft(),
+                    [windowName]: event.currentTarget.valueAsNumber,
+                  })
                 }
               />
             </label>
@@ -187,7 +256,7 @@ export const QuantPanel = () => {
           Per side
           <select
             value={String(count())}
-            onChange={e => setCount(Number(e.currentTarget.value))}
+            onChange={event => setCount(Number(event.currentTarget.value))}
           >
             <option>5</option>
             <option>10</option>
@@ -204,13 +273,12 @@ export const QuantPanel = () => {
       </form>
       <Show when={!valid()}>
         <p role="alert">
-          Use whole bars. Beta ≥ momentum &gt; reversion ≥ 2. Maximum 5,000.
+          Use a native ticker and whole bars. Beta ≥ momentum &gt; reversion ≥
+          2. Maximum 5,000.
         </p>
       </Show>
       <Show when={results.isError}>
-        <p role="alert">
-          {results.error?.message ?? "Ranking request failed."}
-        </p>
+        <p role="alert">{getErrorMessage(results.error)}</p>
       </Show>
       <Show when={results.data}>
         {report => (
@@ -266,49 +334,8 @@ export const QuantPanel = () => {
               </p>
             </details>
             <div class="books">
-              <For each={["Long", "Short"]}>
-                {side => {
-                  const picks = () =>
-                    (side === "Long"
-                      ? report().rows.filter(r => r.score > 0)
-                      : report()
-                          .rows.filter(r => r.score < 0)
-                          .reverse()
-                    ).slice(0, count())
-                  return (
-                    <div>
-                      <h3 class={side === "Long" ? "positive" : "negative"}>
-                        {side} <small>{picks().length}</small>
-                      </h3>
-                      <div class="rank header">
-                        <span>Asset</span>
-                        <span>Momentum</span>
-                        <span>Reversion</span>
-                        <span>Blend</span>
-                      </div>
-                      <For
-                        each={picks()}
-                        fallback={<p>No qualifying scores</p>}
-                      >
-                        {r => (
-                          <details>
-                            <summary class="rank">
-                              <strong>{r.asset}</strong>
-                              <For each={[r.momentum, r.reversion, r.score]}>
-                                {n => <span class={tone(n)}>{signed(n)}</span>}
-                              </For>
-                            </summary>
-                            <p>
-                              Beta {signed(r.beta)} · Efficiency-adjusted return{" "}
-                              {signed(r.trend * 100)}% · Path z {signed(r.z)}
-                            </p>
-                          </details>
-                        )}
-                      </For>
-                    </div>
-                  )
-                }}
-              </For>
+              <RankedSide side="Long" rows={report().rows} count={count()} />
+              <RankedSide side="Short" rows={report().rows} count={count()} />
             </div>
           </>
         )}

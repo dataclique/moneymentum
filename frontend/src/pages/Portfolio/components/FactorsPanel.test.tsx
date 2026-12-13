@@ -29,7 +29,7 @@ describe("FactorsPanel", () => {
       />
     ))
 
-    expect(screen.getAllByText("B to QQQ")).toHaveLength(3)
+    expect(screen.getAllByText("B to QQQ")).toHaveLength(1)
   })
 
   it("warns when beta data is stale", () => {

@@ -1,3 +1,4 @@
+import { portfolioTitle, builderPositions, type Exposure } from "./exposure"
 import {
   createEffect,
   createMemo,
@@ -208,12 +209,14 @@ const bitcoinBetaBenchmark: BetaBenchmark = {
   lookback: "365 calendar days",
 }
 
-const VenueBalancesHeader = () => {
+const VenueBalancesHeader = (props: { book?: Exposure }) => {
   const { data: walletSettings } = useWalletSettings()
 
   const connectedVenues = () =>
     walletSettings().venues.filter(
-      venue => venue.connected && venue.balanceUsd !== null,
+      venue =>
+        venue.connected &&
+        (venue.id === "hyperliquid" || venue.balanceUsd !== null),
     )
 
   return (
@@ -233,7 +236,22 @@ const VenueBalancesHeader = () => {
               {venue.id === "hyperliquid" ? "Hyperliquid" : "Derive"}
             </span>
             <span class="font-mono text-[12px]">
-              ${formatUsdBalance(venue.balanceUsd ?? 0)}
+              <Show
+                when={venue.id === "hyperliquid"}
+                fallback={`$${formatUsdBalance(venue.balanceUsd ?? 0)}`}
+              >
+                <Show
+                  when={props.book?.equity}
+                  fallback="Perp equity unavailable"
+                >
+                  {point => (
+                    <span title={new Date(point()[0]).toISOString()}>
+                      Perp equity ${formatUsdBalance(Number(point()[1]))} ·{" "}
+                      {new Date(point()[0]).toLocaleTimeString()}
+                    </span>
+                  )}
+                </Show>
+              </Show>
             </span>
           </div>
         )}
@@ -284,6 +302,7 @@ const LockedTab = (props: IDockviewPanelHeaderProps) => {
 
 const LockedTabWithDigit = (
   props: IDockviewPanelHeaderProps & {
+    displayTitle?: string
     digit: string
     trailing?: import("solid-js").JSX.Element
   },
@@ -296,7 +315,7 @@ const LockedTabWithDigit = (
       class="dv-default-tab portfolio-dockview-tab"
     >
       <span class="dv-default-tab-content portfolio-dockview-tab-title">
-        {title()}
+        {props.displayTitle ?? title()}
       </span>
       <kbd class="ml-1 rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
         {props.digit}
@@ -622,25 +641,38 @@ const PortfolioPage = () => {
     writeDeriveGreeksVisible(deriveGreeksVisible())
   })
 
-  const betaResult = useBeta(
-    () => portfolio.targetPortfolio,
-    () => portfolio.readonlyBetaPositions,
-    () => bitcoinBetaBenchmark,
-  )
-
   const tickersQuery = useHyperliquidTickers()
   const fundingRatesQuery = useHyperliquidFundingRates()
   const screenerSymbols = () => tickersQuery.data ?? []
   const fundingRatesByBaseSymbol = () => fundingRatesQuery.data ?? {}
 
-  const targetPositionCount = createMemo(
-    () => Object.keys(portfolio.targetPortfolio).length,
+  const book = () => portfolio.book
+  const builders = () => book()?.builders ?? []
+  const extra = createMemo(() => builderPositions(builders()))
+  const displayTargets = createMemo(() => ({
+    ...portfolio.targetPortfolio,
+    ...extra(),
+  }))
+  const displayCurrent = createMemo(() => ({
+    ...portfolio.currentPortfolio,
+    ...extra(),
+  }))
+  const tabTitle = createMemo(() =>
+    portfolioTitle(displayCurrent(), displayTargets()),
+  )
+  const gross = createMemo(
+    () => portfolio.targetTotalNotional + portfolio.lockedNotional,
+  )
+  const betaResult = useBeta(
+    () => displayTargets(),
+    () => portfolio.readonlyBetaPositions,
+    () => bitcoinBetaBenchmark,
   )
 
   // createEffect: keep PORTFOLIO tab title count in sync
   createEffect(() => {
-    const count = targetPositionCount()
-    dockviewApi()?.getPanel("portfolio")?.api.setTitle(`PORTFOLIO (${count})`)
+    const label = tabTitle()
+    dockviewApi()?.getPanel("portfolio")?.api.setTitle(label)
   })
 
   onMount(() => {
@@ -684,6 +716,7 @@ const PortfolioPage = () => {
     <KeyboardAwareDockviewProviders>
       <LockedTabWithDigit
         {...props}
+        displayTitle={tabTitle()}
         digit={PANEL_DIGIT_BY_ID.portfolio}
         trailing={
           <PortfolioSettingsMenu
@@ -743,46 +776,55 @@ const PortfolioPage = () => {
     portfolio: (_props: IDockviewPanelProps) => (
       <KeyboardAwareDockviewProviders>
         <div class="portfolio-dockview-panel-body">
-          <PositionsPanel
-            currentPortfolio={portfolio.currentPortfolio}
-            targetPortfolio={portfolio.targetPortfolio}
-            deletedArchive={portfolio.deletedArchive}
-            errorsBySymbol={portfolio.errorsBySymbol}
-            isLoading={portfolio.isPositionsLoading}
-            fundingIsLoading={fundingRatesQuery.isLoading}
-            leverageLimitsIsLoading={portfolio.isLeverageLimitsLoading}
-            leverageLimitsMap={portfolio.leverageLimitsMap}
-            _isRebalancing={portfolio.isRebalancing}
-            isPrecise={portfolio.isPrecise}
-            onRemove={portfolio.handleRemoveToken}
-            onUndoRemove={portfolio.handleUndoRemoveToken}
-            onSideChange={portfolio.handleSideChange}
-            onLeverageChange={portfolio.handleLeverageChange}
-            onNotionalChange={portfolio.handleNotionalChange}
-            onWeightChange={portfolio.handleWeightChange}
-            fundingRatesByBaseSymbol={fundingRatesByBaseSymbol()}
-            targetTotalNotional={portfolio.targetTotalNotional}
-            symbolsBelowMinimum={portfolio.symbolsBelowMinimum}
-            symbolsDeltaBelowMinimum={portfolio.symbolsDeltaBelowMinimum}
-            hasTotalWeightExceeded={portfolio.hasTotalWeightExceeded}
-            hasUnderAllocation={portfolio.hasUnderAllocation}
-            targetAllocationPercent={portfolio.targetAllocationPercent}
-            readonlyBtcRows={portfolio.readonlyBtcRows}
-            isReadonlyBtcLoading={portfolio.isReadonlyBtcLoading}
-            readonlyBtcError={portfolio.readonlyBtcError}
-            readonlyBtcValidationError={portfolio.readonlyBtcValidationError}
-            onAddReadonlyBtcAddress={portfolio.addReadonlyBtcAddress}
-            onRemoveReadonlyBtcAddress={portfolio.removeReadonlyBtcAddress}
-            onReadonlyBtcIncludeInBetaChange={
-              portfolio.setReadonlyBtcIncludeInBeta
-            }
-            metricVisibility={metricVisibility()}
-            isBalanceLoading={portfolio.isBalanceLoading}
-            targetCrossAccountLeverage={portfolio.targetCrossAccountLeverage}
-            onCrossAccountLeverageChange={
-              portfolio.handleCrossAccountLeverageChange
-            }
-          />
+          <div class="flex h-full flex-col">
+            <div class="min-h-0 flex-1">
+              <PositionsPanel
+                sizingBlocked={portfolio.sizingBlocked}
+                currentPortfolio={displayCurrent()}
+                targetPortfolio={displayTargets()}
+                deletedArchive={portfolio.deletedArchive}
+                errorsBySymbol={portfolio.errorsBySymbol}
+                isLoading={portfolio.isPositionsLoading}
+                fundingIsLoading={fundingRatesQuery.isLoading}
+                leverageLimitsIsLoading={portfolio.isLeverageLimitsLoading}
+                leverageLimitsMap={portfolio.leverageLimitsMap}
+                _isRebalancing={portfolio.isRebalancing}
+                isPrecise={portfolio.isPrecise}
+                onRemove={portfolio.handleRemoveToken}
+                onUndoRemove={portfolio.handleUndoRemoveToken}
+                onSideChange={portfolio.handleSideChange}
+                onLeverageChange={portfolio.handleLeverageChange}
+                onNotionalChange={portfolio.handleNotionalChange}
+                onWeightChange={portfolio.handleWeightChange}
+                fundingRatesByBaseSymbol={fundingRatesByBaseSymbol()}
+                targetTotalNotional={gross()}
+                symbolsBelowMinimum={portfolio.symbolsBelowMinimum}
+                symbolsDeltaBelowMinimum={portfolio.symbolsDeltaBelowMinimum}
+                hasTotalWeightExceeded={portfolio.hasTotalWeightExceeded}
+                hasUnderAllocation={portfolio.hasUnderAllocation}
+                targetAllocationPercent={portfolio.targetAllocationPercent}
+                readonlyBtcRows={portfolio.readonlyBtcRows}
+                isReadonlyBtcLoading={portfolio.isReadonlyBtcLoading}
+                readonlyBtcError={portfolio.readonlyBtcError}
+                readonlyBtcValidationError={
+                  portfolio.readonlyBtcValidationError
+                }
+                onAddReadonlyBtcAddress={portfolio.addReadonlyBtcAddress}
+                onRemoveReadonlyBtcAddress={portfolio.removeReadonlyBtcAddress}
+                onReadonlyBtcIncludeInBetaChange={
+                  portfolio.setReadonlyBtcIncludeInBeta
+                }
+                metricVisibility={metricVisibility()}
+                isBalanceLoading={portfolio.isBalanceLoading}
+                targetCrossAccountLeverage={
+                  portfolio.targetCrossAccountLeverage
+                }
+                onCrossAccountLeverageChange={
+                  portfolio.handleCrossAccountLeverageChange
+                }
+              />
+            </div>
+          </div>
         </div>
       </KeyboardAwareDockviewProviders>
     ),
@@ -850,8 +892,10 @@ const PortfolioPage = () => {
         <div class="portfolio-dockview-panel-body">
           <StagedChangesPanel
             stagedTrades={portfolio.stagedTrades}
-            currentTotalNotional={portfolio.currentTotalNotional}
-            targetTotalNotional={portfolio.targetTotalNotional}
+            currentTotalNotional={
+              portfolio.currentTotalNotional + portfolio.lockedNotional
+            }
+            targetTotalNotional={gross()}
             currentCrossAccountLeverage={portfolio.currentCrossAccountLeverage}
             targetCrossAccountLeverage={portfolio.targetCrossAccountLeverage}
             onPrimaryAction={handlePrimaryStagedAction}
@@ -890,7 +934,7 @@ const PortfolioPage = () => {
     risk: (_props: IDockviewPanelProps) => (
       <KeyboardAwareDockviewProviders>
         <div class="portfolio-dockview-panel-body">
-          <RiskPanel />
+          <RiskPanel book={book()} />
         </div>
       </KeyboardAwareDockviewProviders>
     ),
@@ -921,7 +965,7 @@ const PortfolioPage = () => {
       id: portfolioConfig.id,
       component: portfolioConfig.component,
       tabComponent: portfolioConfig.tabComponent,
-      title: `PORTFOLIO (${targetPositionCount()})`,
+      title: tabTitle(),
     })
 
     api.addPanel({
@@ -1227,35 +1271,18 @@ const PortfolioPage = () => {
               }
             />
             <div class="h-4 border-l border-border" />
-            <VenueBalancesHeader />
-            <div class="flex gap-1.5">
-              <span class="text-muted-foreground">Notional</span>
-              <span class="font-mono">
-                ${portfolio.targetTotalNotional.toFixed(2)}
+            <VenueBalancesHeader book={book()} />
+            <Show when={portfolio.sizingBlocked}>
+              <span class="text-amber-500">
+                {portfolio.snapshotWarning} · editing paused
               </span>
+            </Show>
+            <div class="flex gap-1.5">
+              <span class="text-muted-foreground">Target notional</span>
+              <span class="font-mono">${gross().toFixed(2)}</span>
             </div>
-            <span class="text-muted-foreground">coming soon...</span>
           </div>
-          <div class="flex items-center gap-4">
-            <span class="text-muted-foreground">Δ</span>
-            <span class="font-mono">coming soon...</span>
-            <span class="text-muted-foreground">Γ</span>
-            <span class="font-mono">coming soon...</span>
-            <span class="text-muted-foreground">Θ</span>
-            <span class="font-mono">coming soon...</span>
-            <div class="h-4 border-l border-border" />
-            <span class="text-muted-foreground">VaR</span>
-            <span class="font-mono text-red-400">coming soon...</span>
-            <ModeToggle />
-            <kbd
-              class="cursor-pointer rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] hover:bg-muted/80"
-              onClick={() => {
-                alert("coming soon...")
-              }}
-            >
-              ?
-            </kbd>
-          </div>
+          <ModeToggle />
         </header>
 
         <div

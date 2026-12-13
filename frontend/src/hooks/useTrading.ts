@@ -1,3 +1,4 @@
+import { loadExposure, type Exposure } from "@/pages/Portfolio/exposure"
 import * as Effect from "effect/Effect"
 import { createMemo, onCleanup } from "solid-js"
 import { useQuery, useMutation, useQueryClient } from "@tanstack/solid-query"
@@ -128,38 +129,45 @@ export const useHyperliquidAccountSummary = () => {
   }))
 }
 
-export const useHyperliquidPositions = () => {
-  const { client, credentials, networkMode, isConnected } =
-    useHyperliquidClient()
+const nativePortfolio = (book: Exposure) => {
+  const native = book.rows.filter(row => !row.dex)
+  const totalNotional = native.reduce((sum, row) => sum + Math.abs(row.usd), 0)
+  const positions = native.map(row => ({
+    symbol: row.coin.toUpperCase() + "/USDC:USDC",
+    side: row.usd > 0 ? ("buy" as const) : ("sell" as const),
+    leverage: row.leverage,
+    notional: Math.abs(row.usd),
+    percentage:
+      totalNotional > 0 ? (Math.abs(row.usd) * 100) / totalNotional : 0,
+  }))
+  return { book, positions, totalNotional }
+}
 
-  return useQuery(() => ({
-    queryKey: [
-      ...QUERY_KEYS.positions,
-      credentials()?.accountAddress,
-      networkMode(),
-    ],
-    queryFn: () =>
-      Effect.runPromise(
-        Hyperliquid.getCurrentPositions(client()).pipe(
-          Effect.map(positions => {
-            const totalNotional = positions.reduce(
-              (sum, pos) => sum + pos.notional,
-              0,
-            )
-            return {
-              positions: positions.map(pos => ({
-                ...pos,
-                percentage:
-                  totalNotional > 0 ? (pos.notional / totalNotional) * 100 : 0,
-              })),
-              totalNotional,
+export const useHyperliquidPositions = () => {
+  const { credentials, mainAddress, networkMode, isHyperliquidConnected } =
+    useWallet()
+  return useQuery(() => {
+    const user = credentials()?.accountAddress ?? mainAddress()
+    const network = networkMode()
+    return {
+      queryKey: [...QUERY_KEYS.positions, user, network],
+      enabled: isHyperliquidConnected() && !!user,
+      staleTime: DATA_STALE_TIME_MS,
+      refetchInterval: 60000,
+      retry: 1,
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            if (!user) {
+              return yield* Effect.fail(new Hyperliquid.WalletNotConnected())
             }
+
+            const snapshot = yield* loadExposure(user, network, signal)
+            return nativePortfolio(snapshot)
           }),
         ),
-      ),
-    enabled: isConnected() && client() !== null,
-    staleTime: DATA_STALE_TIME_MS,
-  }))
+    }
+  })
 }
 
 export const useHyperliquidTickers = () => {

@@ -40,6 +40,7 @@ import { DeriveOpenOrdersPanel } from "./DeriveOpenOrdersPanel"
 import { ReadonlyBtcPanel } from "./ReadonlyBtcPanel"
 
 interface PositionsPanelProps {
+  sizingBlocked?: boolean
   hasTotalWeightExceeded: boolean
   hasUnderAllocation: boolean
   currentPortfolio: Record<string, PortfolioInterface | undefined>
@@ -139,7 +140,9 @@ export const PositionsPanel = (props: PositionsPanelProps): JSX.Element => {
         props.deletedArchive,
       )
       const baseSymbol = symbol.split("/")[0] ?? symbol
-      const factors = factorScoresByTicker().get(baseSymbol.toUpperCase())
+      const factors = factorScoresByTicker().get(
+        baseSymbol.replace(":", "-").toUpperCase(),
+      )
 
       return {
         symbol,
@@ -189,28 +192,26 @@ export const PositionsPanel = (props: PositionsPanelProps): JSX.Element => {
     }
   }
 
-  const positionsTableMeta = createMemo(
-    (): PositionsTableMeta => ({
-      currentPortfolio: props.currentPortfolio,
-      targetPortfolio: props.targetPortfolio,
-      deletedArchive: props.deletedArchive,
-      errorsBySymbol: props.errorsBySymbol,
-      leverageLimitsMap: props.leverageLimitsMap,
-      leverageLimitsIsLoading: props.leverageLimitsIsLoading,
-      isPrecise: props.isPrecise,
-      fundingIsLoading: props.fundingIsLoading,
-      fundingRatesByBaseSymbol: props.fundingRatesByBaseSymbol,
-      targetTotalNotional: props.targetTotalNotional,
-      symbolsBelowMinimum: props.symbolsBelowMinimum,
-      symbolsDeltaBelowMinimum: props.symbolsDeltaBelowMinimum,
-      onRemove: props.onRemove,
-      onUndoRemove: props.onUndoRemove,
-      onSideChange: props.onSideChange,
-      onLeverageChange: props.onLeverageChange,
-      onNotionalChange: props.onNotionalChange,
-      onWeightChange: props.onWeightChange,
-    }),
-  )
+  const positionsTableMeta = createMemo<PositionsTableMeta>(() => ({
+    currentPortfolio: props.currentPortfolio,
+    targetPortfolio: props.targetPortfolio,
+    deletedArchive: props.deletedArchive,
+    errorsBySymbol: props.errorsBySymbol,
+    leverageLimitsMap: props.leverageLimitsMap,
+    leverageLimitsIsLoading: props.leverageLimitsIsLoading,
+    isPrecise: props.isPrecise,
+    fundingIsLoading: props.fundingIsLoading,
+    fundingRatesByBaseSymbol: props.fundingRatesByBaseSymbol,
+    targetTotalNotional: props.targetTotalNotional,
+    symbolsBelowMinimum: props.symbolsBelowMinimum,
+    symbolsDeltaBelowMinimum: props.symbolsDeltaBelowMinimum,
+    onRemove: props.onRemove,
+    onUndoRemove: props.onUndoRemove,
+    onSideChange: props.onSideChange,
+    onLeverageChange: props.onLeverageChange,
+    onNotionalChange: props.onNotionalChange,
+    onWeightChange: props.onWeightChange,
+  }))
 
   return (
     <div
@@ -274,15 +275,18 @@ export const PositionsPanel = (props: PositionsPanelProps): JSX.Element => {
                   </div>
                 }
               >
-                <PositionsDataTable
-                  columns={portfolioColumns()}
-                  data={positionRows}
-                  visibleMetricColumns={visibleMetricColumns()}
-                  factorsIsLoading={
-                    factorScoresQuery.isLoading || factorScoresQuery.isFetching
-                  }
-                  meta={positionsTableMeta()}
-                />
+                <fieldset class="min-w-0" disabled={props.sizingBlocked}>
+                  <PositionsDataTable
+                    columns={portfolioColumns()}
+                    data={positionRows}
+                    visibleMetricColumns={visibleMetricColumns()}
+                    factorsIsLoading={
+                      factorScoresQuery.isLoading ||
+                      factorScoresQuery.isFetching
+                    }
+                    meta={positionsTableMeta()}
+                  />
+                </fieldset>
               </Show>
               <DeriveOpenOrdersPanel />
             </div>
@@ -324,6 +328,7 @@ export const PositionsPanel = (props: PositionsPanelProps): JSX.Element => {
               fallback={<Skeleton class="h-4 w-full" />}
             >
               <Slider
+                disabled={props.sizingBlocked}
                 value={[props.targetCrossAccountLeverage]}
                 onChange={([selectedLeverage]) => {
                   props.onCrossAccountLeverageChange(selectedLeverage)
@@ -334,6 +339,7 @@ export const PositionsPanel = (props: PositionsPanelProps): JSX.Element => {
                 class="flex-1"
               />
               <input
+                disabled={props.sizingBlocked}
                 type="number"
                 value={leverageInput()}
                 onFocus={() => setIsLeverageInputFocused(true)}

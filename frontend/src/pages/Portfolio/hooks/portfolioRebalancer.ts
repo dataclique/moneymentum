@@ -16,6 +16,7 @@ export type PortfolioVenue = "hyperliquid" | "derive"
 /** Hyperliquid or Derive perp row in the unified portfolio model. */
 export interface PerpPortfolioPosition {
   kind: "perp"
+  readOnly?: boolean
   venue: PortfolioVenue
   symbol: string
   side: OrderSide
@@ -310,6 +311,24 @@ export const targetTotalAfterExchangeMerge = (
   return mergedTargetSum + unusedCapacity
 }
 
+export const pendingOrderSymbols = (orders: readonly OrderResult[]) =>
+  new Set(
+    orders
+      .filter(
+        order => order.status === "working" || order.status === "timed_out",
+      )
+      .map(order => order.symbol),
+  )
+
+export const rebalanceErrorsBySymbol = (
+  orders: readonly OrderResult[],
+): Record<string, string> =>
+  Object.fromEntries(
+    orders
+      .filter(order => !orderAcceptedOnExchange(order))
+      .map(order => [order.symbol, rebalanceOrderUserMessage(order)] as const),
+  )
+
 export const targetAndArchiveAfterRebalance = (
   target: Record<string, PortfolioInterface | undefined>,
   deletedArchive: Record<string, PortfolioInterface | undefined>,
@@ -347,11 +366,12 @@ export const targetAndArchiveAfterRebalance = (
   }
 
   const symbolsToDropFromTarget = new Set<string>()
+  const pending = pendingOrderSymbols(orders)
 
   for (const order of orders) {
     // working / timed_out: resting on the venue (open orders). Accept exchange
     // current and clear staged so the row is not duplicated in Staged Changes.
-    if (orderAcceptedOnExchange(order)) {
+    if (orderAcceptedOnExchange(order) || pending.has(order.symbol)) {
       continue
     }
 
@@ -396,11 +416,7 @@ export const targetAndArchiveAfterRebalance = (
       .map(([symbol, position]) => [symbol, { ...position }]),
   ) as Record<string, PortfolioInterface | undefined>
 
-  const errorsBySymbol = Object.fromEntries(
-    orders
-      .filter(order => !orderAcceptedOnExchange(order))
-      .map(order => [order.symbol, rebalanceOrderUserMessage(order)]),
-  ) as Record<string, string>
+  const errorsBySymbol = rebalanceErrorsBySymbol(orders)
 
   return { nextTarget: filteredNextTarget, nextDeletedArchive, errorsBySymbol }
 }

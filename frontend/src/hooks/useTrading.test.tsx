@@ -1,3 +1,4 @@
+import { loadExposure } from "@/pages/Portfolio/exposure"
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
 import * as Effect from "effect/Effect"
 import { renderHook, waitFor } from "@solidjs/testing-library"
@@ -50,6 +51,8 @@ const mockMarketsResponse = {
 }
 
 // Mock the HyperliquidClient as a class; keep real fetchHyperliquidMarkets.
+vi.mock("@/pages/Portfolio/exposure", () => ({ loadExposure: vi.fn() }))
+
 vi.mock("@/services/hyperliquid-client", async importOriginal => {
   const actual =
     await importOriginal<typeof import("@/services/hyperliquid-client")>()
@@ -270,25 +273,21 @@ describe("useTrading hooks", () => {
       expect(mockMethods.getCurrentPositions).not.toHaveBeenCalled()
     })
 
-    it("fetches positions and calculates percentages", async () => {
-      mockMethods.getCurrentPositions.mockResolvedValue([
-        {
-          symbol: "BTC/USDC:USDC",
-          side: "buy",
-          notional: 500,
-          entryPrice: 45000,
-          unrealizedPnl: 50,
-          leverage: 2,
-        },
-        {
-          symbol: "ETH/USDC:USDC",
-          side: "sell",
-          notional: 500,
-          entryPrice: 3000,
-          unrealizedPnl: -25,
-          leverage: 1,
-        },
-      ])
+    it("keeps builders in the book but calculates editable percentages from native rows", async () => {
+      const builder = { coin: "xyz:GOLD", dex: "xyz", usd: 250, leverage: 2 }
+      vi.mocked(loadExposure).mockReturnValue(
+        Effect.succeed({
+          rows: [
+            { coin: "BTC", dex: "", usd: 500, leverage: 2 },
+            { coin: "ETH", dex: "", usd: -500, leverage: 1 },
+            builder,
+          ],
+          builders: [builder],
+          long: 750,
+          short: 500,
+          equity: [Date.now(), "500"],
+        }),
+      )
 
       const { result } = renderHook(
         () => {
@@ -311,6 +310,8 @@ describe("useTrading hooks", () => {
         expect(result.positions.isSuccess).toBe(true)
       })
 
+      expect(result.positions.data?.book.rows).toContainEqual(builder)
+      expect(result.positions.data?.book.builders).toEqual([builder])
       expect(result.positions.data?.positions).toHaveLength(2)
       expect(result.positions.data?.totalNotional).toBe(1000)
       expect(result.positions.data?.positions[0].percentage).toBe(50)

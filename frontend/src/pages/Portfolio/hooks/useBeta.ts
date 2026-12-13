@@ -53,7 +53,7 @@ const weightsFromPortfolio = (
   const signedWeights: Record<string, number> = {}
 
   for (const position of exchangePositions) {
-    const ticker = symbolToTicker(position.symbol)
+    const ticker = symbolToTicker(position.symbol).replace(":", "-")
     const signedWeight =
       (position.notional / totalNotional) * (position.side === "buy" ? 1 : -1)
     signedWeights[ticker] = (signedWeights[ticker] ?? 0) + signedWeight

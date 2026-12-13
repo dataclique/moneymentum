@@ -91,6 +91,13 @@ describe("usePortfolioState", () => {
   }>
 
   const exchangePositions = {
+    book: {
+      rows: [],
+      builders: [],
+      long: 1000,
+      short: 0,
+      equity: [Date.now(), "1000"] as [number, string],
+    },
     positions: [
       {
         symbol: "BTC/USDC:USDC",
@@ -227,6 +234,112 @@ describe("usePortfolioState", () => {
 
   it("exports MIN_USD", () => {
     expect(MIN_USD).toBe(11)
+  })
+
+  it("reserves fixed builder notional for leverage and weight edits", async () => {
+    const base = vi.mocked(useHyperliquidPositions)()
+    const builder = { coin: "xyz:GOLD", dex: "xyz", usd: 500, leverage: 2 }
+    vi.mocked(useHyperliquidPositions).mockReturnValue({
+      ...base,
+      data: {
+        ...exchangePositions,
+        book: {
+          rows: [builder],
+          builders: [builder],
+          long: 1500,
+          short: 0,
+          equity: [Date.now(), "500"],
+        },
+      },
+    } as ReturnType<typeof useHyperliquidPositions>)
+    const { result } = renderHook(() => usePortfolioState(), {
+      wrapper: createWrapper(),
+    })
+    const btc = "BTC/USDC:USDC"
+    await waitFor(() => {
+      expect(result.currentCrossAccountLeverage).toBe(3)
+    })
+
+    result.handleWeightChange(btc, 70)
+    expect(result.targetPortfolio[btc]?.notional).toBe(600)
+
+    result.setManualWeightEntry(true)
+    result.handleWeightChange(btc, 66.67)
+    expect(result.targetPortfolio[btc]?.notional).toBe(1000)
+    result.handleWeightChange(btc, 60)
+    result.handleWeightChange(btc, 66.68)
+    expect(result.targetPortfolio[btc]?.notional).toBeCloseTo(900)
+    result.handleWeightChange(btc, 40)
+    result.setManualWeightEntry(false)
+    result.handleWeightChange(btc, 50)
+    expect(result.targetPortfolio[btc]?.notional).toBeCloseTo(750)
+    const trade = result.stagedTrades.find(staged => staged.underlying === btc)
+    expect(trade?.previousWeight).toBeCloseTo(0.4)
+    expect(trade?.newWeight).toBeCloseTo(0.5)
+
+    result.handleCrossAccountLeverageChange(0.5)
+    expect(result.targetTotalNotional).toBe(1000)
+
+    result.handleCrossAccountLeverageChange(1)
+    expect(result.targetTotalNotional).toBe(1000)
+
+    result.handleCrossAccountLeverageChange(2)
+    expect(result.targetPortfolio[btc]?.notional).toBeCloseTo(375)
+    expect(result.targetTotalNotional).toBe(500)
+
+    result.setManualWeightEntry(true)
+    result.handleWeightChange(btc, 25)
+    expect(result.targetAllocationPercent).toBeCloseTo(87.5)
+    expect(result.hasUnderAllocation).toBe(true)
+    result.setManualWeightEntry(false)
+  })
+
+  it("blocks sizing on old equity even after a successful fetch", async () => {
+    const base = vi.mocked(useHyperliquidPositions)()
+    vi.mocked(useHyperliquidPositions).mockReturnValue({
+      ...base,
+      data: {
+        ...exchangePositions,
+        book: {
+          ...exchangePositions.book,
+          equity: [Date.now() - 360000, "500"],
+        },
+      },
+    } as ReturnType<typeof useHyperliquidPositions>)
+    const { result } = renderHook(() => usePortfolioState(), {
+      wrapper: createWrapper(),
+    })
+    await waitFor(() => {
+      expect(result.sizingBlocked).toBe(true)
+    })
+    expect(result.snapshotWarning).toContain("older than 5 min")
+    expect(result.canSubmit).toBe(false)
+  })
+
+  it("retains the last snapshot and blocks edits on refresh failure", async () => {
+    const base = vi.mocked(useHyperliquidPositions)()
+    vi.mocked(useHyperliquidPositions).mockReturnValue({
+      ...base,
+      isError: true,
+      isRefetchError: true,
+      status: "error",
+      isSuccess: false,
+      error: new Error("venue unavailable"),
+    } as ReturnType<typeof useHyperliquidPositions>)
+    const { result } = renderHook(() => usePortfolioState(), {
+      wrapper: createWrapper(),
+    })
+    const btc = "BTC/USDC:USDC"
+    await waitFor(() => {
+      expect(result.currentPortfolio[btc]?.notional).toBe(600)
+    })
+    expect(result.sizingBlocked).toBe(true)
+    expect(result.snapshotWarning).toContain("Stale portfolio")
+    result.handleNotionalChange(btc, 50)
+    result.handleWeightChange(btc, 10)
+    result.handleCrossAccountLeverageChange(2)
+    expect(result.targetPortfolio[btc]?.notional).toBe(600)
+    expect(result.canSubmit).toBe(false)
   })
 
   it("loads current and target portfolios from exchange positions", async () => {
@@ -976,6 +1089,137 @@ describe("usePortfolioState", () => {
     expect(consoleWarn).toHaveBeenCalledWith(
       "rebalance orders accepted on exchange; open orders left resting, staged cleared",
     )
+  })
+
+  it.each(["timed_out", "working", "filled"] as const)(
+    "clears %s targets and preserves failures when the positions refresh fails",
+    async status => {
+      const base = vi.mocked(useHyperliquidPositions)()
+      const [positions, setPositions] = createSignal(exchangePositions)
+      const [refreshFailed, setRefreshFailed] = createSignal(false)
+      vi.mocked(useHyperliquidPositions).mockReturnValue({
+        ...base,
+        get data() {
+          return positions()
+        },
+        get isError() {
+          return refreshFailed()
+        },
+      } as ReturnType<typeof useHyperliquidPositions>)
+      const { result } = renderHook(() => usePortfolioState(), {
+        wrapper: createWrapper(),
+      })
+      await waitFor(() => {
+        expect(Object.keys(result.targetPortfolio)).toHaveLength(2)
+      })
+      const symbol = "BTC/USDC:USDC"
+      const accepted = "ETH/USDC:USDC"
+      result.setIsPrecise(true)
+      result.handleNotionalChange(symbol, 605)
+      result.handleNotionalChange(accepted, 500)
+      settledOrders = [
+        // One precise rebalance can produce two results for the same symbol.
+        { symbol, side: "sell", status: "filled" },
+        { symbol, side: "buy", status: "failed" },
+        { symbol: accepted, side: "buy", status },
+      ]
+      refetchPositions.mockImplementationOnce(async () => {
+        setRefreshFailed(true)
+        return { isError: true, data: exchangePositions }
+      })
+      result.handleRebalancePositions()
+      await waitFor(() => {
+        expect(result.errorsBySymbol[symbol]).toBe("Order was not filled")
+      })
+      expect(result.stagedTrades.map(trade => trade.underlying)).toEqual([
+        symbol,
+      ])
+      expect(result.targetPortfolio[accepted]?.notional).toBe(400)
+      expect(result.targetPortfolio[symbol]?.notional).toBe(605)
+      expect(
+        result.stagedTrades.find(trade => trade.underlying === symbol)
+          ?.orderError,
+      ).toBe("Order was not filled")
+      expect(result.sizingBlocked).toBe(true)
+      setPositions({
+        ...exchangePositions,
+        positions: exchangePositions.positions.map(position => ({
+          ...position,
+          notional: position.symbol === accepted ? 450 : 589,
+        })),
+        totalNotional: 1039,
+      })
+      setRefreshFailed(false)
+      await waitFor(() => {
+        expect(result.targetPortfolio[accepted]?.notional).toBe(450)
+      })
+      expect(result.stagedTrades.map(trade => trade.underlying)).toEqual([
+        symbol,
+      ])
+      expect(result.targetPortfolio[symbol]?.notional).toBe(605)
+      expect(result.stagedTrades[0]?.notional).toBe(16)
+    },
+  )
+
+  it.each([
+    { status: "working", refresh: "failed" },
+    { status: "timed_out", refresh: "failed" },
+    { status: "working", refresh: "succeeded" },
+    { status: "timed_out", refresh: "succeeded" },
+  ] as const)(
+    "does not repeat a $status leg when its paired order failed and refresh $refresh",
+    async ({ status, refresh }) => {
+      const { result } = renderHook(() => usePortfolioState(), {
+        wrapper: createWrapper(),
+      })
+      const symbol = "BTC/USDC:USDC"
+      await waitFor(() => {
+        expect(result.currentPortfolio[symbol]?.notional).toBe(600)
+      })
+      result.setIsPrecise(true)
+      result.handleNotionalChange(symbol, 605)
+      settledOrders = [
+        { symbol, side: "sell", status: "failed" },
+        { symbol, side: "buy", status },
+      ]
+      refetchPositions.mockResolvedValueOnce({
+        isError: refresh === "failed",
+        data: exchangePositions,
+      })
+      result.handleRebalancePositions()
+      await waitFor(() => {
+        expect(result.errorsBySymbol[symbol]).toContain("Order was not filled")
+      })
+      expect(result.stagedTrades).toHaveLength(0)
+      result.handleRebalancePositions()
+      expect(mutateAsync).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it("restores an accepted close without sharing its editable row with the live position", async () => {
+    const { result } = renderHook(() => usePortfolioState(), {
+      wrapper: createWrapper(),
+    })
+    const symbol = "BTC/USDC:USDC"
+    await waitFor(() => {
+      expect(result.currentPortfolio[symbol]?.notional).toBe(600)
+    })
+    result.handleRemoveToken(symbol)
+    settledOrders = [{ symbol, side: "sell", status: "working" }]
+    refetchPositions.mockResolvedValueOnce({
+      isError: true,
+      data: exchangePositions,
+    })
+    result.handleRebalancePositions()
+    await waitFor(() => {
+      expect(refetchPositions).toHaveBeenCalled()
+    })
+    await waitFor(() => {
+      expect(result.targetPortfolio[symbol]?.notional).toBe(600)
+    })
+    result.handleNotionalChange(symbol, 650)
+    expect(result.targetPortfolio[symbol]?.notional).toBe(650)
+    expect(result.currentPortfolio[symbol]?.notional).toBe(600)
   })
 
   it("clears an existing symbol rebalance error when handlers change side, leverage, notional, or weight", async () => {

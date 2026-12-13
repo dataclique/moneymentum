@@ -555,6 +555,41 @@ export const usePortfolioState = () => {
     })
   }
 
+  // Clear accepted deltas against the last known positions. The next poll can
+  // then update those rows without replaying the submitted edits.
+  const settleWithoutRefresh = (orders: readonly OrderResult[]) => {
+    const failures = rebalanceErrorsBySymbol(orders)
+    const failedSymbols = new Set(Object.keys(failures))
+
+    // Keep the target if either leg of a precise rebalance failed.
+    const accepted = new Set(
+      orders
+        .map(order => order.symbol)
+        .filter(symbol => !failedSymbols.has(symbol)),
+    )
+    const outstanding = ([symbol]: [string, unknown]) => !accepted.has(symbol)
+
+    const nextTarget = Object.fromEntries([
+      ...Object.entries(targetPortfolio).filter(outstanding),
+      ...Object.entries(currentPortfolio).flatMap(([symbol, position]) =>
+        accepted.has(symbol) && position
+          ? [[symbol, { ...position }] as const]
+          : [],
+      ),
+    ])
+    const nextArchive = Object.fromEntries(
+      Object.entries(deletedArchive).filter(outstanding),
+    )
+
+    batch(() => {
+      setErrorsBySymbol(reconcile(failures))
+      if (accepted.size === 0) return
+      setTargetPortfolio(reconcile(nextTarget))
+      setTargetTotalNotional(portfolioNotionalSum(nextTarget))
+      setDeletedArchive(reconcile(nextArchive))
+    })
+  }
+
   const finalizeRebalance = async (
     orders: OrderResult[],
     actions: RebalanceAction[],
@@ -605,7 +640,7 @@ export const usePortfolioState = () => {
           : undefined
 
       if (hyperliquidWanted && hyperliquidPositions === undefined) {
-        setErrorsBySymbol(reconcile(rebalanceErrorsBySymbol(orders)))
+        settleWithoutRefresh(orders)
         console.error(
           "rebalance finalize: hyperliquid positions unavailable after refresh",
         )

@@ -1091,28 +1091,99 @@ describe("usePortfolioState", () => {
     )
   })
 
-  it("preserves failed order details when the positions refresh fails", async () => {
+  it.each(["timed_out", "working", "filled"] as const)(
+    "clears %s targets and preserves failures when the positions refresh fails",
+    async status => {
+      const base = vi.mocked(useHyperliquidPositions)()
+      const [positions, setPositions] = createSignal(exchangePositions)
+      const [refreshFailed, setRefreshFailed] = createSignal(false)
+      vi.mocked(useHyperliquidPositions).mockReturnValue({
+        ...base,
+        get data() {
+          return positions()
+        },
+        get isError() {
+          return refreshFailed()
+        },
+      } as ReturnType<typeof useHyperliquidPositions>)
+      const { result } = renderHook(() => usePortfolioState(), {
+        wrapper: createWrapper(),
+      })
+      await waitFor(() => {
+        expect(Object.keys(result.targetPortfolio)).toHaveLength(2)
+      })
+      const symbol = "BTC/USDC:USDC"
+      const accepted = "ETH/USDC:USDC"
+      result.handleNotionalChange(symbol, 700)
+      result.handleNotionalChange(accepted, 500)
+      settledOrders = [
+        // One precise rebalance can produce two results for the same symbol.
+        { symbol, side: "sell", status: "filled" },
+        { symbol, side: "buy", status: "failed" },
+        { symbol: accepted, side: "buy", status },
+      ]
+      refetchPositions.mockImplementationOnce(async () => {
+        setRefreshFailed(true)
+        return { isError: true, data: exchangePositions }
+      })
+      result.handleRebalancePositions()
+      await waitFor(() => {
+        expect(result.errorsBySymbol[symbol]).toBe("Order was not filled")
+      })
+      expect(result.stagedTrades.map(trade => trade.underlying)).toEqual([
+        symbol,
+      ])
+      expect(result.targetPortfolio[accepted]?.notional).toBe(400)
+      expect(result.targetPortfolio[symbol]?.notional).toBe(700)
+      expect(
+        result.stagedTrades.find(trade => trade.underlying === symbol)
+          ?.orderError,
+      ).toBe("Order was not filled")
+      expect(result.sizingBlocked).toBe(true)
+      setPositions({
+        ...exchangePositions,
+        positions: exchangePositions.positions.map(position =>
+          position.symbol === accepted
+            ? { ...position, notional: 450 }
+            : position,
+        ),
+        totalNotional: 1050,
+      })
+      setRefreshFailed(false)
+      await waitFor(() => {
+        expect(result.targetPortfolio[accepted]?.notional).toBe(450)
+      })
+      expect(result.stagedTrades.map(trade => trade.underlying)).toEqual([
+        symbol,
+      ])
+      expect(result.targetPortfolio[symbol]?.notional).toBe(700)
+    },
+  )
+
+  it("restores an accepted close without sharing its editable row with the live position", async () => {
     const { result } = renderHook(() => usePortfolioState(), {
       wrapper: createWrapper(),
     })
-    await waitFor(() => {
-      expect(Object.keys(result.targetPortfolio)).toHaveLength(2)
-    })
     const symbol = "BTC/USDC:USDC"
-    result.handleNotionalChange(symbol, 700)
-    settledOrders = [{ symbol, side: "buy", status: "failed" }]
+    await waitFor(() => {
+      expect(result.currentPortfolio[symbol]?.notional).toBe(600)
+    })
+    result.handleRemoveToken(symbol)
+    settledOrders = [{ symbol, side: "sell", status: "working" }]
     refetchPositions.mockResolvedValueOnce({
       isError: true,
       data: exchangePositions,
     })
     result.handleRebalancePositions()
     await waitFor(() => {
-      expect(result.errorsBySymbol[symbol]).toBe("Order was not filled")
+      expect(refetchPositions).toHaveBeenCalled()
     })
-    expect(
-      result.stagedTrades.find(trade => trade.underlying === symbol)
-        ?.orderError,
-    ).toBe("Order was not filled")
+    await waitFor(() => {
+      expect(result.targetPortfolio[symbol]?.notional).toBe(600)
+    })
+    result.handleNotionalChange(symbol, 650)
+    expect(result.targetPortfolio[symbol]?.notional).toBe(650)
+    expect(result.currentPortfolio[symbol]?.notional).toBe(600)
   })
 
   it("clears an existing symbol rebalance error when handlers change side, leverage, notional, or weight", async () => {

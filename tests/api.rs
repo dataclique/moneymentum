@@ -8,17 +8,33 @@
     clippy::manual_assert
 )]
 
-use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Duration;
-
 use moneymentum::{Config, app};
 use reqwest::StatusCode;
-use serde_json::json;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::fs::read_to_string;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
 use tempfile::TempDir;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+async fn mount_builder_mock(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/info"))
+        .and(body_partial_json(json!({"type": "allPerpMetas"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"universe": []}])))
+        .mount(server)
+        .await;
+}
+
 async fn mount_meta_mock(server: &MockServer) {
+    mount_builder_mock(server).await;
+    mount_native_meta(server).await;
+}
+
+async fn mount_native_meta(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/info"))
         .and(body_partial_json(json!({"type": "meta"})))
@@ -222,7 +238,7 @@ async fn local_ingest_writes_candles() {
     let config: Config = toml::from_str(&toml_str).unwrap();
     moneymentum::run_local_ingest(config).await.unwrap();
 
-    let candles_csv = std::fs::read_to_string(data_dir.path().join("ohlcv_1h.csv"))
+    let candles_csv = read_to_string(data_dir.path().join("ohlcv_1h.csv"))
         .expect("local ingest should write the 1h candle csv");
     let mut candle_lines = candles_csv.lines().filter(|line| !line.is_empty());
     let candle_header = candle_lines
@@ -251,7 +267,7 @@ async fn local_ingest_writes_candles() {
         "candle row should carry BTC open from the mock: {candle_row}"
     );
 
-    let funding_csv = std::fs::read_to_string(data_dir.path().join("funding_rate1h.csv"))
+    let funding_csv = read_to_string(data_dir.path().join("funding_rate1h.csv"))
         .expect("local ingest should write the funding csv");
     let mut funding_lines = funding_csv.lines().filter(|line| !line.is_empty());
     let funding_header = funding_lines
@@ -270,6 +286,139 @@ async fn local_ingest_writes_candles() {
         funding_row.contains("BTC") && funding_row.contains("0.0001"),
         "funding row should carry BTC rate from the mock: {funding_row}"
     );
+}
+
+async fn assert_active_history_requests(mock_server: &MockServer) {
+    let mut candles = BTreeSet::new();
+    let mut funding = BTreeSet::new();
+    for request in mock_server.received_requests().await.unwrap() {
+        let body = request.body_json::<Value>().unwrap();
+        match body["type"].as_str() {
+            Some("candleSnapshot") => {
+                candles.insert(body["req"]["coin"].as_str().unwrap().to_owned());
+            }
+            Some("fundingHistory") => {
+                funding.insert(body["coin"].as_str().unwrap().to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    let active = BTreeSet::from(["BTC", "xyz:NVDA", "io:NVDA"].map(String::from));
+    assert_eq!(
+        candles, active,
+        "only active contracts should request candles"
+    );
+    assert_eq!(
+        funding, active,
+        "only active contracts should request funding"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn builder_history_persists_distinct_same_underlying_contracts() {
+    let mock_server = MockServer::start().await;
+    mount_native_meta(&mock_server).await;
+
+    Mock::given(body_partial_json(json!({"type": "allPerpMetas"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"universe": []},
+            {"universe": [{"name": "xyz:NVDA"}, {"name": "xyz:OLD", "isDelisted": true}]},
+            {"universe": [{"name": "io:NVDA"}]}
+        ])))
+        .mount(&mock_server)
+        .await;
+
+    for (coin, price, rate) in [
+        ("BTC", "41000", "0.0001"),
+        ("xyz:NVDA", "101", "0.0002"),
+        ("io:NVDA", "102", "0.0003"),
+    ] {
+        Mock::given(body_partial_json(
+            json!({"type": "candleSnapshot", "req": {"coin": coin}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "t": 1_700_000_000_000_u64,
+            "T": 1_700_003_600_000_u64,
+            "s": coin,
+            "i": "1h",
+            "o": price, "c": price, "h": price, "l": price,
+            "v": "5", "n": 1
+        }])))
+        .mount(&mock_server)
+        .await;
+
+        Mock::given(body_partial_json(
+            json!({"type": "fundingHistory", "coin": coin}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "coin": coin,
+            "fundingRate": rate,
+            "premium": "0.0",
+            "time": 1_700_000_000_000_u64
+        }])))
+        .mount(&mock_server)
+        .await;
+    }
+
+    let data_dir = TempDir::new().unwrap();
+    let database_path = data_dir.path().join("moneymentum-test.db");
+    let toml_str = format!(
+        r#"
+        port = 0
+        data_dir = '{}'
+        database_url = 'sqlite://{}?mode=rwc'
+        hyperliquid_base_url = "{}"
+        hyperliquid_testnet_base_url = "{}"
+        log_level = "debug"
+        max_concurrent_requests = 3
+        max_retries = 2
+        "#,
+        data_dir.path().display(),
+        database_path.display(),
+        mock_server.uri(),
+        mock_server.uri()
+    );
+    let config: Config = toml::from_str(&toml_str).unwrap();
+    moneymentum::run_local_ingest(config).await.unwrap();
+
+    assert_active_history_requests(&mock_server).await;
+
+    for (file, key, metric, expected) in [
+        ("ohlcv_1h.csv", "ticker", "close", ["101", "102"]),
+        (
+            "funding_rate1h.csv",
+            "symbol",
+            "funding_rate",
+            ["0.0002", "0.0003"],
+        ),
+    ] {
+        let csv = read_to_string(data_dir.path().join(file)).unwrap();
+        let header = csv.lines().next().unwrap();
+        let column = |name: &str| header.split(',').position(|field| field == name).unwrap();
+        let symbol_column = column(key);
+        let metric_column = column(metric);
+
+        for (ticker, expected_value) in ["xyz-NVDA", "io-NVDA"].into_iter().zip(expected) {
+            let observations = csv
+                .lines()
+                .skip(1)
+                .filter(|row| row.split(',').nth(symbol_column) == Some(ticker))
+                .map(|row| {
+                    row.split(',')
+                        .nth(metric_column)
+                        .unwrap()
+                        .parse::<Decimal>()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                observations,
+                [expected_value.parse::<Decimal>().unwrap()],
+                "{file}: {csv}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -395,6 +544,7 @@ async fn restart_abandons_running_ingestion_and_scheduler_recovers() {
 }
 
 async fn mount_meta_mock_with_universe(server: &MockServer, universe: serde_json::Value) {
+    mount_builder_mock(server).await;
     Mock::given(method("POST"))
         .and(path("/info"))
         .and(body_partial_json(json!({"type": "meta"})))

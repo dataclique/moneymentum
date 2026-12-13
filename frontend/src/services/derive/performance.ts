@@ -191,17 +191,9 @@ export const equityPointsFromDeriveValueHistory = (
 }
 
 const isSettledCashFlow = (status: string | undefined): boolean =>
-  status === undefined || status === "settled"
+  status === "settled"
 
-const isUsdLikeAsset = (asset: string | undefined): boolean => {
-  if (asset === undefined || asset.trim() === "") return true
-  return USD_LIKE_ASSETS.has(asset.trim().toUpperCase())
-}
-
-/**
- * Map Derive deposit/withdrawal history rows into cache cash-flow events.
- * Non-USD assets and non-settled rows are skipped in v1.
- */
+/** Keep settled transfers without a USD valuation explicit in the cache. */
 export const cashFlowEventsFromDeriveHistory = (
   kind: "deposit" | "withdraw",
   entries: readonly DeriveCashFlowHistoryEntry[],
@@ -209,7 +201,6 @@ export const cashFlowEventsFromDeriveHistory = (
   const events: AccountPerformanceEvent[] = []
   for (const entry of entries) {
     if (!isSettledCashFlow(entry.tx_status)) continue
-    if (!isUsdLikeAsset(entry.asset)) continue
     if (
       typeof entry.timestamp !== "number" ||
       !Number.isFinite(entry.timestamp)
@@ -234,6 +225,18 @@ export const cashFlowEventsFromDeriveHistory = (
         : Math.trunc(entry.timestamp)
     const sourceId =
       entry.tx_hash ?? entry.transaction_id ?? `${kind}:${String(timestampMs)}`
+    const asset = entry.asset?.trim().toUpperCase() ?? ""
+    if (!USD_LIKE_ASSETS.has(asset)) {
+      events.push({
+        kind: "unpriced",
+        direction: kind,
+        asset: asset.length === 0 ? "unknown" : asset,
+        amount: String(entry.amount),
+        timestamp_ms: timestampMs,
+        source_id: sourceId,
+      })
+      continue
+    }
     events.push({
       kind,
       timestamp_ms: timestampMs,

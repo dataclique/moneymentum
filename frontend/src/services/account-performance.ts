@@ -33,6 +33,14 @@ export interface EquityPoint {
 
 export type AccountPerformanceEvent =
   | {
+      readonly kind: "unpriced"
+      readonly direction: "deposit" | "withdraw"
+      readonly asset: string
+      readonly amount: string
+      readonly timestamp_ms: number
+      readonly source_id: string
+    }
+  | {
       readonly kind: "deposit"
       readonly timestamp_ms: number
       readonly amount_usd: string

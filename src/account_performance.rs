@@ -57,10 +57,24 @@ pub(crate) struct EquityPoint {
     pub(crate) value_usd: Decimal,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FlowDirection {
+    Deposit,
+    Withdraw,
+}
+
 /// External cash-flow event used for time-weighted return segments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum AccountPerformanceEvent {
+    Unpriced {
+        timestamp_ms: i64,
+        direction: FlowDirection,
+        asset: String,
+        amount: String,
+        source_id: String,
+    },
     Deposit {
         timestamp_ms: i64,
         #[serde(with = "rust_decimal::serde::str")]
@@ -120,7 +134,7 @@ pub(crate) enum AccountPerformanceError {
     Url(#[from] url::ParseError),
     #[error("hyperliquid portfolio response missing account value history")]
     MissingAccountValueHistory,
-    #[error("hyperliquid ledger response was not an array")]
+    #[error("invalid Hyperliquid ledger page or non-advancing cursor")]
     InvalidLedgerResponse,
     #[error("invalid equity value at timestamp {timestamp_ms}: {value}")]
     InvalidEquityValue { timestamp_ms: i64, value: String },
@@ -406,6 +420,7 @@ pub(crate) fn cash_flow_events_from_hyperliquid_ledger(
 
     events.sort_by_key(|event| match event {
         AccountPerformanceEvent::Deposit { timestamp_ms, .. }
+        | AccountPerformanceEvent::Unpriced { timestamp_ms, .. }
         | AccountPerformanceEvent::Withdraw { timestamp_ms, .. } => *timestamp_ms,
     });
     Ok(events)
@@ -422,6 +437,35 @@ fn resolve_hyperliquid_info_endpoint(
         return Ok(base);
     }
     Ok(base.join("info")?)
+}
+
+/// Hyperliquid uses an inclusive cursor. Defer the entire boundary timestamp
+/// to the next page, preserving distinct transfers in the same millisecond.
+fn ledger_page(
+    mut rows: Vec<serde_json::Value>,
+    start: i64,
+) -> Result<(Vec<AccountPerformanceEvent>, Option<i64>), AccountPerformanceError> {
+    const PAGE_SIZE: usize = 500;
+    let mut latest = start;
+    for row in &rows {
+        let time = row
+            .get("time")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|time| *time >= start)
+            .ok_or(AccountPerformanceError::InvalidLedgerResponse)?;
+        latest = latest.max(time);
+    }
+    let next = if rows.len() < PAGE_SIZE {
+        None
+    } else {
+        if latest == start {
+            return Err(AccountPerformanceError::InvalidLedgerResponse);
+        }
+        rows.retain(|row| row.get("time").and_then(serde_json::Value::as_i64) != Some(latest));
+        Some(latest)
+    };
+    let events = cash_flow_events_from_hyperliquid_ledger(&serde_json::Value::Array(rows))?;
+    Ok((events, next))
 }
 
 /// Fetch Hyperliquid `portfolio` equity and non-funding ledger cash flows, then upsert.
@@ -449,20 +493,27 @@ pub(crate) async fn refresh_hyperliquid_performance(
 
     let equity_points = equity_points_from_hyperliquid_portfolio(&portfolio_response)?;
 
-    let ledger_response = http_client
-        .post(endpoint)
-        .json(&serde_json::json!({
-            "type": "userNonFundingLedgerUpdates",
-            "user": wallet,
-            "startTime": 0,
-        }))
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<serde_json::Value>()
-        .await?;
-
-    let events = cash_flow_events_from_hyperliquid_ledger(&ledger_response)?;
+    let mut events = Vec::new();
+    let mut cursor = Some(0);
+    let end = Utc::now().timestamp_millis();
+    while let Some(start) = cursor {
+        let rows = http_client
+            .post(endpoint.clone())
+            .json(&serde_json::json!({
+                "type": "userNonFundingLedgerUpdates",
+                "user": wallet,
+                "startTime": start,
+                "endTime": end,
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Vec<serde_json::Value>>()
+            .await?;
+        let (page, next) = ledger_page(rows, start)?;
+        events.extend(page);
+        cursor = next;
+    }
     let fetched_at = Utc::now();
     let (coverage_start_ms, coverage_end_ms) = coverage_from_points(&equity_points);
 
@@ -557,6 +608,33 @@ mod tests {
             equity_points_from_hyperliquid_portfolio(&payload),
             Err(AccountPerformanceError::MissingAccountValueHistory)
         ));
+    }
+
+    #[test]
+    fn ledger_replays_the_whole_boundary_timestamp_once() {
+        let entry = |time, hash: &str| {
+            serde_json::json!({
+                "time": time, "hash": hash, "delta": {"type":"deposit","usdc":"1"}
+            })
+        };
+        let mut page: Vec<_> = (1..500).map(|t| entry(t, "a")).collect();
+        page.push(entry(500, "b"));
+        let (first, next) = ledger_page(page, 0).unwrap();
+        assert_eq!(first.len(), 499);
+        assert_eq!(next, Some(500));
+        let (second, next) = ledger_page(vec![entry(500, "b"), entry(500, "c")], 500).unwrap();
+        assert_eq!(second.len(), 2);
+        assert_eq!(next, None);
+        assert!(ledger_page(vec![entry(500, "b"); 500], 500).is_err());
+        assert!(ledger_page(vec![entry(499, "b")], 500).is_err());
+        assert_eq!(ledger_page(vec![], 500).unwrap(), (vec![], None));
+    }
+
+    #[test]
+    fn unpriced_cash_flow_round_trip() {
+        let raw = serde_json::json!({"kind":"unpriced","direction":"withdraw","timestamp_ms":1,"asset":"ETH","amount":"0.25","source_id":"abc"});
+        let event: AccountPerformanceEvent = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), raw);
     }
 
     #[test]

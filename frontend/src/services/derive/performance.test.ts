@@ -29,7 +29,7 @@ describe("equityPointsFromDeriveValueHistory", () => {
 })
 
 describe("cashFlowEventsFromDeriveHistory", () => {
-  it("keeps settled usd deposits and skips pending or non-usd", async () => {
+  it("requires explicit settlement and retains unpriced transfers", async () => {
     const events = await Effect.runPromise(
       cashFlowEventsFromDeriveHistory("deposit", [
         {
@@ -39,6 +39,7 @@ describe("cashFlowEventsFromDeriveHistory", () => {
           tx_hash: "0xabc",
           tx_status: "settled",
         },
+        { amount: "1", asset: "USDC", timestamp: 1700000000001 },
         {
           amount: "50",
           asset: "USDC",
@@ -62,6 +63,25 @@ describe("cashFlowEventsFromDeriveHistory", () => {
         amount_usd: "100",
         source_id: "0xabc",
       },
+      {
+        kind: "unpriced",
+        direction: "deposit",
+        asset: "ETH",
+        amount: "2",
+        timestamp_ms: 1_700_000_200_000,
+        source_id: "0xeth",
+      },
     ])
   })
+})
+
+it("does not infer USD from a blank asset on a settled withdrawal", async () => {
+  const rows = await Effect.runPromise(
+    cashFlowEventsFromDeriveHistory("withdraw", [
+      { amount: "3", timestamp: 1700000000, tx_status: "settled", asset: " " },
+    ]),
+  )
+  expect(rows).toMatchObject([
+    { kind: "unpriced", direction: "withdraw", asset: "unknown" },
+  ])
 })

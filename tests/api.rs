@@ -8,12 +8,12 @@
     clippy::manual_assert
 )]
 
-use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Duration;
-
 use moneymentum::{Config, app};
 use reqwest::StatusCode;
 use serde_json::json;
+use std::fs::read_to_string;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
 use tempfile::TempDir;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -236,7 +236,7 @@ async fn local_ingest_writes_candles() {
     let config: Config = toml::from_str(&toml_str).unwrap();
     moneymentum::run_local_ingest(config).await.unwrap();
 
-    let candles_csv = std::fs::read_to_string(data_dir.path().join("ohlcv_1h.csv"))
+    let candles_csv = read_to_string(data_dir.path().join("ohlcv_1h.csv"))
         .expect("local ingest should write the 1h candle csv");
     let mut candle_lines = candles_csv.lines().filter(|line| !line.is_empty());
     let candle_header = candle_lines
@@ -265,7 +265,7 @@ async fn local_ingest_writes_candles() {
         "candle row should carry BTC open from the mock: {candle_row}"
     );
 
-    let funding_csv = std::fs::read_to_string(data_dir.path().join("funding_rate1h.csv"))
+    let funding_csv = read_to_string(data_dir.path().join("funding_rate1h.csv"))
         .expect("local ingest should write the funding csv");
     let mut funding_lines = funding_csv.lines().filter(|line| !line.is_empty());
     let funding_header = funding_lines
@@ -349,7 +349,7 @@ async fn builder_history_persists_distinct_same_underlying_contracts() {
             ["0.0002", "0.0003"],
         ),
     ] {
-        let csv = std::fs::read_to_string(data_dir.path().join(file)).unwrap();
+        let csv = read_to_string(data_dir.path().join(file)).unwrap();
         let header = csv.lines().next().unwrap();
         let column = |name: &str| header.split(',').position(|field| field == name).unwrap();
         let symbol = column(key);

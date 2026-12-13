@@ -9,12 +9,11 @@
 //! careful merge (the bug the old `market_hyperliquid.csv` left-join had to
 //! avoid by hand).
 
-use std::collections::BTreeSet;
-
 use chrono::{DateTime, Utc};
 use event_sorcery::{Projection, ProjectionError, SendError, Store};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use std::collections::BTreeSet;
+use tracing::{debug, info, warn};
 
 use crate::finance::{self, CcxtSymbol, Market, Symbol};
 use crate::hyperliquid::{Hyperliquid, HyperliquidError};
@@ -164,7 +163,7 @@ pub(crate) async fn refresh_markets(
     let (builders, failure) = match client.fetch_builder_markets().await {
         Ok(markets) => (markets, None),
         Err(error) => {
-            tracing::warn!(%error,"builder discovery failed, continuing native ingestion");
+            warn!(%error, "builder discovery failed, continuing native ingestion");
             (Vec::new(), Some(error))
         }
     };

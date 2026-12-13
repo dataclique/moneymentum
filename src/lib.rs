@@ -20,12 +20,6 @@ mod venue;
 
 pub use local_ingest::{LocalIngestError, run_local_ingest};
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
-
 use apalis::prelude::{Monitor, WorkerBuilder};
 use axum::Json;
 use axum::Router;
@@ -44,12 +38,17 @@ use rust_decimal::prelude::FromPrimitive;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 use thiserror::Error;
 use tracing::{debug, error, info};
 use tracing_subscriber::EnvFilter;
 
 use crate::derive_markets::DeriveMarketsClients;
-use crate::hyperliquid::{Hyperliquid, HyperliquidClients, HyperliquidNetwork};
+use crate::hyperliquid::{HistoryMode, Hyperliquid, HyperliquidClients, HyperliquidNetwork};
 use finance::Symbol;
 use ingestion::{
     IngestionJob, IngestionJobContext, IngestionOwnerLease, IngestionRun, IngestionRunStatus,
@@ -1020,7 +1019,7 @@ pub async fn app(config: Config) -> Result<Router, Box<dyn std::error::Error + S
     )?;
     let hyperliquid: Arc<dyn Hyperliquid> = Arc::clone(&hyperliquid_clients.mainnet);
     let services = IngestionServices {
-        history_mode: crate::hyperliquid::HistoryMode::Incremental,
+        history_mode: HistoryMode::Incremental,
         hyperliquid,
         data_dir: config.data_dir.clone(),
         max_concurrent_requests: config.max_concurrent_requests,

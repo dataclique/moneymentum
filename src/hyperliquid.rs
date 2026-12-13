@@ -3,21 +3,25 @@
 //! Provides market data fetching (candles, funding rates) from Hyperliquid's
 //! perpetual futures exchange, with automatic retry and incremental ingestion.
 
-use std::num::TryFromIntError;
-use std::path::Path;
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use backon::{ExponentialBuilder, Retryable};
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt};
 use hyperliquid_rust_sdk::InfoClient;
-use thiserror::Error;
-use tracing::{debug, info, instrument};
-use url::Url;
-
+use polars::prelude::{DataFrame, IntoLazy, PolarsError, col};
 use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::num::TryFromIntError;
+use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::task::spawn_blocking;
+use tracing::{debug, info, instrument, warn};
+use url::Url;
 
 use crate::candle::{Candle, CandleError, candles_to_dataframe};
 use crate::dataframe::{self, DataFrameError};
@@ -50,7 +54,7 @@ pub(crate) enum HyperliquidError {
     #[error(transparent)]
     Url(#[from] url::ParseError),
     #[error(transparent)]
-    Polars(#[from] polars::prelude::PolarsError),
+    Polars(#[from] PolarsError),
     #[error("exchange returned no {kind} rows for a non-empty market universe ({markets} markets)")]
     EmptyFetch { kind: &'static str, markets: usize },
 }
@@ -68,7 +72,7 @@ pub(crate) const HYPERLIQUID_TESTNET_BASE_URL: &str = "https://api.hyperliquid-t
 
 /// Hyperliquid deployment a request targets, as selected by the frontend
 /// wallet's network mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum HyperliquidNetwork {
     Mainnet,
@@ -108,12 +112,12 @@ impl HyperliquidClients {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct PerpDex {
     universe: Vec<HistoryContract>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HistoryContract {
     name: String,
@@ -184,7 +188,7 @@ impl HyperliquidClient {
         // Bound each attempt so a hung upstream cannot stall startup or the
         // markets endpoint indefinitely (matches the frontend's 10s guard).
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
+            .timeout(Duration::from_secs(10))
             .build()?;
         debug!(
             base_url = %info.http_client.base_url,
@@ -207,7 +211,7 @@ impl Hyperliquid for HyperliquidClient {
         let dexes = (|| async {
             self.http
                 .post(&url)
-                .json(&serde_json::json!({"type":"allPerpMetas"}))
+                .json(&json!({"type":"allPerpMetas"}))
                 .send()
                 .await?
                 .error_for_status()?
@@ -232,11 +236,11 @@ impl Hyperliquid for HyperliquidClient {
             #[serde(rename = "type")]
             request_type: &'static str,
         }
-        #[derive(serde::Deserialize)]
+        #[derive(Deserialize)]
         struct RawMeta {
             universe: Vec<RawAsset>,
         }
-        #[derive(serde::Deserialize)]
+        #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct RawAsset {
             name: String,
@@ -415,18 +419,17 @@ pub(crate) enum HistoryMode {
 async fn market_starts(
     markets: &[Market],
     mode: HistoryMode,
-    existing: Option<&polars::prelude::DataFrame>,
+    existing: Option<&DataFrame>,
     key: &'static str,
     interval: Timeframe,
     now: DateTime<Utc>,
 ) -> Result<Vec<(Market, DateTime<Utc>)>, HyperliquidError> {
     let floor =
         (now - interval.window_duration(MAX_HISTORY_ENTRIES)).max(DateTime::<Utc>::UNIX_EPOCH);
-    let mut latest = std::collections::BTreeMap::new();
+    let mut latest = BTreeMap::new();
     if let (HistoryMode::Incremental, Some(df)) = (mode, existing) {
-        use polars::prelude::{IntoLazy, col};
         let frame = df.clone();
-        let checkpoints = tokio::task::spawn_blocking(move || {
+        let checkpoints = spawn_blocking(move || {
             frame
                 .lazy()
                 .group_by([col(key)])
@@ -535,7 +538,12 @@ impl<H: ?Sized + Hyperliquid> CandleIngester<H> {
                 let client = Arc::clone(&self.client);
                 async move {
                     debug!(market = market.as_str(), "fetching candles");
-                    let candles = client.fetch_candles(&market, timeframe, start).await.inspect_err(|error|tracing::warn!(market=market.as_str(),%error,"candle fetch failed"))?;
+                    let candles = client
+                        .fetch_candles(&market, timeframe, start)
+                        .await
+                        .inspect_err(|error| {
+                            warn!(market = market.as_str(), %error, "candle fetch failed");
+                        })?;
                     debug!(
                         market = market.as_str(),
                         count = candles.len(),
@@ -635,7 +643,12 @@ impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
                 let client = Arc::clone(&self.client);
                 async move {
                     debug!(market = market.as_str(), "fetching funding rates");
-                    let rates = client.fetch_funding_rates(&market, start).await.inspect_err(|error|tracing::warn!(market=market.as_str(),%error,"funding fetch failed"))?;
+                    let rates = client
+                        .fetch_funding_rates(&market, start)
+                        .await
+                        .inspect_err(|error| {
+                            warn!(market = market.as_str(), %error, "funding fetch failed");
+                        })?;
                     debug!(
                         market = market.as_str(),
                         count = rates.len(),
@@ -695,7 +708,20 @@ impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
 
 #[cfg(test)]
 mod tests {
+    use chrono::{Duration, TimeZone};
+    use polars::df;
+    use rust_decimal_macros::dec;
+    use std::fs::read_to_string;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+    use tracing::Level;
+    use tracing_test::traced_test;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     use super::*;
+    use crate::logs_contain_at;
 
     #[test]
     fn partial_empty_fetch_retains_rows_and_reports_missing_markets() {
@@ -709,10 +735,8 @@ mod tests {
 
     #[tokio::test]
     async fn funding_history_continues_after_a_full_page() {
-        use serde_json::json;
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::body_partial_json};
         let server = MockServer::start().await;
-        let url = url::Url::parse(&server.uri()).unwrap();
+        let url = Url::parse(&server.uri()).unwrap();
         let client = HyperliquidClient::new(Some(&url), 0).await.unwrap();
         let start = 1_700_000_000_000_i64;
         let entry = |hour: i64| json!({"coin":"xyz:NVDA","fundingRate":"0.0001","premium":"0.0","time":start+hour*3_600_000});
@@ -757,14 +781,6 @@ mod tests {
         );
         Ok(())
     }
-    use chrono::TimeZone;
-    use rust_decimal_macros::dec;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tempfile::TempDir;
-    use tracing::Level;
-    use tracing_test::traced_test;
-
-    use crate::logs_contain_at;
 
     struct MockHyperliquid {
         market_metadata: Vec<MarketMetadata>,
@@ -871,7 +887,7 @@ mod tests {
         );
         for file in ["ohlcv_1h.csv", "funding_rate1h.csv"] {
             assert!(
-                std::fs::read_to_string(dir.path().join(file))
+                read_to_string(dir.path().join(file))
                     .unwrap()
                     .contains("BTC")
             );
@@ -883,7 +899,15 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap();
         let markets = ["xyz:NVDA", "io:NVDA", "BTC"].map(|s| Market::new(s.into()));
         for key in ["ticker", "symbol"] {
-            let frame=polars::df!(key=>["xyz-NVDA","io-NVDA","XYZ-NVDA"],"timestamp"=>["2026-12-12T11:00:00.000Z","2026-12-12T06:00:00.000Z","2026-12-12T03:00:00.000Z"]).unwrap();
+            let frame = df!(
+                key => ["xyz-NVDA", "io-NVDA", "XYZ-NVDA"],
+                "timestamp" => [
+                    "2026-12-12T11:00:00.000Z",
+                    "2026-12-12T06:00:00.000Z",
+                    "2026-12-12T03:00:00.000Z",
+                ]
+            )
+            .unwrap();
             let starts = market_starts(
                 &markets,
                 HistoryMode::Incremental,
@@ -907,19 +931,16 @@ mod tests {
             assert!(
                 backfill
                     .iter()
-                    .all(|(_, start)| *start == now - chrono::Duration::hours(MAX_HISTORY_ENTRIES))
+                    .all(|(_, start)| *start == now - Duration::hours(MAX_HISTORY_ENTRIES))
             );
-            assert_eq!(starts[0].1, now - chrono::Duration::hours(2));
-            assert_eq!(starts[1].1, now - chrono::Duration::hours(7));
-            assert_eq!(
-                starts[2].1,
-                now - chrono::Duration::hours(MAX_HISTORY_ENTRIES)
-            );
+            assert_eq!(starts[0].1, now - Duration::hours(2));
+            assert_eq!(starts[1].1, now - Duration::hours(7));
+            assert_eq!(starts[2].1, now - Duration::hours(MAX_HISTORY_ENTRIES));
         }
     }
 
     struct StartCapturingHyperliquid {
-        captured_start_millis: std::sync::Mutex<Option<i64>>,
+        captured_start_millis: Mutex<Option<i64>>,
     }
 
     #[async_trait]
@@ -960,7 +981,7 @@ mod tests {
     async fn weekly_candle_ingest_clamps_pre_epoch_window_to_unix_epoch() {
         let data_dir = TempDir::new().unwrap();
         let mock = Arc::new(StartCapturingHyperliquid {
-            captured_start_millis: std::sync::Mutex::new(None),
+            captured_start_millis: Mutex::new(None),
         });
         let ingester = CandleIngester::new(Arc::clone(&mock), 1, HistoryMode::Incremental);
 
@@ -1193,7 +1214,7 @@ mod tests {
             .await
             .unwrap();
 
-        let csv_content = std::fs::read_to_string(data_dir.path().join("ohlcv_1h.csv")).unwrap();
+        let csv_content = read_to_string(data_dir.path().join("ohlcv_1h.csv")).unwrap();
         let header = csv_content.lines().next().unwrap();
 
         assert_eq!(
@@ -1245,8 +1266,7 @@ mod tests {
             .await
             .unwrap();
 
-        let csv_content =
-            std::fs::read_to_string(data_dir.path().join("funding_rate1h.csv")).unwrap();
+        let csv_content = read_to_string(data_dir.path().join("funding_rate1h.csv")).unwrap();
         let header = csv_content.lines().next().unwrap();
 
         assert_eq!(
@@ -1273,12 +1293,8 @@ mod tests {
     /// - [fundingHistory](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals#retrieve-historical-funding-rates)
     #[tokio::test]
     async fn candle_and_funding_requests_preserve_exchange_native_coin_casing() {
-        use serde_json::json;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
         let server = MockServer::start().await;
-        let base_url = url::Url::parse(&server.uri()).unwrap();
+        let base_url = Url::parse(&server.uri()).unwrap();
         let client = HyperliquidClient::new(Some(&base_url), 0).await.unwrap();
         let market = Market::new("kPEPE".to_string());
         let start = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();

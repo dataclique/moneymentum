@@ -144,7 +144,8 @@ flowchart LR
       [infra PR #4](https://github.com/dataclique/infra/pull/4), and
       [PR #492](https://github.com/dataclique/moneymentum/pull/492).
 - [ ] Release Moneymentum independently of the shared operating system --
-      [#550](https://github.com/dataclique/moneymentum/issues/550).
+      [#550](https://github.com/dataclique/moneymentum/issues/550) and
+      [PR #551](https://github.com/dataclique/moneymentum/pull/551).
 - [ ] Transfer the remaining shared NixOS configuration and deployment ownership
       -- [infra #6](https://github.com/dataclique/infra/issues/6).
 - [ ] Preserve reachability, domain access, atomic service activation, and

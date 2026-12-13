@@ -690,11 +690,10 @@ impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
+    use chrono::{TimeDelta, TimeZone};
     use rust_decimal_macros::dec;
     use std::fs::read_to_string;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
     use tracing::Level;
     use tracing_test::traced_test;
@@ -780,8 +779,8 @@ mod tests {
         market_metadata: Vec<MarketMetadata>,
         candles: Vec<Candle>,
         funding_rates: Vec<FundingRate>,
-        fetch_candles_calls: AtomicUsize,
-        fetch_funding_calls: AtomicUsize,
+        candle_starts: Mutex<Vec<DateTime<Utc>>>,
+        funding_starts: Mutex<Vec<DateTime<Utc>>>,
     }
 
     fn btc_markets() -> Vec<Market> {
@@ -812,8 +811,8 @@ mod tests {
                     rate: dec!(0.0001),
                     symbol: finance::archive_base_ticker("BTC"),
                 }],
-                fetch_candles_calls: AtomicUsize::new(0),
-                fetch_funding_calls: AtomicUsize::new(0),
+                candle_starts: Mutex::default(),
+                funding_starts: Mutex::default(),
             }
         }
 
@@ -834,7 +833,7 @@ mod tests {
             &self,
             market: &Market,
             _timeframe: Timeframe,
-            _start: DateTime<Utc>,
+            start: DateTime<Utc>,
         ) -> Result<Vec<Candle>, HyperliquidError> {
             if market.as_str() == "io:BAD" {
                 return Err(HyperliquidError::EmptyFetch {
@@ -842,14 +841,14 @@ mod tests {
                     markets: 1,
                 });
             }
-            self.fetch_candles_calls.fetch_add(1, Ordering::Relaxed);
+            self.candle_starts.lock().unwrap().push(start);
             Ok(self.candles.clone())
         }
 
         async fn fetch_funding_rates(
             &self,
             market: &Market,
-            _start: DateTime<Utc>,
+            start: DateTime<Utc>,
         ) -> Result<Vec<FundingRate>, HyperliquidError> {
             if market.as_str() == "io:BAD" {
                 return Err(HyperliquidError::EmptyFetch {
@@ -857,7 +856,7 @@ mod tests {
                     markets: 1,
                 });
             }
-            self.fetch_funding_calls.fetch_add(1, Ordering::Relaxed);
+            self.funding_starts.lock().unwrap().push(start);
             Ok(self.funding_rates.clone())
         }
     }
@@ -888,50 +887,10 @@ mod tests {
         }
     }
 
-    struct StartCapturingHyperliquid {
-        captured_start_millis: Mutex<Option<i64>>,
-    }
-
-    #[async_trait]
-    impl Hyperliquid for StartCapturingHyperliquid {
-        async fn fetch_market_metadata(&self) -> Result<Vec<MarketMetadata>, HyperliquidError> {
-            Ok(vec![])
-        }
-
-        async fn fetch_candles(
-            &self,
-            market: &Market,
-            _timeframe: Timeframe,
-            start: DateTime<Utc>,
-        ) -> Result<Vec<Candle>, HyperliquidError> {
-            *self.captured_start_millis.lock().unwrap() = Some(start.timestamp_millis());
-            Ok(vec![Candle {
-                timestamp: DateTime::<Utc>::UNIX_EPOCH,
-                open: 1.0,
-                high: 1.0,
-                low: 1.0,
-                close: 1.0,
-                volume: 1.0,
-                market: finance::hyperliquid_archive_swap_symbol(market.as_str()),
-                ticker: finance::archive_base_ticker(market.as_str()),
-            }])
-        }
-
-        async fn fetch_funding_rates(
-            &self,
-            _market: &Market,
-            _start: DateTime<Utc>,
-        ) -> Result<Vec<FundingRate>, HyperliquidError> {
-            Ok(vec![])
-        }
-    }
-
     #[tokio::test]
     async fn weekly_candle_ingest_clamps_pre_epoch_window_to_unix_epoch() {
         let data_dir = TempDir::new().unwrap();
-        let mock = Arc::new(StartCapturingHyperliquid {
-            captured_start_millis: Mutex::new(None),
-        });
+        let mock = Arc::new(MockHyperliquid::new());
         let ingester = CandleIngester::new(Arc::clone(&mock), 1, HistoryMode::Incremental);
 
         ingester
@@ -939,16 +898,80 @@ mod tests {
             .await
             .unwrap();
 
-        let start_millis = mock
-            .captured_start_millis
-            .lock()
-            .unwrap()
-            .expect("weekly ingest must call fetch_candles");
-        assert!(
-            start_millis >= 0,
-            "weekly window must be clamped to unix epoch so start_ms fits u64, got {start_millis}"
+        assert_eq!(
+            *mock.candle_starts.lock().unwrap(),
+            [DateTime::<Utc>::UNIX_EPOCH],
+            "weekly requests must clamp the start to the Unix epoch"
         );
-        assert_eq!(start_millis, DateTime::<Utc>::UNIX_EPOCH.timestamp_millis());
+    }
+
+    async fn ingest_hourly_history(client: &Arc<MockHyperliquid>, directory: &Path) {
+        let markets = btc_markets();
+        CandleIngester::new(Arc::clone(client), 1, HistoryMode::Incremental)
+            .ingest_with_markets(Timeframe::OneHour, directory, &markets)
+            .await
+            .unwrap();
+        FundingRateIngester::new(Arc::clone(client), 1, HistoryMode::Incremental)
+            .ingest_with_markets(directory, &markets)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn incremental_ingesters_replay_one_interval_and_replace_corrected_rows() {
+        let directory = TempDir::new().unwrap();
+        let hour = TimeDelta::hours(1);
+        let now = Utc::now();
+        let candle_time =
+            DateTime::from_timestamp(now.timestamp().div_euclid(3600) * 3600, 0).unwrap() - hour;
+        let funding_time = candle_time - hour;
+
+        let mut original = MockHyperliquid::new();
+        original.candles[0].timestamp = candle_time;
+        original.funding_rates[0].timestamp = funding_time;
+        let mut corrected = MockHyperliquid::new();
+        corrected.candles.clone_from(&original.candles);
+        corrected.funding_rates.clone_from(&original.funding_rates);
+        corrected.candles[0].close = 42123.0;
+        corrected.funding_rates[0].rate = dec!(0.0003);
+
+        ingest_hourly_history(&Arc::new(original), directory.path()).await;
+        let client = Arc::new(corrected);
+        ingest_hourly_history(&client, directory.path()).await;
+
+        assert_eq!(*client.candle_starts.lock().unwrap(), [candle_time - hour]);
+        assert_eq!(
+            *client.funding_starts.lock().unwrap(),
+            [funding_time - hour]
+        );
+
+        for (file, column, expected) in [
+            ("ohlcv_1h.csv", "close", dec!(42123)),
+            ("funding_rate1h.csv", "funding_rate", dec!(0.0003)),
+        ] {
+            let csv = read_to_string(directory.path().join(file)).unwrap();
+            let mut rows = csv.lines();
+            let index = rows
+                .next()
+                .unwrap()
+                .split(',')
+                .position(|name| name == column)
+                .unwrap();
+            let values = rows
+                .map(|line| {
+                    line.split(',')
+                        .nth(index)
+                        .unwrap()
+                        .parse::<Decimal>()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                values,
+                [expected],
+                "expected one corrected observation in {file}"
+            );
+        }
     }
 
     #[traced_test]
@@ -1099,7 +1122,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            call_count.fetch_candles_calls.load(Ordering::Relaxed),
+            call_count.candle_starts.lock().unwrap().len(),
             3,
             "should fetch candles for each market"
         );
@@ -1122,7 +1145,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            call_count.fetch_funding_calls.load(Ordering::Relaxed),
+            call_count.funding_starts.lock().unwrap().len(),
             2,
             "should fetch funding rates for each market"
         );

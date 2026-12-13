@@ -11,7 +11,8 @@
 use moneymentum::{Config, app};
 use reqwest::StatusCode;
 use rust_decimal::Decimal;
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs::read_to_string;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -287,6 +288,33 @@ async fn local_ingest_writes_candles() {
     );
 }
 
+async fn assert_active_history_requests(mock_server: &MockServer) {
+    let mut candles = BTreeSet::new();
+    let mut funding = BTreeSet::new();
+    for request in mock_server.received_requests().await.unwrap() {
+        let body = request.body_json::<Value>().unwrap();
+        match body["type"].as_str() {
+            Some("candleSnapshot") => {
+                candles.insert(body["req"]["coin"].as_str().unwrap().to_owned());
+            }
+            Some("fundingHistory") => {
+                funding.insert(body["coin"].as_str().unwrap().to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    let active = BTreeSet::from(["BTC", "xyz:NVDA", "io:NVDA"].map(String::from));
+    assert_eq!(
+        candles, active,
+        "only active contracts should request candles"
+    );
+    assert_eq!(
+        funding, active,
+        "only active contracts should request funding"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn builder_history_persists_distinct_same_underlying_contracts() {
     let mock_server = MockServer::start().await;
@@ -295,7 +323,7 @@ async fn builder_history_persists_distinct_same_underlying_contracts() {
     Mock::given(body_partial_json(json!({"type": "allPerpMetas"})))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
             {"universe": []},
-            {"universe": [{"name": "xyz:NVDA"}]},
+            {"universe": [{"name": "xyz:NVDA"}, {"name": "xyz:OLD", "isDelisted": true}]},
             {"universe": [{"name": "io:NVDA"}]}
         ])))
         .mount(&mock_server)
@@ -353,6 +381,8 @@ async fn builder_history_persists_distinct_same_underlying_contracts() {
     );
     let config: Config = toml::from_str(&toml_str).unwrap();
     moneymentum::run_local_ingest(config).await.unwrap();
+
+    assert_active_history_requests(&mock_server).await;
 
     for (file, key, metric, expected) in [
         ("ohlcv_1h.csv", "ticker", "close", ["101", "102"]),

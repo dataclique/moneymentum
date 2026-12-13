@@ -10,6 +10,7 @@
 
 use moneymentum::{Config, app};
 use reqwest::StatusCode;
+use rust_decimal::Decimal;
 use serde_json::json;
 use std::fs::read_to_string;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -290,35 +291,48 @@ async fn local_ingest_writes_candles() {
 async fn builder_history_persists_distinct_same_underlying_contracts() {
     let mock_server = MockServer::start().await;
     mount_native_meta(&mock_server).await;
-    Mock::given(body_partial_json(json!({"type":"allPerpMetas"})))
+
+    Mock::given(body_partial_json(json!({"type": "allPerpMetas"})))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            {"universe":[]},{"universe":[{"name":"xyz:NVDA"}]},{"universe":[{"name":"io:NVDA"}]}
+            {"universe": []},
+            {"universe": [{"name": "xyz:NVDA"}]},
+            {"universe": [{"name": "io:NVDA"}]}
         ])))
         .mount(&mock_server)
         .await;
+
     for (coin, price, rate) in [
         ("BTC", "41000", "0.0001"),
         ("xyz:NVDA", "101", "0.0002"),
         ("io:NVDA", "102", "0.0003"),
     ] {
         Mock::given(body_partial_json(
-            json!({"type":"candleSnapshot","req":{"coin":coin}}),
+            json!({"type": "candleSnapshot", "req": {"coin": coin}}),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-            "t":1_700_000_000_000_u64,"T":1_700_003_600_000_u64,"s":coin,"i":"1h",
-            "o":price,"c":price,"h":price,"l":price,"v":"5","n":1
+            "t": 1_700_000_000_000_u64,
+            "T": 1_700_003_600_000_u64,
+            "s": coin,
+            "i": "1h",
+            "o": price, "c": price, "h": price, "l": price,
+            "v": "5", "n": 1
         }])))
         .mount(&mock_server)
         .await;
+
         Mock::given(body_partial_json(
-            json!({"type":"fundingHistory","coin":coin}),
+            json!({"type": "fundingHistory", "coin": coin}),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-            "coin":coin,"fundingRate":rate,"premium":"0.0","time":1_700_000_000_000_u64
+            "coin": coin,
+            "fundingRate": rate,
+            "premium": "0.0",
+            "time": 1_700_000_000_000_u64
         }])))
         .mount(&mock_server)
         .await;
     }
+
     let data_dir = TempDir::new().unwrap();
     let database_path = data_dir.path().join("moneymentum-test.db");
     let toml_str = format!(
@@ -352,24 +366,25 @@ async fn builder_history_persists_distinct_same_underlying_contracts() {
         let csv = read_to_string(data_dir.path().join(file)).unwrap();
         let header = csv.lines().next().unwrap();
         let column = |name: &str| header.split(',').position(|field| field == name).unwrap();
-        let symbol = column(key);
-        let value = column(metric);
+        let symbol_column = column(key);
+        let metric_column = column(metric);
+
         for (ticker, expected_value) in ["xyz-NVDA", "io-NVDA"].into_iter().zip(expected) {
-            let values = csv
+            let observations = csv
                 .lines()
                 .skip(1)
-                .filter(|row| row.split(',').nth(symbol) == Some(ticker))
+                .filter(|row| row.split(',').nth(symbol_column) == Some(ticker))
                 .map(|row| {
                     row.split(',')
-                        .nth(value)
+                        .nth(metric_column)
                         .unwrap()
-                        .parse::<rust_decimal::Decimal>()
+                        .parse::<Decimal>()
                         .unwrap()
                 })
                 .collect::<Vec<_>>();
             assert_eq!(
-                values,
-                [expected_value.parse::<rust_decimal::Decimal>().unwrap()],
+                observations,
+                [expected_value.parse::<Decimal>().unwrap()],
                 "{file}: {csv}"
             );
         }

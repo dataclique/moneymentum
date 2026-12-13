@@ -167,9 +167,10 @@ pub(crate) async fn refresh_markets(
             (Vec::new(), Some(error))
         }
     };
-    let tradable: Vec<Market> = fetched
-        .iter()
-        .map(|market| market.symbol.clone())
+
+    let history_markets: Vec<Market> = fetched
+        .into_iter()
+        .map(|market| market.symbol)
         .chain(builders)
         .filter(|market| !disabled.contains(&Symbol::from_raw(market.as_str())))
         .collect();
@@ -178,12 +179,14 @@ pub(crate) async fn refresh_markets(
         .load(&VenueRef::Hyperliquid)
         .await?
         .map(|catalog| catalog.observed_at());
+
     info!(
-        markets = tradable.len(),
+        markets = history_markets.len(),
         observed_at = ?observed_at,
         "markets metadata refreshed"
     );
-    Ok((tradable, failure))
+
+    Ok((history_markets, failure))
 }
 
 /// The tradable markets of a venue: catalog listings minus operator disables.
@@ -378,7 +381,7 @@ mod tests {
             ],
         };
 
-        let (tradable, _) = refresh_markets(
+        let (history_markets, _) = refresh_markets(
             &client,
             &catalog,
             &catalog_projection,
@@ -387,7 +390,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(symbols(&tradable), vec!["BTC", "kPEPE", "kSHIB"]);
+        assert_eq!(symbols(&history_markets), vec!["BTC", "kPEPE", "kSHIB"]);
         assert!(crate::logs_contain_at(
             Level::INFO,
             &["markets metadata refreshed"]
@@ -404,7 +407,7 @@ mod tests {
             metadata: vec![metadata("BTC", 50, 0), metadata("ETH", 25, 1)],
         };
 
-        let (tradable, _) = refresh_markets(
+        let (history_markets, _) = refresh_markets(
             &client,
             &catalog,
             &catalog_projection,
@@ -412,7 +415,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(symbols(&tradable), vec!["BTC", "ETH"]);
+        assert_eq!(symbols(&history_markets), vec!["BTC", "ETH"]);
         assert!(crate::logs_contain_at(
             Level::INFO,
             &["markets metadata refreshed"]
@@ -427,7 +430,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (tradable, _) = refresh_markets(
+        let (history_markets, _) = refresh_markets(
             &client,
             &catalog,
             &catalog_projection,
@@ -435,7 +438,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(symbols(&tradable), vec!["ETH"]);
+        assert_eq!(symbols(&history_markets), vec!["ETH"]);
     }
 
     #[traced_test]
@@ -452,7 +455,7 @@ mod tests {
             ],
         };
 
-        let (tradable, _) = refresh_markets(
+        let (history_markets, _) = refresh_markets(
             &client,
             &catalog,
             &catalog_projection,
@@ -461,7 +464,7 @@ mod tests {
         .await
         .unwrap();
 
-        let mut discovered = symbols(&tradable);
+        let mut discovered = symbols(&history_markets);
         discovered.sort_unstable();
         assert_eq!(discovered, vec!["BTC", "ETH", "SOL"]);
         assert!(crate::logs_contain_at(

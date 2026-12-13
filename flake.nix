@@ -29,7 +29,7 @@
     deploy-rs.url = "github:serokell/deploy-rs";
     deploy-rs.inputs.nixpkgs.follows = "nixpkgs";
 
-    bun2nix.url = "github:nix-community/bun2nix?tag=2.0.7";
+    bun2nix.url = "github:nix-community/bun2nix/2.1.2";
     bun2nix.inputs.nixpkgs.follows = "nixpkgs";
 
     # The fund Solana program. Its toolchain pins versions this monorepo

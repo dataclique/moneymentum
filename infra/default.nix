@@ -21,7 +21,7 @@ let
   '';
 
   resolveIp = ''
-
+    ${parseIdentity}
     host_ip="''${LEGACY_DEPLOY_HOST:?Set LEGACY_DEPLOY_HOST for the legacy deployment}"
   '';
 

@@ -145,21 +145,10 @@ mechanism. No prefixes like `feat:` or `fix:`.
 - Bad: `Add Effect library for functional HTTP error handling`
 - Bad: `Refactor API hooks to use Effect-based error handling`
 
-**Descriptions**: Two sections -- `## Why` and `## How`.
-
-- **Why**: The problem or motivation. Why does this PR exist?
-- **How**: High-level approach. Explain the solution, not the file changes --
-  the diff tab handles that. No file paths, no bullet lists of changes.
-
-```
-## Why
-
-<1-3 sentences explaining the problem or motivation>
-
-## How
-
-<1-3 sentences explaining the approach and key decisions>
-```
+**Descriptions**: Follow the current
+[pull request template](./.github/PULL_REQUEST_TEMPLATE.md). Read the template
+before drafting or updating a PR and verify the published description against it
+before requesting review.
 
 ### Every PR is tracked by an issue and the roadmap
 

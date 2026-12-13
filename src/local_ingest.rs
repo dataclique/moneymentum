@@ -145,7 +145,7 @@ async fn bootstrap_local_ingest(config: &Config) -> Result<LocalIngestRuntime, L
     .await
     .map_err(local_ingest_err)?;
     let services = IngestionServices {
-        full_history: true,
+        history_mode: crate::hyperliquid::HistoryMode::Backfill,
         hyperliquid: Arc::clone(&hyperliquid_clients.mainnet),
         data_dir: config.data_dir.clone(),
         max_concurrent_requests: config.max_concurrent_requests,

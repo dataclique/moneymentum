@@ -1020,7 +1020,7 @@ pub async fn app(config: Config) -> Result<Router, Box<dyn std::error::Error + S
     )?;
     let hyperliquid: Arc<dyn Hyperliquid> = Arc::clone(&hyperliquid_clients.mainnet);
     let services = IngestionServices {
-        full_history: false,
+        history_mode: crate::hyperliquid::HistoryMode::Incremental,
         hyperliquid,
         data_dir: config.data_dir.clone(),
         max_concurrent_requests: config.max_concurrent_requests,

@@ -207,17 +207,17 @@ impl Job for IngestionJob {
             return Ok(());
         }
 
-        let mut candle_ingester = CandleIngester::new(
+        let candle_ingester = CandleIngester::new(
             Arc::clone(&services.hyperliquid),
             services.max_concurrent_requests,
+            services.history_mode,
         );
-        let mut funding_ingester = FundingRateIngester::new(
+        let funding_ingester = FundingRateIngester::new(
             Arc::clone(&services.hyperliquid),
             services.max_concurrent_requests,
+            services.history_mode,
         );
 
-        candle_ingester.full_history = services.full_history;
-        funding_ingester.full_history = services.full_history;
         match ingest_work(self.work, &candle_ingester, &funding_ingester, services).await {
             Ok((last_record, batch_outcome)) => {
                 self.record_ingestion_success(store, last_record, batch_outcome)

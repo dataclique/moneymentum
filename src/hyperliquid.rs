@@ -120,13 +120,19 @@ struct HistoryContract {
     is_delisted: Option<bool>,
 }
 
+impl HistoryContract {
+    fn is_listed(&self) -> bool {
+        self.is_delisted != Some(true)
+    }
+}
+
 fn builder_markets(dexes: Vec<PerpDex>) -> Vec<Market> {
     // allPerpMetas puts the native DEX first. It already has a trading catalog.
     dexes
         .into_iter()
         .skip(1)
         .flat_map(|dex| dex.universe)
-        .filter(|contract| contract.is_delisted != Some(true))
+        .filter(HistoryContract::is_listed)
         .map(|contract| Market::new(contract.name))
         .collect()
 }
@@ -398,10 +404,17 @@ impl Hyperliquid for HyperliquidClient {
     }
 }
 
-/// Resume each instrument from its own archive, replaying one bar before the
-/// last observation to replace incomplete candles. CLI backfills pass no cache.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum HistoryMode {
+    /// Resume per contract, replaying the previous bar to replace incomplete candles.
+    Incremental,
+    /// Request the full exchange window even when a checkpoint exists.
+    Backfill,
+}
+
 async fn market_starts(
     markets: &[Market],
+    mode: HistoryMode,
     existing: Option<&polars::prelude::DataFrame>,
     key: &'static str,
     interval: Timeframe,
@@ -410,7 +423,7 @@ async fn market_starts(
     let floor =
         (now - interval.window_duration(MAX_HISTORY_ENTRIES)).max(DateTime::<Utc>::UNIX_EPOCH);
     let mut latest = std::collections::BTreeMap::new();
-    if let Some(df) = existing {
+    if let (HistoryMode::Incremental, Some(df)) = (mode, existing) {
         use polars::prelude::{IntoLazy, col};
         let frame = df.clone();
         let checkpoints = tokio::task::spawn_blocking(move || {
@@ -472,21 +485,23 @@ fn collect_batches<T>(
 
 /// Fetches and persists OHLCV candle data for all markets.
 ///
-/// Performs incremental ingestion: reads existing data, fetches only new
-/// candles since the last timestamp per symbol, merges, deduplicates, and
-/// writes back to CSV.
+/// Both history modes merge and deduplicate fetched rows with the existing CSV.
 pub(crate) struct CandleIngester<H: ?Sized> {
     client: Arc<H>,
     max_concurrent_requests: usize,
-    pub(crate) full_history: bool,
+    history_mode: HistoryMode,
 }
 
 impl<H: ?Sized + Hyperliquid> CandleIngester<H> {
-    pub(crate) fn new(client: Arc<H>, max_concurrent_requests: usize) -> Self {
+    pub(crate) fn new(
+        client: Arc<H>,
+        max_concurrent_requests: usize,
+        history_mode: HistoryMode,
+    ) -> Self {
         Self {
             client,
             max_concurrent_requests,
-            full_history: false,
+            history_mode,
         }
     }
 
@@ -508,7 +523,8 @@ impl<H: ?Sized + Hyperliquid> CandleIngester<H> {
 
         let market_starts = market_starts(
             markets,
-            existing.as_ref().filter(|_| !self.full_history),
+            self.history_mode,
+            existing.as_ref(),
             "ticker",
             timeframe,
             Utc::now(),
@@ -575,19 +591,23 @@ impl<H: ?Sized + Hyperliquid> CandleIngester<H> {
 
 /// Fetches and persists funding rate data for all markets.
 ///
-/// Same incremental pattern as [`CandleIngester`].
+/// Same history modes as [`CandleIngester`].
 pub(crate) struct FundingRateIngester<H: ?Sized> {
     client: Arc<H>,
     max_concurrent_requests: usize,
-    pub(crate) full_history: bool,
+    history_mode: HistoryMode,
 }
 
 impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
-    pub(crate) fn new(client: Arc<H>, max_concurrent_requests: usize) -> Self {
+    pub(crate) fn new(
+        client: Arc<H>,
+        max_concurrent_requests: usize,
+        history_mode: HistoryMode,
+    ) -> Self {
         Self {
             client,
             max_concurrent_requests,
-            full_history: false,
+            history_mode,
         }
     }
 
@@ -603,7 +623,8 @@ impl<H: ?Sized + Hyperliquid> FundingRateIngester<H> {
         info!(markets = markets.len(), "starting funding rate ingestion");
         let market_starts = market_starts(
             markets,
-            existing.as_ref().filter(|_| !self.full_history),
+            self.history_mode,
+            existing.as_ref(),
             "symbol",
             Timeframe::OneHour,
             Utc::now(),
@@ -837,13 +858,13 @@ mod tests {
         let mock = Arc::new(MockHyperliquid::new());
         let markets = [Market::new("io:BAD".into()), Market::new("BTC".into())];
         assert!(
-            CandleIngester::new(mock.clone(), 2)
+            CandleIngester::new(mock.clone(), 2, HistoryMode::Incremental)
                 .ingest_with_markets(Timeframe::OneHour, dir.path(), &markets)
                 .await
                 .is_err()
         );
         assert!(
-            FundingRateIngester::new(mock, 2)
+            FundingRateIngester::new(mock, 2, HistoryMode::Incremental)
                 .ingest_with_markets(dir.path(), &markets)
                 .await
                 .is_err()
@@ -863,9 +884,31 @@ mod tests {
         let markets = ["xyz:NVDA", "io:NVDA", "BTC"].map(|s| Market::new(s.into()));
         for key in ["ticker", "symbol"] {
             let frame=polars::df!(key=>["xyz-NVDA","io-NVDA","XYZ-NVDA"],"timestamp"=>["2026-12-12T11:00:00.000Z","2026-12-12T06:00:00.000Z","2026-12-12T03:00:00.000Z"]).unwrap();
-            let starts = market_starts(&markets, Some(&frame), key, Timeframe::OneHour, now)
-                .await
-                .unwrap();
+            let starts = market_starts(
+                &markets,
+                HistoryMode::Incremental,
+                Some(&frame),
+                key,
+                Timeframe::OneHour,
+                now,
+            )
+            .await
+            .unwrap();
+            let backfill = market_starts(
+                &markets,
+                HistoryMode::Backfill,
+                Some(&frame),
+                key,
+                Timeframe::OneHour,
+                now,
+            )
+            .await
+            .unwrap();
+            assert!(
+                backfill
+                    .iter()
+                    .all(|(_, start)| *start == now - chrono::Duration::hours(MAX_HISTORY_ENTRIES))
+            );
             assert_eq!(starts[0].1, now - chrono::Duration::hours(2));
             assert_eq!(starts[1].1, now - chrono::Duration::hours(7));
             assert_eq!(
@@ -919,7 +962,7 @@ mod tests {
         let mock = Arc::new(StartCapturingHyperliquid {
             captured_start_millis: std::sync::Mutex::new(None),
         });
-        let ingester = CandleIngester::new(Arc::clone(&mock), 1);
+        let ingester = CandleIngester::new(Arc::clone(&mock), 1, HistoryMode::Incremental);
 
         ingester
             .ingest_with_markets(Timeframe::OneWeek, data_dir.path(), &btc_markets())
@@ -943,7 +986,7 @@ mod tests {
     async fn candle_ingester_writes_csv_and_logs() {
         let data_dir = TempDir::new().unwrap();
         let mock = Arc::new(MockHyperliquid::new());
-        let ingester = CandleIngester::new(mock, 10);
+        let ingester = CandleIngester::new(mock, 10, HistoryMode::Incremental);
 
         let outcome = ingester
             .ingest_with_markets(Timeframe::OneHour, data_dir.path(), &btc_markets())
@@ -964,7 +1007,7 @@ mod tests {
     async fn candle_ingester_rejects_empty_fetch_for_non_empty_universe() {
         let data_dir = TempDir::new().unwrap();
         let mock = Arc::new(MockHyperliquid::new().with_empty_data());
-        let ingester = CandleIngester::new(mock, 10);
+        let ingester = CandleIngester::new(mock, 10, HistoryMode::Incremental);
 
         let error = ingester
             .ingest_with_markets(Timeframe::OneHour, data_dir.path(), &btc_markets())
@@ -985,7 +1028,7 @@ mod tests {
     async fn candle_ingester_reports_unchanged_when_universe_is_empty() {
         let data_dir = TempDir::new().unwrap();
         let mock = Arc::new(MockHyperliquid::new().with_empty_data());
-        let ingester = CandleIngester::new(mock, 10);
+        let ingester = CandleIngester::new(mock, 10, HistoryMode::Incremental);
 
         let outcome = ingester
             .ingest_with_markets(Timeframe::OneHour, data_dir.path(), &[])
@@ -1004,7 +1047,7 @@ mod tests {
     async fn funding_ingester_writes_csv_and_logs() {
         let data_dir = TempDir::new().unwrap();
         let mock = Arc::new(MockHyperliquid::new());
-        let ingester = FundingRateIngester::new(mock, 10);
+        let ingester = FundingRateIngester::new(mock, 10, HistoryMode::Incremental);
 
         ingester
             .ingest_with_markets(data_dir.path(), &btc_markets())
@@ -1033,7 +1076,7 @@ mod tests {
     async fn funding_ingester_rejects_empty_fetch_for_non_empty_universe() {
         let data_dir = TempDir::new().unwrap();
         let mock = Arc::new(MockHyperliquid::new().with_empty_data());
-        let ingester = FundingRateIngester::new(mock, 10);
+        let ingester = FundingRateIngester::new(mock, 10, HistoryMode::Incremental);
 
         let error = ingester
             .ingest_with_markets(data_dir.path(), &btc_markets())
@@ -1054,7 +1097,7 @@ mod tests {
     async fn funding_ingester_reports_unchanged_when_universe_is_empty() {
         let data_dir = TempDir::new().unwrap();
         let mock = Arc::new(MockHyperliquid::new().with_empty_data());
-        let ingester = FundingRateIngester::new(mock, 10);
+        let ingester = FundingRateIngester::new(mock, 10, HistoryMode::Incremental);
 
         let outcome = ingester
             .ingest_with_markets(data_dir.path(), &[])
@@ -1078,7 +1121,7 @@ mod tests {
         ];
         let mock = Arc::new(MockHyperliquid::new());
         let call_count = Arc::clone(&mock);
-        let ingester = CandleIngester::new(mock, 10);
+        let ingester = CandleIngester::new(mock, 10, HistoryMode::Incremental);
 
         ingester
             .ingest_with_markets(Timeframe::OneHour, data_dir.path(), &markets)
@@ -1101,7 +1144,7 @@ mod tests {
         ];
         let mock = Arc::new(MockHyperliquid::new());
         let call_count = Arc::clone(&mock);
-        let ingester = FundingRateIngester::new(mock, 10);
+        let ingester = FundingRateIngester::new(mock, 10, HistoryMode::Incremental);
 
         ingester
             .ingest_with_markets(data_dir.path(), &markets)
@@ -1125,7 +1168,7 @@ mod tests {
 
         // Ingest new candles (should merge with existing legacy data)
         let mock = Arc::new(MockHyperliquid::new());
-        let ingester = CandleIngester::new(mock, 10);
+        let ingester = CandleIngester::new(mock, 10, HistoryMode::Incremental);
 
         let result = ingester
             .ingest_with_markets(Timeframe::OneHour, data_dir.path(), &btc_markets())
@@ -1143,7 +1186,7 @@ mod tests {
         // Python pipeline produces: timestamp (ISO 8601), open, high, low, close, volume, symbol, ticker
         let data_dir = TempDir::new().unwrap();
         let mock = Arc::new(MockHyperliquid::new());
-        let ingester = CandleIngester::new(mock, 10);
+        let ingester = CandleIngester::new(mock, 10, HistoryMode::Incremental);
 
         ingester
             .ingest_with_markets(Timeframe::OneHour, data_dir.path(), &btc_markets())
@@ -1177,7 +1220,7 @@ mod tests {
 
         // Ingest new funding rates (should merge with existing legacy data)
         let mock = Arc::new(MockHyperliquid::new());
-        let ingester = FundingRateIngester::new(mock, 10);
+        let ingester = FundingRateIngester::new(mock, 10, HistoryMode::Incremental);
 
         let result = ingester
             .ingest_with_markets(data_dir.path(), &btc_markets())
@@ -1195,7 +1238,7 @@ mod tests {
         // Python pipeline produces: timestamp (ISO 8601), funding_rate, symbol
         let data_dir = TempDir::new().unwrap();
         let mock = Arc::new(MockHyperliquid::new());
-        let ingester = FundingRateIngester::new(mock, 10);
+        let ingester = FundingRateIngester::new(mock, 10, HistoryMode::Incremental);
 
         ingester
             .ingest_with_markets(data_dir.path(), &btc_markets())

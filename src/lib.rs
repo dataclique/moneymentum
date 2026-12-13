@@ -13,6 +13,7 @@ mod market_enablement;
 mod market_files;
 mod market_metadata;
 mod portfolio;
+mod quant;
 mod readonly_portfolio;
 mod screener;
 mod timeframe;
@@ -1109,6 +1110,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/candles/{timeframe}", get(get_candles))
         .route("/factors/{timeframe}", get(get_factors))
+        .route("/quant", post(quant::picks))
         .route("/screener/{timeframe}", post(post_screener))
         .route("/ingestion/status", get(get_ingestion_status))
         .route(

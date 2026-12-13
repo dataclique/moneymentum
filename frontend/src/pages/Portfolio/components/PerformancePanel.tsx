@@ -209,21 +209,25 @@ export const PerformancePanel = () => {
       ] as const,
       enabled: wantHl || wantDerive,
       queryFn: async ({ signal }: { signal: AbortSignal }) => {
-        if (wantHl && hlAddress !== null && isPerformanceSyncStale(hlAddress)) {
+        if (
+          wantHl &&
+          hlAddress !== null &&
+          isPerformanceSyncStale(`hyperliquid_${hlAddress}`)
+        ) {
           await Effect.runPromise(
             refreshHyperliquidPerformance(hlAddress, network, signal),
           )
-          writePerformanceSyncedAt(hlAddress)
+          writePerformanceSyncedAt(`hyperliquid_${hlAddress}`)
         }
         if (
           wantDerive &&
           deriveSession !== null &&
-          isPerformanceSyncStale(deriveSession.deriveWallet)
+          isPerformanceSyncStale(`derive_${deriveSession.deriveWallet}`)
         ) {
           await Effect.runPromise(
             syncDerivePerformanceToCache(deriveSession, signal),
           )
-          writePerformanceSyncedAt(deriveSession.deriveWallet)
+          writePerformanceSyncedAt(`derive_${deriveSession.deriveWallet}`)
         }
 
         const series: VenuePerformanceSeries[] = []

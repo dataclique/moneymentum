@@ -2,7 +2,19 @@
 
 use super::{Row, Settings};
 
-pub(super) fn score(name: &str, asset: &[f64], index: &[f64], settings: &Settings) -> Option<Row> {
+pub(super) struct Signal {
+    asset: String,
+    beta: f64,
+    trend: f64,
+    path_z_score: f64,
+}
+
+pub(super) fn score(
+    name: &str,
+    asset: &[f64],
+    index: &[f64],
+    settings: &Settings,
+) -> Option<Signal> {
     let beta = estimate_beta(asset, index, settings.beta);
     let hedged = asset
         .iter()
@@ -17,14 +29,11 @@ pub(super) fn score(name: &str, asset: &[f64], index: &[f64], settings: &Setting
     let recent_start = hedged.len().checked_sub(settings.reversion as usize)?;
     let path_z_score = terminal_z_score(hedged.get(recent_start..)?, settings.reversion)?;
 
-    Some(Row {
+    Some(Signal {
         asset: name.to_owned(),
         beta,
         trend,
         path_z_score,
-        momentum: 0.,
-        reversion: 0.,
-        score: 0.,
     })
 }
 
@@ -44,38 +53,49 @@ fn estimate_beta(asset: &[f64], index: &[f64], count: u32) -> f64 {
 }
 
 fn efficient_return(returns: &[f64]) -> Option<f64> {
-    let mut total = 0.;
-    let mut distance = 0.;
-
-    for &hedged_return in returns {
-        if hedged_return <= -1. {
-            return None;
-        }
-
-        let log_return = hedged_return.ln_1p();
-        total += log_return;
-        distance += log_return.abs();
-    }
+    let (total, distance) = returns
+        .iter()
+        .try_fold((0., 0.), |(total, distance), &step| {
+            let change = (step > -1.).then(|| step.ln_1p())?;
+            Some((total + change, distance + change.abs()))
+        })?;
 
     let trend = total.exp_m1() * total.abs() / distance;
     trend.is_finite().then_some(trend)
 }
 
-// Compare the terminal wealth with the preceding path levels using Welford's sample variance.
-fn terminal_z_score(returns: &[f64], count: u32) -> Option<f64> {
-    let mut wealth = 1.;
-    let mut mean = 0.;
-    let mut squared_deviations = 0.;
+struct WealthPath {
+    wealth: f64,
+    mean: f64,
+    squared_deviations: f64,
+}
 
-    for (observation, hedged_return) in (1..=count).zip(returns) {
-        let deviation: f64 = wealth - mean;
-        mean += deviation / f64::from(observation);
-        squared_deviations = deviation.mul_add(wealth - mean, squared_deviations);
-        wealth *= 1. + hedged_return;
+impl WealthPath {
+    const START: Self = Self {
+        wealth: 1.,
+        mean: 0.,
+        squared_deviations: 0.,
+    };
+
+    // Welford's update includes the level before each return, excluding terminal wealth.
+    fn advance(self, (observation, change): (u32, &f64)) -> Self {
+        let deviation = self.wealth - self.mean;
+        let mean = self.mean + deviation / f64::from(observation);
+
+        Self {
+            wealth: self.wealth * (1. + change),
+            mean,
+            squared_deviations: deviation.mul_add(self.wealth - mean, self.squared_deviations),
+        }
     }
+}
 
-    let deviation = (squared_deviations / f64::from(count - 1)).sqrt();
-    let z_score = (wealth - mean) / deviation;
+fn terminal_z_score(returns: &[f64], count: u32) -> Option<f64> {
+    let path = (1..=count)
+        .zip(returns)
+        .fold(WealthPath::START, WealthPath::advance);
+    let deviation = (path.squared_deviations / f64::from(count - 1)).sqrt();
+    let z_score = (path.wealth - path.mean) / deviation;
     z_score.is_finite().then_some(z_score)
 }
 
@@ -96,15 +116,26 @@ fn rank(values: &[f64], target: f64) -> f64 {
     balance / f64::from(u32::try_from(values.len() - 1).unwrap_or(u32::MAX))
 }
 
-pub(super) fn blend(rows: &mut [Row]) {
-    let trend: Vec<_> = rows.iter().map(|row| row.trend).collect();
-    let path_scores: Vec<_> = rows.iter().map(|row| row.path_z_score).collect();
+pub(super) fn blend(signals: Vec<Signal>) -> Vec<Row> {
+    let trend: Vec<_> = signals.iter().map(|signal| signal.trend).collect();
+    let path_scores: Vec<_> = signals.iter().map(|signal| signal.path_z_score).collect();
 
-    for row in rows.iter_mut() {
-        row.momentum = rank(&trend, row.trend);
-        row.reversion = -rank(&path_scores, row.path_z_score);
-        row.score = row.momentum.midpoint(row.reversion);
-    }
+    let mut rows = signals
+        .into_iter()
+        .map(|signal| {
+            let momentum = rank(&trend, signal.trend);
+            let reversion = -rank(&path_scores, signal.path_z_score);
+            Row {
+                asset: signal.asset,
+                beta: signal.beta,
+                trend: signal.trend,
+                path_z_score: signal.path_z_score,
+                momentum,
+                reversion,
+                score: momentum.midpoint(reversion),
+            }
+        })
+        .collect::<Vec<_>>();
 
     rows.sort_by(|left, right| {
         right
@@ -112,27 +143,47 @@ pub(super) fn blend(rows: &mut [Row]) {
             .total_cmp(&left.score)
             .then(left.asset.cmp(&right.asset))
     });
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timeframe::Timeframe;
+
+    #[test]
+    fn trend_and_reversion_use_different_windows() {
+        let settings = Settings {
+            interval: Timeframe::OneHour,
+            benchmark: "BTC".into(),
+            beta: 4,
+            momentum: 3,
+            reversion: 2,
+        };
+        let index = [0.01, -0.01, 0., 0.];
+        let row = score("X", &[0.01, -0.01, 0.1, -0.05], &index, &settings).unwrap();
+
+        assert!((row.beta - 1.).abs() < 1e-12);
+        assert!((row.path_z_score - (1.045 - 1.05) / 0.005_f64.sqrt()).abs() < 1e-10);
+        assert!(
+            (row.trend - 0.045 * 1.045_f64.ln() / (1.1_f64.ln() - 0.95_f64.ln())).abs() < 1e-10
+        );
+    }
 
     #[test]
     fn opposing_signals_cancel_and_ties_split_rank() {
         assert!((rank(&[1., 2., 2.], 2.) - 0.5).abs() < 1e-12);
-        let mut rows = [(1., 1.), (2., 3.), (3., 2.)].map(|(trend, path_z_score)| Row {
+        let signals = [(1., 1.), (2., 3.), (3., 2.)].map(|(trend, path_z_score)| Signal {
             asset: String::new(),
             beta: 0.,
             trend,
             path_z_score,
-            momentum: 0.,
-            reversion: 0.,
-            score: 0.,
         });
 
-        blend(&mut rows);
-        let scores = rows.map(|row| row.score);
+        let scores = blend(signals.into())
+            .into_iter()
+            .map(|row| row.score)
+            .collect::<Vec<_>>();
         assert!(
             scores
                 .iter()

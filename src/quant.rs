@@ -206,9 +206,14 @@ impl Archives {
             })?
             .ok_or(RankingError::IncompleteHistory)?;
 
-        let (prices, labels) = candles.between(newest - span, end)?;
+        let ObservedHistory {
+            series: prices,
+            labels,
+        } = candles.between(newest - span, end)?;
         let cutoff = newest + step;
-        let (rates, _) = Observations::funding(&self.funding)?.between(cutoff - span, cutoff)?;
+        let rates = Observations::funding(&self.funding)?
+            .between(cutoff - span, cutoff)?
+            .series;
 
         Ok(RankingWindow {
             prices,
@@ -243,7 +248,7 @@ impl RankingWindow {
     fn rank_at(&self, settings: &Settings, benchmark: &str, open: i64, now: i64) -> Option<Report> {
         let cutoff = open + self.step;
         let index = self.net_returns(benchmark, cutoff, settings.beta)?;
-        let mut rows: Vec<_> = self
+        let signals: Vec<_> = self
             .prices
             .keys()
             .filter(|name| name.as_str() != benchmark)
@@ -254,11 +259,11 @@ impl RankingWindow {
             })
             .collect();
 
-        if rows.len() < 2 {
+        if signals.len() < 2 {
             return None;
         }
 
-        blend(&mut rows);
+        let rows = blend(signals);
         let start = open - self.step * i64::from(settings.beta);
         let observed = self
             .prices
@@ -356,45 +361,59 @@ impl<'archive> Observations<'archive> {
             })
     }
 
-    fn between(&self, start: i64, end: i64) -> Result<(History, Labels), RankingError> {
-        let mut history = History::new();
-        let mut labels = Labels::new();
-
-        for reading in self.readings() {
-            let Reading {
-                time,
-                name,
-                measurement,
-            } = reading?;
-            if !(start..=end).contains(&time) {
-                continue;
-            }
-
-            let canonical = name.to_ascii_uppercase();
-            if labels.get(&canonical).is_none_or(|label| time > label.time) {
-                labels.insert(
-                    canonical.clone(),
-                    Label {
-                        time,
-                        spelling: name.to_owned(),
-                    },
-                );
-            }
-
-            // Conflicting duplicate readings invalidate the bar.
-            history
-                .entry(canonical)
-                .or_default()
-                .entry(time)
-                .and_modify(|previous| {
-                    if previous.to_bits() != measurement.to_bits() {
-                        *previous = f64::NAN;
-                    }
+    fn between(&self, start: i64, end: i64) -> Result<ObservedHistory, RankingError> {
+        self.readings()
+            .try_fold(ObservedHistory::default(), |history, reading| {
+                let observation = reading?;
+                Ok(if (start..=end).contains(&observation.time) {
+                    history.record(observation)
+                } else {
+                    history
                 })
-                .or_insert(measurement);
+            })
+    }
+}
+
+#[derive(Default)]
+struct ObservedHistory {
+    series: History,
+    labels: Labels,
+}
+
+impl ObservedHistory {
+    fn record(mut self, reading: Reading<'_>) -> Self {
+        let Reading {
+            time,
+            name,
+            measurement,
+        } = reading;
+        let canonical = name.to_ascii_uppercase();
+        if self
+            .labels
+            .get(&canonical)
+            .is_none_or(|label| time > label.time)
+        {
+            self.labels.insert(
+                canonical.clone(),
+                Label {
+                    time,
+                    spelling: name.to_owned(),
+                },
+            );
         }
 
-        Ok((history, labels))
+        // Conflicting duplicate readings invalidate the bar.
+        self.series
+            .entry(canonical)
+            .or_default()
+            .entry(time)
+            .and_modify(|previous| {
+                if previous.to_bits() != measurement.to_bits() {
+                    *previous = f64::NAN;
+                }
+            })
+            .or_insert(measurement);
+        self
     }
 }
 
@@ -416,11 +435,11 @@ fn returns(prices: &Series, rates: &Series, step: i64, end: i64, count: u32) -> 
             let close = end - i64::from(offset) * step;
             let price = *prices.get(&(close - step))?;
             let prior = *prices.get(&(close - 2 * step))?;
-            let mut net = price / prior - 1.;
-
-            for hour in ((close - step) / HOUR + 1)..=close / HOUR {
-                net -= rates.get(&(hour * HOUR))?;
-            }
+            let first_hour = (close - step) / HOUR + 1;
+            let net = (first_hour..=close / HOUR)
+                .try_fold(price / prior - 1., |balance, hour| {
+                    Some(balance - rates.get(&(hour * HOUR))?)
+                })?;
 
             (prior > 0. && price > 0. && net.is_finite()).then_some(net)
         })
@@ -507,25 +526,6 @@ mod tests {
         let net = returns(&prices, &funding, 24 * HOUR, 48 * HOUR, 1).unwrap();
 
         assert!((net.first().unwrap() + 0.024).abs() < 1e-12);
-    }
-
-    #[test]
-    fn trend_and_reversion_use_different_windows() {
-        let settings = Settings {
-            interval: Timeframe::OneHour,
-            benchmark: "BTC".into(),
-            beta: 4,
-            momentum: 3,
-            reversion: 2,
-        };
-        let index = [0.01, -0.01, 0., 0.];
-        let row = score("X", &[0.01, -0.01, 0.1, -0.05], &index, &settings).unwrap();
-
-        assert!((row.beta - 1.).abs() < 1e-12);
-        assert!((row.path_z_score - (1.045 - 1.05) / 0.005_f64.sqrt()).abs() < 1e-10);
-        assert!(
-            (row.trend - 0.045 * 1.045_f64.ln() / (1.1_f64.ln() - 0.95_f64.ln())).abs() < 1e-10
-        );
     }
 
     #[test]

@@ -124,6 +124,23 @@
             -D clippy::all
         '';
 
+        # Keep the frontend formatter identical across CI and operator nixpkgs revisions.
+        prettier = pkgs.stdenvNoCC.mkDerivation {
+          pname = "prettier";
+          version = "3.8.3";
+          src = pkgs.fetchurl {
+            url = "https://registry.npmjs.org/prettier/-/prettier-3.8.3.tgz";
+            hash = "sha512-7igPTM53cGHMW8xWuVTydi2KO233VFiTNyF5hLJqpilHfmn8C8gPf+PS7dUT64YcXFbiMGZxS9pCSxL/Dxm/Jw==";
+          };
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          installPhase = ''
+            mkdir -p "$out/lib/prettier"
+            cp -r . "$out/lib/prettier/"
+            makeWrapper ${pkgs.nodejs}/bin/node "$out/bin/prettier" \
+              --add-flags "$out/lib/prettier/bin/prettier.cjs"
+          '';
+        };
+
         hooks = {
           # Nix
           nil.enable = true;
@@ -131,6 +148,7 @@
 
           # TypeScript
           prettier.enable = true;
+          prettier.package = prettier;
           prettier.excludes = [ "\\.md$" ];
           eslint = {
             enable = true;

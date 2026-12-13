@@ -1,6 +1,6 @@
 /* @refresh reload */
 import { render } from "solid-js/web"
-import { Router, Route } from "@solidjs/router"
+import { Navigate, Router, Route } from "@solidjs/router"
 import { lazy } from "solid-js"
 import { QueryClient, QueryClientProvider } from "@tanstack/solid-query"
 import { AppLayout, FullscreenLayout } from "./App"
@@ -9,7 +9,6 @@ import { ThemeProvider } from "./components/ui/theme-provider"
 import "./fonts.css"
 import "./index.css"
 
-const LandingPage = lazy(() => import("./pages/Landing"))
 const PortfolioPage = lazy(() => import("./pages/Portfolio"))
 const MainPage = lazy(() => import("./pages/MainPage"))
 const PrototypePage = lazy(() => import("./pages/Prototype"))
@@ -57,9 +56,7 @@ render(
       <ThemeProvider defaultTheme="dark" storageKey="vite-ui-theme">
         <NetworkProvider>
           <Router>
-            <Route path="/" component={FullscreenLayout}>
-              <Route path="/" component={LandingPage} />
-            </Route>
+            <Route path="/" component={() => <Navigate href="/portfolio" />} />
             <Route path="/prototype" component={FullscreenLayout}>
               <Route path="/*" component={PrototypePage} />
             </Route>

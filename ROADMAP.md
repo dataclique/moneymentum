@@ -217,6 +217,9 @@ dependent product experience is finished.
 
 #### Planning foundation
 
+- [x] Open the portfolio at the app root --
+      [#533](https://github.com/dataclique/moneymentum/issues/533) /
+      [PR #534](https://github.com/dataclique/moneymentum/pull/534).
 - [x] Align performance, portfolio-construction, and shared-host priorities --
       [#493](https://github.com/dataclique/moneymentum/issues/493) /
       [PR #494](https://github.com/dataclique/moneymentum/pull/494).

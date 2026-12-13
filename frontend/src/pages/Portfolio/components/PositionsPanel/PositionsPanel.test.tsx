@@ -400,18 +400,38 @@ describe("PositionsPanel", () => {
     )
   })
 
+  it("does not stage a weight when gross changes while the field has focus", () => {
+    const onWeightChange = vi.fn()
+    const [gross, setGross] = createSignal(1000)
+    render(
+      () => (
+        <PositionsPanel
+          {...positionsPanelProps({ onWeightChange })}
+          targetTotalNotional={gross()}
+        />
+      ),
+      { wrapper: createWrapper() },
+    )
+    const field = screen.getByDisplayValue("60.00")
+    field.focus()
+    setGross(1200)
+    field.blur()
+    expect(onWeightChange).not.toHaveBeenCalled()
+    expect(field).toHaveValue(50)
+  })
+
   it("sorts all 60 positions together and uses gross weights without builder controls", () => {
     const native = Object.fromEntries(
-      Array.from({ length: 48 }, (_, i) => {
-        const symbol = `N${i}/USDC:USDC`
+      Array.from({ length: 48 }, (_, index) => {
+        const symbol = `N${index}/USDC:USDC`
         return [symbol, { ...bitcoinPosition, symbol, notional: 10 }]
       }),
     )
     const extra = builderPositions(
-      Array.from({ length: 12 }, (_, i) => ({
-        coin: `xyz:T${i}`,
+      Array.from({ length: 12 }, (_, index) => ({
+        coin: `xyz:T${index}`,
         dex: "xyz",
-        usd: i === 0 ? -100 : 20,
+        usd: index === 0 ? -100 : 20,
         leverage: 3,
       })),
     )

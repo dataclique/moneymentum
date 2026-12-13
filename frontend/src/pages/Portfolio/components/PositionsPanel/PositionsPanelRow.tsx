@@ -72,6 +72,12 @@ export interface PositionRowMetrics {
 }
 const LEVERAGE_KEYBOARD_ENTRY_TIMEOUT_MS = 1_000
 
+const positionInputClass = cn(
+  "text-right font-mono text-[11px] rounded border border-border bg-transparent px-1 py-0.5",
+  "[appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none",
+  "[&::-webkit-outer-spin-button]:appearance-none",
+)
+
 const getSideBadgeClass = (side: OrderSide) =>
   side === "buy"
     ? "bg-green-500/20 text-green-500"
@@ -118,6 +124,7 @@ export const PositionsPanelRow = (props: {
     return new Decimal(notional()).div(props.totalNotional).mul(100).toFixed(2)
   })
 
+  let weightAtFocus = ""
   const [weightInput, setWeightInput] = createSignal("")
   const [isWeightFocused, setIsWeightFocused] = createSignal(false)
 
@@ -139,8 +146,8 @@ export const PositionsPanelRow = (props: {
   })
 
   const locked = () => {
-    const p = props.position()
-    return p.kind === "perp" && p.readOnly === true
+    const position = props.position()
+    return position.kind === "perp" && position.readOnly === true
   }
   const isClosing = () => props.status === "closing"
 
@@ -647,12 +654,13 @@ export const PositionsPanelRow = (props: {
                         }}
                         value={weightInput()}
                         onFocus={() => {
+                          weightAtFocus = weightInput()
                           setIsWeightFocused(true)
                           props.onCellEditFocus?.()
                         }}
                         onBlur={event => {
                           const raw = event.currentTarget.value
-                          if (raw !== "" && raw !== weight()) {
+                          if (raw !== "" && raw !== weightAtFocus) {
                             props.onWeightChange(
                               props.position().symbol,
                               Number(raw),
@@ -668,7 +676,7 @@ export const PositionsPanelRow = (props: {
                         step={0.5}
                         min={0}
                         max={100}
-                        class="w-12 text-right font-mono text-[11px] rounded border border-border bg-transparent px-1 py-0.5 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                        class={cn("w-12", positionInputClass)}
                       />
                       <span class="text-muted-foreground text-[10px]">%</span>
                     </Show>
@@ -708,7 +716,7 @@ export const PositionsPanelRow = (props: {
                       disabled={isClosing()}
                       step={1}
                       min={0}
-                      class="w-16 text-right font-mono text-[11px] rounded border border-border bg-transparent px-1 py-0.5 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                      class={cn("w-16", positionInputClass)}
                     />
                     <TooltipProvider>
                       <Tooltip>

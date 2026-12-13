@@ -1,5 +1,4 @@
 import { loadExposure } from "@/pages/Portfolio/exposure"
-vi.mock("@/pages/Portfolio/exposure", () => ({ loadExposure: vi.fn() }))
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
 import * as Effect from "effect/Effect"
 import { renderHook, waitFor } from "@solidjs/testing-library"
@@ -52,6 +51,8 @@ const mockMarketsResponse = {
 }
 
 // Mock the HyperliquidClient as a class; keep real fetchHyperliquidMarkets.
+vi.mock("@/pages/Portfolio/exposure", () => ({ loadExposure: vi.fn() }))
+
 vi.mock("@/services/hyperliquid-client", async importOriginal => {
   const actual =
     await importOriginal<typeof import("@/services/hyperliquid-client")>()
@@ -273,16 +274,18 @@ describe("useTrading hooks", () => {
     })
 
     it("fetches positions and calculates percentages", async () => {
-      vi.mocked(loadExposure).mockResolvedValue({
-        rows: [
-          { coin: "BTC", dex: "", usd: 500, leverage: 2 },
-          { coin: "ETH", dex: "", usd: -500, leverage: 1 },
-        ],
-        builders: [],
-        long: 500,
-        short: 500,
-        equity: [Date.now(), "500"],
-      })
+      vi.mocked(loadExposure).mockReturnValue(
+        Effect.succeed({
+          rows: [
+            { coin: "BTC", dex: "", usd: 500, leverage: 2 },
+            { coin: "ETH", dex: "", usd: -500, leverage: 1 },
+          ],
+          builders: [],
+          long: 500,
+          short: 500,
+          equity: [Date.now(), "500"],
+        }),
+      )
 
       const { result } = renderHook(
         () => {

@@ -238,7 +238,7 @@ const VenueBalancesHeader = (props: { book?: Exposure }) => {
             <span class="font-mono text-[12px]">
               <Show
                 when={venue.id === "hyperliquid"}
-                fallback={formatUsdBalance(venue.balanceUsd ?? 0)}
+                fallback={`$${formatUsdBalance(venue.balanceUsd ?? 0)}`}
               >
                 <Show
                   when={props.book?.equity}
@@ -661,9 +661,7 @@ const PortfolioPage = () => {
     portfolioTitle(displayCurrent(), displayTargets()),
   )
   const gross = createMemo(
-    () =>
-      portfolio.targetTotalNotional +
-      builders().reduce((sum, r) => sum + Math.abs(r.usd), 0),
+    () => portfolio.targetTotalNotional + portfolio.lockedNotional,
   )
   const betaResult = useBeta(
     () => displayTargets(),
@@ -779,8 +777,9 @@ const PortfolioPage = () => {
       <KeyboardAwareDockviewProviders>
         <div class="portfolio-dockview-panel-body">
           <div class="flex h-full flex-col">
-            <div class="min-h-0 flex-1" inert={portfolio.sizingBlocked}>
+            <div class="min-h-0 flex-1">
               <PositionsPanel
+                sizingBlocked={portfolio.sizingBlocked}
                 currentPortfolio={displayCurrent()}
                 targetPortfolio={displayTargets()}
                 deletedArchive={portfolio.deletedArchive}

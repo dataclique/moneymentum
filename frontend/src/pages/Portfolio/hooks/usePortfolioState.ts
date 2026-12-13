@@ -34,6 +34,7 @@ import {
   portfolioMapFromDerivePositions,
   portfolioMapFromExchangePositions,
   syncDeletedArchiveWithCurrent,
+  rebalanceErrorsBySymbol,
   targetAndArchiveAfterRebalance,
   targetTotalAfterExchangeMerge,
   isOptionPosition,
@@ -604,6 +605,7 @@ export const usePortfolioState = () => {
           : undefined
 
       if (hyperliquidWanted && hyperliquidPositions === undefined) {
+        setErrorsBySymbol(reconcile(rebalanceErrorsBySymbol(orders)))
         console.error(
           "rebalance finalize: hyperliquid positions unavailable after refresh",
         )
@@ -849,7 +851,7 @@ export const usePortfolioState = () => {
   })
 
   const hasPositionsBelowMinimum = () => symbolsBelowMinimum().length > 0
-  const targetAllocationPercent = createMemo(() => {
+  const editableAllocationPercent = createMemo(() => {
     const total = targetTotalNotional()
     if (total <= 0) return 0
     return (100 * effectiveTotalNotional()) / total
@@ -859,11 +861,11 @@ export const usePortfolioState = () => {
     if (isClosingAllPositions()) {
       return false
     }
-    return targetAllocationPercent() < ALLOCATION_MIN_PERCENT
+    return editableAllocationPercent() < ALLOCATION_MIN_PERCENT
   })
 
   const hasTotalWeightExceeded = createMemo(() => {
-    return targetAllocationPercent() > ALLOCATION_MAX_PERCENT
+    return editableAllocationPercent() > ALLOCATION_MAX_PERCENT
   })
 
   const hasSymbolsDeltaBelowMinimum = () =>
@@ -1066,13 +1068,16 @@ export const usePortfolioState = () => {
     setTargetPortfolio(changedSymbol, "notional", newTargetNotional)
   }
 
-  // When leverage changes: totalNotional = leverage * accountValue
-  // Weights stay fixed, notionals are recalculated from weights and new total
+  // Reserve read-only gross before scaling editable positions proportionally.
   const handleCrossAccountLeverageChange = (newLeverage: number) => {
     if (sizingBlocked()) return
     const newTotal = accountValue() * newLeverage - lockedNotional()
-    if (!Number.isFinite(newTotal) || newTotal < 0) {
-      toast.error("Target leverage cannot cover the read-only positions")
+    if (
+      !Number.isFinite(newTotal) ||
+      newTotal < 0 ||
+      (newTotal === 0 && targetTotalNotional() > 0 && lockedNotional() > 0)
+    ) {
+      toast.error("Target leverage must leave room for editable positions")
       return
     }
     const oldTotal = targetTotalNotional()
@@ -1444,7 +1449,10 @@ export const usePortfolioState = () => {
       return isClosingAllPositions()
     },
     get targetAllocationPercent() {
-      return targetAllocationPercent()
+      const gross = targetTotalNotional() + lockedNotional()
+      return gross > 0
+        ? (100 * (effectiveTotalNotional() + lockedNotional())) / gross
+        : 0
     },
     // Actions
     handleAddToken,

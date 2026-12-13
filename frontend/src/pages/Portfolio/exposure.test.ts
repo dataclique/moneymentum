@@ -1,13 +1,25 @@
+import * as Effect from "effect/Effect"
+import { getErrorMessage } from "@/lib/error-message"
 import { afterEach, expect, it, vi } from "vitest"
 import { loadExposure } from "./exposure"
 
 vi.mock("@/services/hyperliquid-client", () => ({
   hyperliquidInfoUrl: () => "/hl/info",
 }))
+
 afterEach(() => {
   vi.unstubAllGlobals()
 })
-const mockVenue = (fail = false, timestamp = 2) => {
+
+const mockVenue = ({
+  failedVenue = "",
+  timestamp = 2,
+  positionValue = "2",
+}: {
+  failedVenue?: string
+  timestamp?: number
+  positionValue?: string
+} = {}) => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (_url: string, opts: RequestInit) => {
@@ -32,16 +44,18 @@ const mockVenue = (fail = false, timestamp = 2) => {
       if (type === "perpDexs") {
         return Response.json([null, { name: "xyz" }, { name: "io" }])
       }
-      if (fail && dex === "io") return new Response(null, { status: 503 })
+      if (failedVenue && dex === failedVenue) {
+        return new Response(null, { status: 503 })
+      }
       return Response.json({
         marginSummary: { accountValue: "400" },
         assetPositions: Array.from(
           { length: dex === "xyz" ? 11 : dex ? 1 : 48 },
-          (_, i) => ({
+          (_, index) => ({
             position: {
-              coin: `${dex}${i}`,
+              coin: `${dex}${index}`,
               szi: dex ? "-1" : "1",
-              positionValue: "2",
+              positionValue,
             },
           }),
         ),
@@ -49,28 +63,46 @@ const mockVenue = (fail = false, timestamp = 2) => {
     }),
   )
 }
+
 it("includes every venue once and reads the latest perp equity snapshot", async () => {
   mockVenue()
-  const result = await loadExposure(
-    "test",
-    "mainnet",
-    new AbortController().signal,
+  const snapshot = await Effect.runPromise(
+    loadExposure("test", "mainnet", new AbortController().signal),
   )
-  expect(result.rows).toHaveLength(60)
-  expect(result.builders).toHaveLength(12)
-  expect(result.long).toBe(96)
-  expect(result.short).toBe(24)
-  expect(result.equity).toEqual([2, "600"])
+  expect(snapshot.rows).toHaveLength(60)
+  expect(snapshot.builders).toHaveLength(12)
+  expect(snapshot.long).toBe(96)
+  expect(snapshot.short).toBe(24)
+  expect(snapshot.equity).toEqual([2, "600"])
 })
+
 it("rejects incomplete coverage", async () => {
-  mockVenue(true)
-  await expect(
-    loadExposure("test", "mainnet", new AbortController().signal),
-  ).rejects.toThrow("Hyperliquid data unavailable")
+  mockVenue({ failedVenue: "io" })
+  const failure = await Effect.runPromise(
+    Effect.flip(loadExposure("test", "mainnet", new AbortController().signal)),
+  )
+
+  expect(getErrorMessage(failure)).toContain("503")
 })
+
 it("rejects out-of-range timestamps before rendering the header", async () => {
-  mockVenue(false, Number.MAX_SAFE_INTEGER)
-  await expect(
-    loadExposure("test", "mainnet", new AbortController().signal),
-  ).rejects.toThrow("Invalid perp equity snapshot")
+  mockVenue({ timestamp: Number.MAX_SAFE_INTEGER })
+  const failure = await Effect.runPromise(
+    Effect.flip(loadExposure("test", "mainnet", new AbortController().signal)),
+  )
+
+  expect(getErrorMessage(failure)).toContain("Invalid perp equity snapshot")
 })
+
+it.each(["", " ", "0"])(
+  "rejects missing or zero notional %j for open positions",
+  async positionValue => {
+    mockVenue({ positionValue })
+    const failure = await Effect.runPromise(
+      Effect.flip(
+        loadExposure("test", "mainnet", new AbortController().signal),
+      ),
+    )
+    expect(getErrorMessage(failure)).toContain("Invalid position")
+  },
+)

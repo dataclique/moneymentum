@@ -259,17 +259,31 @@ describe("usePortfolioState", () => {
     await waitFor(() => {
       expect(result.currentCrossAccountLeverage).toBe(3)
     })
+
     result.handleWeightChange(btc, 70)
     expect(result.targetPortfolio[btc]?.notional).toBe(600)
+
     result.handleWeightChange(btc, 50)
     expect(result.targetPortfolio[btc]?.notional).toBeCloseTo(750)
-    const trade = result.stagedTrades.find(t => t.underlying === btc)
+    const trade = result.stagedTrades.find(staged => staged.underlying === btc)
     expect(trade?.previousWeight).toBeCloseTo(0.4)
     expect(trade?.newWeight).toBeCloseTo(0.5)
+
     result.handleCrossAccountLeverageChange(0.5)
     expect(result.targetTotalNotional).toBe(1000)
+
+    result.handleCrossAccountLeverageChange(1)
+    expect(result.targetTotalNotional).toBe(1000)
+
     result.handleCrossAccountLeverageChange(2)
+    expect(result.targetPortfolio[btc]?.notional).toBeCloseTo(375)
     expect(result.targetTotalNotional).toBe(500)
+
+    result.setManualWeightEntry(true)
+    result.handleWeightChange(btc, 25)
+    expect(result.targetAllocationPercent).toBeCloseTo(87.5)
+    expect(result.hasUnderAllocation).toBe(true)
+    result.setManualWeightEntry(false)
   })
 
   it("blocks sizing on old equity even after a successful fetch", async () => {
@@ -1067,6 +1081,30 @@ describe("usePortfolioState", () => {
     expect(consoleWarn).toHaveBeenCalledWith(
       "rebalance orders accepted on exchange; open orders left resting, staged cleared",
     )
+  })
+
+  it("preserves failed order details when the positions refresh fails", async () => {
+    const { result } = renderHook(() => usePortfolioState(), {
+      wrapper: createWrapper(),
+    })
+    await waitFor(() => {
+      expect(Object.keys(result.targetPortfolio)).toHaveLength(2)
+    })
+    const symbol = "BTC/USDC:USDC"
+    result.handleNotionalChange(symbol, 700)
+    settledOrders = [{ symbol, side: "buy", status: "failed" }]
+    refetchPositions.mockResolvedValueOnce({
+      isError: true,
+      data: exchangePositions,
+    })
+    result.handleRebalancePositions()
+    await waitFor(() => {
+      expect(result.errorsBySymbol[symbol]).toBe("Order was not filled")
+    })
+    expect(
+      result.stagedTrades.find(trade => trade.underlying === symbol)
+        ?.orderError,
+    ).toBe("Order was not filled")
   })
 
   it("clears an existing symbol rebalance error when handlers change side, leverage, notional, or weight", async () => {

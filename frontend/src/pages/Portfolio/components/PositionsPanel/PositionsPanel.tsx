@@ -40,6 +40,7 @@ import { DeriveOpenOrdersPanel } from "./DeriveOpenOrdersPanel"
 import { ReadonlyBtcPanel } from "./ReadonlyBtcPanel"
 
 interface PositionsPanelProps {
+  sizingBlocked?: boolean
   hasTotalWeightExceeded: boolean
   hasUnderAllocation: boolean
   currentPortfolio: Record<string, PortfolioInterface | undefined>
@@ -274,15 +275,18 @@ export const PositionsPanel = (props: PositionsPanelProps): JSX.Element => {
                   </div>
                 }
               >
-                <PositionsDataTable
-                  columns={portfolioColumns()}
-                  data={positionRows}
-                  visibleMetricColumns={visibleMetricColumns()}
-                  factorsIsLoading={
-                    factorScoresQuery.isLoading || factorScoresQuery.isFetching
-                  }
-                  meta={positionsTableMeta()}
-                />
+                <fieldset class="min-w-0" disabled={props.sizingBlocked}>
+                  <PositionsDataTable
+                    columns={portfolioColumns()}
+                    data={positionRows}
+                    visibleMetricColumns={visibleMetricColumns()}
+                    factorsIsLoading={
+                      factorScoresQuery.isLoading ||
+                      factorScoresQuery.isFetching
+                    }
+                    meta={positionsTableMeta()}
+                  />
+                </fieldset>
               </Show>
               <DeriveOpenOrdersPanel />
             </div>
@@ -324,6 +328,7 @@ export const PositionsPanel = (props: PositionsPanelProps): JSX.Element => {
               fallback={<Skeleton class="h-4 w-full" />}
             >
               <Slider
+                disabled={props.sizingBlocked}
                 value={[props.targetCrossAccountLeverage]}
                 onChange={([selectedLeverage]) => {
                   props.onCrossAccountLeverageChange(selectedLeverage)
@@ -334,6 +339,7 @@ export const PositionsPanel = (props: PositionsPanelProps): JSX.Element => {
                 class="flex-1"
               />
               <input
+                disabled={props.sizingBlocked}
                 type="number"
                 value={leverageInput()}
                 onFocus={() => setIsLeverageInputFocused(true)}

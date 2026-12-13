@@ -1,4 +1,4 @@
-import { loadExposure } from "@/pages/Portfolio/exposure"
+import { loadExposure, type Exposure } from "@/pages/Portfolio/exposure"
 import * as Effect from "effect/Effect"
 import { createMemo, onCleanup } from "solid-js"
 import { useQuery, useMutation, useQueryClient } from "@tanstack/solid-query"
@@ -129,6 +129,20 @@ export const useHyperliquidAccountSummary = () => {
   }))
 }
 
+const nativePortfolio = (book: Exposure) => {
+  const native = book.rows.filter(row => !row.dex)
+  const totalNotional = native.reduce((sum, row) => sum + Math.abs(row.usd), 0)
+  const positions = native.map(row => ({
+    symbol: row.coin.toUpperCase() + "/USDC:USDC",
+    side: row.usd > 0 ? ("buy" as const) : ("sell" as const),
+    leverage: row.leverage,
+    notional: Math.abs(row.usd),
+    percentage:
+      totalNotional > 0 ? (Math.abs(row.usd) * 100) / totalNotional : 0,
+  }))
+  return { book, positions, totalNotional }
+}
+
 export const useHyperliquidPositions = () => {
   const { credentials, mainAddress, networkMode, isHyperliquidConnected } =
     useWallet()
@@ -141,24 +155,17 @@ export const useHyperliquidPositions = () => {
       staleTime: DATA_STALE_TIME_MS,
       refetchInterval: 60000,
       retry: 1,
-      queryFn: async ({ signal }: { signal: AbortSignal }) => {
-        if (!user) throw new Error("Missing account")
-        const book = await loadExposure(user, network, signal)
-        const native = book.rows.filter(row => !row.dex)
-        const totalNotional = native.reduce(
-          (sum, row) => sum + Math.abs(row.usd),
-          0,
-        )
-        const positions = native.map(row => ({
-          symbol: row.coin.toUpperCase() + "/USDC:USDC",
-          side: row.usd > 0 ? ("buy" as const) : ("sell" as const),
-          leverage: row.leverage,
-          notional: Math.abs(row.usd),
-          percentage:
-            totalNotional > 0 ? (Math.abs(row.usd) * 100) / totalNotional : 0,
-        }))
-        return { book, positions, totalNotional }
-      },
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            if (!user) {
+              return yield* Effect.fail(new Hyperliquid.WalletNotConnected())
+            }
+
+            const snapshot = yield* loadExposure(user, network, signal)
+            return nativePortfolio(snapshot)
+          }),
+        ),
     }
   })
 }

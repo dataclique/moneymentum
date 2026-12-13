@@ -311,6 +311,15 @@ export const targetTotalAfterExchangeMerge = (
   return mergedTargetSum + unusedCapacity
 }
 
+export const rebalanceErrorsBySymbol = (
+  orders: readonly OrderResult[],
+): Record<string, string> =>
+  Object.fromEntries(
+    orders
+      .filter(order => !orderAcceptedOnExchange(order))
+      .map(order => [order.symbol, rebalanceOrderUserMessage(order)] as const),
+  )
+
 export const targetAndArchiveAfterRebalance = (
   target: Record<string, PortfolioInterface | undefined>,
   deletedArchive: Record<string, PortfolioInterface | undefined>,
@@ -397,11 +406,7 @@ export const targetAndArchiveAfterRebalance = (
       .map(([symbol, position]) => [symbol, { ...position }]),
   ) as Record<string, PortfolioInterface | undefined>
 
-  const errorsBySymbol = Object.fromEntries(
-    orders
-      .filter(order => !orderAcceptedOnExchange(order))
-      .map(order => [order.symbol, rebalanceOrderUserMessage(order)]),
-  ) as Record<string, string>
+  const errorsBySymbol = rebalanceErrorsBySymbol(orders)
 
   return { nextTarget: filteredNextTarget, nextDeletedArchive, errorsBySymbol }
 }

@@ -274,7 +274,7 @@ impl RankingWindow {
         let missing_close = observed
             .iter()
             .filter(|(_, latest)| *latest < open)
-            .map(|(name, _)| name.to_string())
+            .map(|(name, _)| (*name).clone())
             .collect();
 
         Some(Report {

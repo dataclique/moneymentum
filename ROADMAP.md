@@ -67,6 +67,9 @@ combinations by their effect on the whole portfolio, including cost and
 constraints. Contract browsing supports that decision; it is not the product's
 organizing workflow.
 
+- [x] Default to the largest open interest for each portfolio underlying --
+      [#529](https://github.com/dataclique/moneymentum/issues/529) /
+      [PR #530](https://github.com/dataclique/moneymentum/pull/530).
 - [ ] Define portfolio-goal selection across instruments and combinations --
       [#495](https://github.com/dataclique/moneymentum/issues/495).
 - [ ] Account for read-only BTC holdings and target ending BTC beta --
@@ -217,6 +220,9 @@ dependent product experience is finished.
 
 #### Planning foundation
 
+- [x] Open the portfolio at the app root --
+      [#533](https://github.com/dataclique/moneymentum/issues/533) /
+      [PR #534](https://github.com/dataclique/moneymentum/pull/534).
 - [x] Align performance, portfolio-construction, and shared-host priorities --
       [#493](https://github.com/dataclique/moneymentum/issues/493) /
       [PR #494](https://github.com/dataclique/moneymentum/pull/494).

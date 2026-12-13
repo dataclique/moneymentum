@@ -1,0 +1,9 @@
+# Cross-symbol and cross-unit exceptions for snapshots without underlying IDs.
+"xyz:ANT" = "ANTHROPIC"
+"para:ANTH" = "ANTHROPIC"
+"io:ANTH" = "ANTHROPIC"
+"xyz:SKHX" = "SK HYNIX"
+"xyz:SKHY" = "SK HYNIX"
+"io:SKHX" = "SK HYNIX"
+"xyz:STX" = "SEAGATE"
+"para:STX" = "SEAGATE"

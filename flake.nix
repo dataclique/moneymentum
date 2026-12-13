@@ -308,6 +308,7 @@
         };
 
         packages = {
+          deploy-rs = deploy-rs.packages.${system}.deploy-rs;
           inherit gitbutler-cli;
           inherit (infraPkgs)
             tfInit

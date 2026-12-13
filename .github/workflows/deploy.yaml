@@ -10,8 +10,80 @@ permissions:
   contents: read
 
 jobs:
+  shared-release:
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/feat/application-release' || github.ref == 'refs/heads/master')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: shared-production
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: moneymentum-shared-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: nixbuild/nix-quick-install-action@2c9db80fb984ceb1bcaa77cdda3fdf8cfba92035 # v34
+        with:
+          nix_version: "2.31.2"
+          nix_conf: |
+            fallback = true
+            extra-substituters = https://nix-community.cachix.org
+            extra-trusted-public-keys = nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
+
+      - name: Build release and validate the checkout before authentication
+        run: |
+          nix flake check --impure --no-update-lock-file
+          nix build --no-update-lock-file -L .#deploy.nodes.application.profiles.release.path
+          test -x result/bin/moneymentum
+          test -s result/frontend/index.html
+          test -x result/deploy-rs-activate
+          nix build --no-update-lock-file --out-link deploy-cli .#deploy-rs
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_PROVIDER }}
+          project_id: ${{ secrets.GCP_PROJECT }}
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
+
+      - name: Activate the application and verify the private endpoint
+        env:
+          INSTANCE: ${{ secrets.GCP_INSTANCE }}
+          ZONE: ${{ secrets.GCP_ZONE }}
+          PROJECT: ${{ secrets.GCP_PROJECT }}
+          HOST_KEY: ${{ secrets.SHARED_HOST_KEY }}
+          DEPLOY_KEY: ${{ secrets.SHARED_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${INSTANCE:?}" "${ZONE:?}" "${PROJECT:?}" "${HOST_KEY:?}" "${DEPLOY_KEY:?}"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/release
+          printf 'shared-app %s\n' "$HOST_KEY" > ~/.ssh/known_hosts
+          unset DEPLOY_KEY HOST_KEY
+          trap 'rm -f ~/.ssh/release ~/.ssh/config ~/.ssh/known_hosts' EXIT
+          cat > ~/.ssh/config <<'SSH'
+          Host shared-app
+            User root
+            IdentityFile ~/.ssh/release
+            IdentitiesOnly yes
+            BatchMode yes
+            ForwardAgent no
+            StrictHostKeyChecking yes
+            CheckHostIP no
+            ProxyCommand gcloud compute start-iap-tunnel "$INSTANCE" 22 --zone="$ZONE" --project="$PROJECT" --listen-on-stdin --verbosity=error 2>/dev/null
+          SSH
+          ssh shared-app 'systemctl cat moneymentum.service >/dev/null && mountpoint -q /mnt/data'
+          ./deploy-cli/bin/deploy --hostname shared-app .#application -- --impure
+          ssh shared-app 'curl -fsS http://127.0.0.1:8080/api/health' | jq -e '.status == "ok" and (.version | type == "string" and length > 0)' >/dev/null
+          ssh shared-app 'curl -fsS http://127.0.0.1:8080/index.html >/dev/null'
+
   deploy:
-    if: github.ref == 'refs/heads/master'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     concurrency:
       # Shared with staging workflow -- deployServer touches staging too
       group: deploy-production
@@ -94,7 +166,7 @@ jobs:
         run: rm -rf ~/.ssh
 
   post-deploy-smoke-test:
-    if: github.ref == 'refs/heads/master'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     needs: deploy
     runs-on: ubuntu-latest
     steps:

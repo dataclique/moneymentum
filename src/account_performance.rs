@@ -1,8 +1,9 @@
-//! Cached account equity series and (later) ledger events per public wallet.
+//! Cached account equity series and external cash-flow events per public wallet.
 //!
-//! Phase 1 stores venue-provided account-value snapshots. Events stay an empty
-//! list so later cash-flow work can extend the same rows without a new table.
+//! Equity snapshots come from venue mark-to-market history. Deposit and withdraw
+//! events support cash-flow-aware percent returns on the frontend.
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
@@ -56,12 +57,36 @@ pub(crate) struct EquityPoint {
     pub(crate) value_usd: Decimal,
 }
 
-/// Placeholder for future ledger events; phase 1 always stores `[]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FlowDirection {
+    Deposit,
+    Withdraw,
+}
+
+/// External cash-flow event used for time-weighted return segments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum AccountPerformanceEvent {
-    /// Reserved so serde stays forward-compatible; unused in phase 1.
-    Placeholder { note: String },
+    Unpriced {
+        timestamp_ms: i64,
+        direction: FlowDirection,
+        asset: String,
+        amount: String,
+        source_id: String,
+    },
+    Deposit {
+        timestamp_ms: i64,
+        #[serde(with = "rust_decimal::serde::str")]
+        amount_usd: Decimal,
+        source_id: String,
+    },
+    Withdraw {
+        timestamp_ms: i64,
+        #[serde(with = "rust_decimal::serde::str")]
+        amount_usd: Decimal,
+        source_id: String,
+    },
 }
 
 /// One venue's cached series for a wallet.
@@ -109,8 +134,12 @@ pub(crate) enum AccountPerformanceError {
     Url(#[from] url::ParseError),
     #[error("hyperliquid portfolio response missing account value history")]
     MissingAccountValueHistory,
+    #[error("invalid Hyperliquid ledger page or non-advancing cursor")]
+    InvalidLedgerResponse,
     #[error("invalid equity value at timestamp {timestamp_ms}: {value}")]
     InvalidEquityValue { timestamp_ms: i64, value: String },
+    #[error("invalid cash-flow amount at timestamp {timestamp_ms}: {value}")]
+    InvalidCashFlowAmount { timestamp_ms: i64, value: String },
     #[error("invalid fetched_at in cache: {0}")]
     InvalidFetchedAt(String),
 }
@@ -236,19 +265,10 @@ pub(crate) async fn load_wallet_performance(
     })
 }
 
-/// Pick the richest Hyperliquid portfolio window for charting.
-fn prefer_portfolio_window(window_name: &str) -> u8 {
-    match window_name {
-        "allTime" => 5,
-        "perpAllTime" => 4,
-        "month" => 3,
-        "week" => 2,
-        "day" => 1,
-        _ => 0,
-    }
-}
-
 /// Parse Hyperliquid `portfolio` info payload into equity points.
+///
+/// Combine short and long whole-account windows. Perp-only marks represent
+/// a different portfolio even when they share a timestamp.
 pub(crate) fn equity_points_from_hyperliquid_portfolio(
     payload: &serde_json::Value,
 ) -> Result<Vec<EquityPoint>, AccountPerformanceError> {
@@ -256,66 +276,154 @@ pub(crate) fn equity_points_from_hyperliquid_portfolio(
         .as_array()
         .ok_or(AccountPerformanceError::MissingAccountValueHistory)?;
 
-    let mut best_rank = 0_u8;
-    let mut best_history: Option<&Vec<serde_json::Value>> = None;
+    let mut by_timestamp: BTreeMap<i64, Decimal> = BTreeMap::new();
 
     for entry in windows {
         let pair = entry
             .as_array()
             .ok_or(AccountPerformanceError::MissingAccountValueHistory)?;
-        let [window_name_value, history_value] = pair.as_slice() else {
+        let [window, history_value] = pair.as_slice() else {
             return Err(AccountPerformanceError::MissingAccountValueHistory);
         };
-        let window_name = window_name_value
-            .as_str()
-            .ok_or(AccountPerformanceError::MissingAccountValueHistory)?;
-        let rank = prefer_portfolio_window(window_name);
-        if rank < best_rank {
+        if !matches!(window.as_str(), Some("day" | "week" | "month" | "allTime")) {
             continue;
         }
-        let history = history_value
+        let Some(history) = history_value
             .get("accountValueHistory")
-            .and_then(|value| value.as_array())
-            .ok_or(AccountPerformanceError::MissingAccountValueHistory)?;
-        if rank > best_rank || best_history.is_none() {
-            best_rank = rank;
-            best_history = Some(history);
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+
+        for sample in history {
+            let pair = sample
+                .as_array()
+                .ok_or(AccountPerformanceError::MissingAccountValueHistory)?;
+            let [timestamp_value, equity_value] = pair.as_slice() else {
+                return Err(AccountPerformanceError::MissingAccountValueHistory);
+            };
+            let timestamp_ms = timestamp_value
+                .as_i64()
+                .ok_or(AccountPerformanceError::MissingAccountValueHistory)?;
+            let value_raw = match equity_value {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Number(number) => number.to_string(),
+                _ => {
+                    return Err(AccountPerformanceError::MissingAccountValueHistory);
+                }
+            };
+            let value_usd = Decimal::from_str(&value_raw).map_err(|_| {
+                AccountPerformanceError::InvalidEquityValue {
+                    timestamp_ms,
+                    value: value_raw,
+                }
+            })?;
+            by_timestamp.insert(timestamp_ms, value_usd);
         }
     }
 
-    let history = best_history.ok_or(AccountPerformanceError::MissingAccountValueHistory)?;
-    let mut points = Vec::with_capacity(history.len());
-    for sample in history {
-        let pair = sample
-            .as_array()
-            .ok_or(AccountPerformanceError::MissingAccountValueHistory)?;
-        let [timestamp_value, equity_value] = pair.as_slice() else {
-            return Err(AccountPerformanceError::MissingAccountValueHistory);
-        };
-        let timestamp_ms = timestamp_value
-            .as_i64()
-            .ok_or(AccountPerformanceError::MissingAccountValueHistory)?;
-        let value_raw = match equity_value {
-            serde_json::Value::String(text) => text.clone(),
-            serde_json::Value::Number(number) => number.to_string(),
-            _ => {
-                return Err(AccountPerformanceError::MissingAccountValueHistory);
-            }
-        };
-        let value_usd = Decimal::from_str(&value_raw).map_err(|_| {
-            AccountPerformanceError::InvalidEquityValue {
-                timestamp_ms,
-                value: value_raw,
-            }
-        })?;
-        points.push(EquityPoint {
-            timestamp_ms,
-            value_usd,
-        });
+    if by_timestamp.is_empty() {
+        return Err(AccountPerformanceError::MissingAccountValueHistory);
     }
 
-    points.sort_by_key(|point| point.timestamp_ms);
-    Ok(points)
+    Ok(by_timestamp
+        .into_iter()
+        .map(|(timestamp_ms, value_usd)| EquityPoint {
+            timestamp_ms,
+            value_usd,
+        })
+        .collect())
+}
+
+fn decimal_from_json_value(
+    value: &serde_json::Value,
+    timestamp_ms: i64,
+) -> Result<Decimal, AccountPerformanceError> {
+    let value_raw = match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Number(number) => number.to_string(),
+        _ => {
+            return Err(AccountPerformanceError::InvalidCashFlowAmount {
+                timestamp_ms,
+                value: value.to_string(),
+            });
+        }
+    };
+    Decimal::from_str(&value_raw).map_err(|_| AccountPerformanceError::InvalidCashFlowAmount {
+        timestamp_ms,
+        value: value_raw,
+    })
+}
+
+/// Parse Hyperliquid `userNonFundingLedgerUpdates` into deposit/withdraw events.
+///
+/// v1 keeps only `deposit` and `withdraw` deltas; vault and internal transfer
+/// types are ignored so cross-venue moves can be classified later.
+pub(crate) fn cash_flow_events_from_hyperliquid_ledger(
+    payload: &serde_json::Value,
+) -> Result<Vec<AccountPerformanceEvent>, AccountPerformanceError> {
+    let entries = payload
+        .as_array()
+        .ok_or(AccountPerformanceError::InvalidLedgerResponse)?;
+
+    let mut events = Vec::new();
+    for entry in entries {
+        let timestamp_ms = entry
+            .get("time")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or(AccountPerformanceError::InvalidLedgerResponse)?;
+        let hash = entry
+            .get("hash")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let delta = entry
+            .get("delta")
+            .ok_or(AccountPerformanceError::InvalidLedgerResponse)?;
+        let delta_type = delta
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(AccountPerformanceError::InvalidLedgerResponse)?;
+
+        let amount_field = delta.get("usdc").or_else(|| delta.get("usdcValue"));
+        let Some(amount_value) = amount_field else {
+            continue;
+        };
+        let amount_usd = decimal_from_json_value(amount_value, timestamp_ms)?.abs();
+        if amount_usd.is_zero() {
+            continue;
+        }
+
+        let source_id = if hash.is_empty() {
+            format!("{delta_type}:{timestamp_ms}")
+        } else {
+            hash.to_string()
+        };
+
+        match delta_type {
+            "deposit" => {
+                events.push(AccountPerformanceEvent::Deposit {
+                    timestamp_ms,
+                    amount_usd,
+                    source_id,
+                });
+            }
+            "withdraw" => {
+                events.push(AccountPerformanceEvent::Withdraw {
+                    timestamp_ms,
+                    amount_usd,
+                    source_id,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    events.sort_by_key(|event| match event {
+        AccountPerformanceEvent::Deposit { timestamp_ms, .. }
+        | AccountPerformanceEvent::Unpriced { timestamp_ms, .. }
+        | AccountPerformanceEvent::Withdraw { timestamp_ms, .. } => *timestamp_ms,
+    });
+    Ok(events)
 }
 
 fn resolve_hyperliquid_info_endpoint(
@@ -331,7 +439,36 @@ fn resolve_hyperliquid_info_endpoint(
     Ok(base.join("info")?)
 }
 
-/// Fetch Hyperliquid `portfolio` for `wallet` and upsert into the cache.
+/// Hyperliquid uses an inclusive cursor. Defer the entire boundary timestamp
+/// to the next page, preserving distinct transfers in the same millisecond.
+fn ledger_page(
+    mut rows: Vec<serde_json::Value>,
+    start: i64,
+) -> Result<(Vec<AccountPerformanceEvent>, Option<i64>), AccountPerformanceError> {
+    const PAGE_SIZE: usize = 500;
+    let mut latest = start;
+    for row in &rows {
+        let time = row
+            .get("time")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|time| *time >= start)
+            .ok_or(AccountPerformanceError::InvalidLedgerResponse)?;
+        latest = latest.max(time);
+    }
+    let next = if rows.len() < PAGE_SIZE {
+        None
+    } else {
+        if latest == start {
+            return Err(AccountPerformanceError::InvalidLedgerResponse);
+        }
+        rows.retain(|row| row.get("time").and_then(serde_json::Value::as_i64) != Some(latest));
+        Some(latest)
+    };
+    let events = cash_flow_events_from_hyperliquid_ledger(&serde_json::Value::Array(rows))?;
+    Ok((events, next))
+}
+
+/// Fetch Hyperliquid `portfolio` equity and non-funding ledger cash flows, then upsert.
 #[instrument(skip(pool, http_client, hyperliquid_base_url), fields(wallet = %wallet_address))]
 pub(crate) async fn refresh_hyperliquid_performance(
     pool: &SqlitePool,
@@ -341,8 +478,9 @@ pub(crate) async fn refresh_hyperliquid_performance(
 ) -> Result<VenuePerformanceSeries, AccountPerformanceError> {
     let wallet = parse_wallet_address(wallet_address)?;
     let endpoint = resolve_hyperliquid_info_endpoint(hyperliquid_base_url)?;
-    let response = http_client
-        .post(endpoint)
+
+    let portfolio_response = http_client
+        .post(endpoint.clone())
         .json(&serde_json::json!({
             "type": "portfolio",
             "user": wallet,
@@ -353,13 +491,36 @@ pub(crate) async fn refresh_hyperliquid_performance(
         .json::<serde_json::Value>()
         .await?;
 
-    let equity_points = equity_points_from_hyperliquid_portfolio(&response)?;
+    let equity_points = equity_points_from_hyperliquid_portfolio(&portfolio_response)?;
+
+    let mut events = Vec::new();
+    let mut cursor = Some(0);
+    let end = Utc::now().timestamp_millis();
+    while let Some(start) = cursor {
+        let rows = http_client
+            .post(endpoint.clone())
+            .json(&serde_json::json!({
+                "type": "userNonFundingLedgerUpdates",
+                "user": wallet,
+                "startTime": start,
+                "endTime": end,
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Vec<serde_json::Value>>()
+            .await?;
+        let (page, next) = ledger_page(rows, start)?;
+        events.extend(page);
+        cursor = next;
+    }
     let fetched_at = Utc::now();
     let (coverage_start_ms, coverage_end_ms) = coverage_from_points(&equity_points);
 
     info!(
         points = equity_points.len(),
-        "fetched hyperliquid portfolio equity series"
+        events = events.len(),
+        "fetched hyperliquid portfolio equity and cash-flow events"
     );
 
     upsert_venue_series(
@@ -368,7 +529,7 @@ pub(crate) async fn refresh_hyperliquid_performance(
         PerformanceVenue::Hyperliquid,
         UpsertVenuePerformanceRequest {
             equity_points,
-            events: Vec::new(),
+            events,
             fetched_at,
             coverage_start_ms,
             coverage_end_ms,
@@ -419,16 +580,98 @@ mod tests {
     }
 
     #[test]
-    fn equity_points_prefer_all_time_window() {
+    fn equity_points_union_only_whole_account_windows() {
         let payload = serde_json::json!([
             ["day", {"accountValueHistory": [[10, "1.0"]]}],
             ["allTime", {"accountValueHistory": [[1, "2.5"], [2, "3.0"]]}],
-            ["week", {"accountValueHistory": [[5, "9.0"]]}]
+            ["week", {"accountValueHistory": [[5, "9.0"]]}],
+            ["perpDay", {"accountValueHistory": [[10, "0.1"]]}],
+            ["perpAllTime", {"accountValueHistory": [[3, "0.2"], [1, "0.1"]]}]
         ]);
         let points = equity_points_from_hyperliquid_portfolio(&payload).unwrap();
-        assert_eq!(points.len(), 2);
+        assert_eq!(points.len(), 4);
         assert_eq!(points[0].timestamp_ms, 1);
         assert_eq!(points[0].value_usd, Decimal::from_str("2.5").unwrap());
+        assert_eq!(points[1].timestamp_ms, 2);
+        assert_eq!(points[2].timestamp_ms, 5);
+        assert_eq!(points[2].value_usd, Decimal::from_str("9.0").unwrap());
+        assert_eq!(points[3].timestamp_ms, 10);
+        assert_eq!(points[3].value_usd, Decimal::from_str("1.0").unwrap());
+    }
+
+    #[test]
+    fn perp_only_history_cannot_replace_account_equity() {
+        let payload = serde_json::json!([
+            ["perpAllTime", {"accountValueHistory": [[1, "1.0"]]}]
+        ]);
+        assert!(matches!(
+            equity_points_from_hyperliquid_portfolio(&payload),
+            Err(AccountPerformanceError::MissingAccountValueHistory)
+        ));
+    }
+
+    #[test]
+    fn ledger_replays_the_whole_boundary_timestamp_once() {
+        let entry = |time, hash: &str| {
+            serde_json::json!({
+                "time": time, "hash": hash, "delta": {"type":"deposit","usdc":"1"}
+            })
+        };
+        let mut page: Vec<_> = (1..500).map(|t| entry(t, "a")).collect();
+        page.push(entry(500, "b"));
+        let (first, next) = ledger_page(page, 0).unwrap();
+        assert_eq!(first.len(), 499);
+        assert_eq!(next, Some(500));
+        let (second, next) = ledger_page(vec![entry(500, "b"), entry(500, "c")], 500).unwrap();
+        assert_eq!(second.len(), 2);
+        assert_eq!(next, None);
+        assert!(ledger_page(vec![entry(500, "b"); 500], 500).is_err());
+        assert!(ledger_page(vec![entry(499, "b")], 500).is_err());
+        assert_eq!(ledger_page(vec![], 500).unwrap(), (vec![], None));
+    }
+
+    #[test]
+    fn unpriced_cash_flow_round_trip() {
+        let raw = serde_json::json!({"kind":"unpriced","direction":"withdraw","timestamp_ms":1,"asset":"ETH","amount":"0.25","source_id":"abc"});
+        let event: AccountPerformanceEvent = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), raw);
+    }
+
+    #[test]
+    fn ledger_keeps_deposit_and_withdraw_only() {
+        let payload = serde_json::json!([
+            {
+                "time": 1_000,
+                "hash": "0xaaa",
+                "delta": { "type": "deposit", "usdc": "50.5" }
+            },
+            {
+                "time": 2_000,
+                "hash": "0xbbb",
+                "delta": { "type": "vaultDeposit", "usdc": "99" }
+            },
+            {
+                "time": 3_000,
+                "hash": "0xccc",
+                "delta": { "type": "withdraw", "usdc": "10", "fee": "1" }
+            }
+        ]);
+        let events = cash_flow_events_from_hyperliquid_ledger(&payload).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                AccountPerformanceEvent::Deposit {
+                    timestamp_ms: 1_000,
+                    amount_usd: Decimal::from_str("50.5").unwrap(),
+                    source_id: "0xaaa".to_string(),
+                },
+                AccountPerformanceEvent::Withdraw {
+                    timestamp_ms: 3_000,
+                    amount_usd: Decimal::from_str("10").unwrap(),
+                    source_id: "0xccc".to_string(),
+                },
+            ]
+        );
     }
 
     #[traced_test]
@@ -436,13 +679,18 @@ mod tests {
     async fn upsert_and_load_round_trip_logs() {
         let pool = test_pool().await;
         let wallet = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let events = vec![AccountPerformanceEvent::Deposit {
+            timestamp_ms: 1_500,
+            amount_usd: Decimal::from_str("25").unwrap(),
+            source_id: "tx-1".to_string(),
+        }];
         let series = upsert_venue_series(
             &pool,
             wallet,
             PerformanceVenue::Derive,
             UpsertVenuePerformanceRequest {
                 equity_points: sample_points(),
-                events: Vec::new(),
+                events: events.clone(),
                 fetched_at: Utc::now(),
                 coverage_start_ms: None,
                 coverage_end_ms: None,
@@ -452,6 +700,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(series.equity_points.len(), 2);
+        assert_eq!(series.events, events);
         assert_eq!(series.coverage_start_ms, Some(1_000));
         assert_eq!(series.coverage_end_ms, Some(2_000));
         assert!(logs_contain_at(
@@ -463,6 +712,7 @@ mod tests {
         assert_eq!(loaded.venues.len(), 1);
         assert_eq!(loaded.venues[0].venue, PerformanceVenue::Derive);
         assert_eq!(loaded.venues[0].equity_points, sample_points());
+        assert_eq!(loaded.venues[0].events, events);
         assert!(logs_contain_at(
             Level::DEBUG,
             &["loaded account performance cache"]

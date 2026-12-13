@@ -311,6 +311,15 @@ export const targetTotalAfterExchangeMerge = (
   return mergedTargetSum + unusedCapacity
 }
 
+export const pendingOrderSymbols = (orders: readonly OrderResult[]) =>
+  new Set(
+    orders
+      .filter(
+        order => order.status === "working" || order.status === "timed_out",
+      )
+      .map(order => order.symbol),
+  )
+
 export const rebalanceErrorsBySymbol = (
   orders: readonly OrderResult[],
 ): Record<string, string> =>
@@ -357,11 +366,12 @@ export const targetAndArchiveAfterRebalance = (
   }
 
   const symbolsToDropFromTarget = new Set<string>()
+  const pending = pendingOrderSymbols(orders)
 
   for (const order of orders) {
     // working / timed_out: resting on the venue (open orders). Accept exchange
     // current and clear staged so the row is not duplicated in Staged Changes.
-    if (orderAcceptedOnExchange(order)) {
+    if (orderAcceptedOnExchange(order) || pending.has(order.symbol)) {
       continue
     }
 

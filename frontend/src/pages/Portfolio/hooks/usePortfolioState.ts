@@ -34,6 +34,7 @@ import {
   portfolioMapFromDerivePositions,
   portfolioMapFromExchangePositions,
   syncDeletedArchiveWithCurrent,
+  pendingOrderSymbols,
   rebalanceErrorsBySymbol,
   targetAndArchiveAfterRebalance,
   targetTotalAfterExchangeMerge,
@@ -561,11 +562,12 @@ export const usePortfolioState = () => {
     const failures = rebalanceErrorsBySymbol(orders)
     const failedSymbols = new Set(Object.keys(failures))
 
-    // Keep the target if either leg of a precise rebalance failed.
+    // An open leg can still fill. Require explicit restaging even if its paired leg failed.
+    const pending = pendingOrderSymbols(orders)
     const accepted = new Set(
       orders
         .map(order => order.symbol)
-        .filter(symbol => !failedSymbols.has(symbol)),
+        .filter(symbol => pending.has(symbol) || !failedSymbols.has(symbol)),
     )
     const outstanding = ([symbol]: [string, unknown]) => !accepted.has(symbol)
 
@@ -708,11 +710,7 @@ export const usePortfolioState = () => {
         setErrorsBySymbol(reconcile(nextErrors))
       })
 
-      if (
-        orders.some(
-          order => order.status === "timed_out" || order.status === "working",
-        )
-      ) {
+      if (pendingOrderSymbols(orders).size > 0) {
         console.warn(
           "rebalance orders accepted on exchange; open orders left resting, staged cleared",
         )

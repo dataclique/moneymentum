@@ -1114,7 +1114,8 @@ describe("usePortfolioState", () => {
       })
       const symbol = "BTC/USDC:USDC"
       const accepted = "ETH/USDC:USDC"
-      result.handleNotionalChange(symbol, 700)
+      result.setIsPrecise(true)
+      result.handleNotionalChange(symbol, 605)
       result.handleNotionalChange(accepted, 500)
       settledOrders = [
         // One precise rebalance can produce two results for the same symbol.
@@ -1134,7 +1135,7 @@ describe("usePortfolioState", () => {
         symbol,
       ])
       expect(result.targetPortfolio[accepted]?.notional).toBe(400)
-      expect(result.targetPortfolio[symbol]?.notional).toBe(700)
+      expect(result.targetPortfolio[symbol]?.notional).toBe(605)
       expect(
         result.stagedTrades.find(trade => trade.underlying === symbol)
           ?.orderError,
@@ -1142,12 +1143,11 @@ describe("usePortfolioState", () => {
       expect(result.sizingBlocked).toBe(true)
       setPositions({
         ...exchangePositions,
-        positions: exchangePositions.positions.map(position =>
-          position.symbol === accepted
-            ? { ...position, notional: 450 }
-            : position,
-        ),
-        totalNotional: 1050,
+        positions: exchangePositions.positions.map(position => ({
+          ...position,
+          notional: position.symbol === accepted ? 450 : 589,
+        })),
+        totalNotional: 1039,
       })
       setRefreshFailed(false)
       await waitFor(() => {
@@ -1156,7 +1156,37 @@ describe("usePortfolioState", () => {
       expect(result.stagedTrades.map(trade => trade.underlying)).toEqual([
         symbol,
       ])
-      expect(result.targetPortfolio[symbol]?.notional).toBe(700)
+      expect(result.targetPortfolio[symbol]?.notional).toBe(605)
+    },
+  )
+
+  it.each(["working", "timed_out"] as const)(
+    "does not repeat a %s leg when its paired order failed",
+    async status => {
+      const { result } = renderHook(() => usePortfolioState(), {
+        wrapper: createWrapper(),
+      })
+      const symbol = "BTC/USDC:USDC"
+      await waitFor(() => {
+        expect(result.currentPortfolio[symbol]?.notional).toBe(600)
+      })
+      result.setIsPrecise(true)
+      result.handleNotionalChange(symbol, 605)
+      settledOrders = [
+        { symbol, side: "sell", status: "failed" },
+        { symbol, side: "buy", status },
+      ]
+      refetchPositions.mockResolvedValueOnce({
+        isError: true,
+        data: exchangePositions,
+      })
+      result.handleRebalancePositions()
+      await waitFor(() => {
+        expect(result.errorsBySymbol[symbol]).toContain("Order was not filled")
+      })
+      expect(result.stagedTrades).toHaveLength(0)
+      result.handleRebalancePositions()
+      expect(mutateAsync).toHaveBeenCalledTimes(1)
     },
   )
 

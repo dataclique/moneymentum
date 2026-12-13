@@ -299,6 +299,7 @@ struct Label {
 
 type Labels = BTreeMap<String, Label>;
 
+#[derive(Clone, Copy)]
 struct Reading<'archive> {
     time: i64,
     name: &'archive str,

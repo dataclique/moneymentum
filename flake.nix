@@ -58,6 +58,8 @@
       ...
     }@inputs:
     {
+      nixosModules.application = ./application.nix;
+
       nixosConfigurations.moneymentum = nixpkgs.lib.nixosSystem {
         system = "x86_64-linux";
 
@@ -278,6 +280,9 @@
         devShells.frontend = frontendShell;
 
         checks = {
+          application = pkgs.writeText "application-contract" (
+            import ./application-test.nix { inherit self nixpkgs; }
+          );
           git-hooks = git-hooks.lib.${system}.run {
             hooks = hooksForChecks;
             src = self;
@@ -306,6 +311,14 @@
             ;
 
           default = rustPkgs.package;
+          application = pkgs.runCommand "moneymentum-release" { } ''
+            mkdir -p "$out/bin"
+            ln -s ${rustPkgs.package}/bin/moneymentum "$out/bin/moneymentum"
+            ln -s ${frontendPkgs.package} "$out/frontend"
+            cp ${./config/moneymentum.toml} "$out/moneymentum.toml"
+            test -x "$out/bin/moneymentum"
+            test -s "$out/frontend/index.html"
+          '';
           moneymentum = rustPkgs.package;
           moneymentum-test = rustPkgs.test;
           moneymentum-clippy = rustPkgs.clippy;

@@ -66,7 +66,7 @@ in
       localSystem,
     }:
     let
-      # resolveIp shells out to dataclique/infra; deploy-rs activates profiles.
+      # The legacy deployment receives its destination from the operator.
       deployInputs = [
         pkgs.nix
         pkgs.git
@@ -77,7 +77,7 @@ in
         ${infraPkgs.resolveIp}
 
         if [ -z "$host_ip" ]; then
-          echo "ERROR: host_ip not resolved -- check INFRA_FLAKE / resolveIp" >&2
+          echo "ERROR: host_ip not resolved -- check LEGACY_DEPLOY_HOST" >&2
           exit 1
         fi
       '';

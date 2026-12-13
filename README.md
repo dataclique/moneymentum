@@ -109,38 +109,14 @@ toolchain commands are fine.
 
 ## Infrastructure
 
-DigitalOcean Terraform lives in the private
-[`dataclique/infra`](https://github.com/dataclique/infra) repository. This
-checkout deploys NixOS and the application onto that host; it resolves the
-droplet IP through infra instead of carrying cloud state.
-
-```bash
-# From dataclique/infra (provision / recreate the host):
-nix run .#tfCreateVars   # create + encrypt terraform vars
-nix run .#tfInit
-nix run .#tfPlan
-nix run .#tfApply
-MONEYMENTUM_FLAKE=/path/to/moneymentum nix run .#bootstrap
-
-# From this repository (deploy the app):
-nix run .#resolveIp      # needs INFRA_FLAKE or a sibling ../infra checkout
-nix run .#rekey          # rekey Moneymentum service secrets
-```
-
-SSH into the droplet from the infra checkout (`nix run .#remote`).
-
-`resolveIp` and the deploy wrappers look for `INFRA_FLAKE`, then `../infra`,
-then `github:dataclique/infra`. Pass `-i` when the SSH identity is not
-`~/.ssh/id_ed25519`.
-
-`master` deploys automatically through the `Deploy` GitHub Actions workflow. The
-workflow checks out `dataclique/infra` (requires repository secret
-`INFRA_REPO_TOKEN` with read access), pins the SSH host key from `keys.nix`,
-resolves the host IP from encrypted Terraform state in infra, builds the
-frontend with Bun and cached dependencies, runs `nix run .#deployServer` for
-NixOS and backend services, then runs `nix run .#deployFrontend` to publish the
-static frontend files. The `post-deploy-smoke-test` job verifies the public
-frontend and `/api/health`.
+Cloud provisioning belongs to [Infra](https://github.com/dataclique/infra). The
+legacy deployment reads `LEGACY_DEPLOY_HOST` from the operator environment or
+the same-named GitHub Actions secret. Set it to the existing legacy destination
+before merging. Keep the shared host separate. The workflow pins the host key
+from `keys.nix`, builds the frontend with Bun and cached dependencies, runs
+`nix run .#deployServer` for NixOS and backend services, then runs
+`nix run .#deployFrontend` to publish the static frontend files. The
+`post-deploy-smoke-test` job verifies the public frontend and `/api/health`.
 
 Manual deployment uses the same split flow:
 
@@ -156,7 +132,3 @@ public checks should use a domain or HTTPS instead of the raw droplet IP. Set
 header, such as targeting a domain behind a load balancer; set
 `DEPLOY_SMOKE_INSECURE` to `true` only when those frontend and `/api/health`
 checks must skip TLS verification for self-signed certificates.
-
-There is no standalone destroy command. To remove or reprovision resources, edit
-`terraform/main.tf` in `dataclique/infra`, inspect `nix run .#tfPlan`, then
-apply the reviewed plan.

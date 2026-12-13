@@ -20,25 +20,9 @@ let
     fi
   '';
 
-  # Resolve the Moneymentum droplet IP from dataclique/infra Terraform state.
-  # INFRA_FLAKE may be a local path (default ../infra) or a flake URL.
   resolveIp = ''
-    ${parseIdentity}
 
-    infra_flake="''${INFRA_FLAKE:-}"
-    if [ -z "$infra_flake" ]; then
-      if [ -d ../infra ]; then
-        infra_flake="../infra"
-      else
-        infra_flake="github:dataclique/infra"
-      fi
-    fi
-
-    if [ -d "$infra_flake" ]; then
-      infra_flake="path:$(cd "$infra_flake" && pwd)"
-    fi
-
-    host_ip=$(nix run --impure "$infra_flake#resolveIp" -- -i "$identity")
+    host_ip="''${LEGACY_DEPLOY_HOST:?Set LEGACY_DEPLOY_HOST for the legacy deployment}"
   '';
 
   mkTask =

@@ -1157,12 +1157,18 @@ describe("usePortfolioState", () => {
         symbol,
       ])
       expect(result.targetPortfolio[symbol]?.notional).toBe(605)
+      expect(result.stagedTrades[0]?.notional).toBe(16)
     },
   )
 
-  it.each(["working", "timed_out"] as const)(
-    "does not repeat a %s leg when its paired order failed",
-    async status => {
+  it.each([
+    { status: "working", refresh: "failed" },
+    { status: "timed_out", refresh: "failed" },
+    { status: "working", refresh: "succeeded" },
+    { status: "timed_out", refresh: "succeeded" },
+  ] as const)(
+    "does not repeat a $status leg when its paired order failed and refresh $refresh",
+    async ({ status, refresh }) => {
       const { result } = renderHook(() => usePortfolioState(), {
         wrapper: createWrapper(),
       })
@@ -1177,7 +1183,7 @@ describe("usePortfolioState", () => {
         { symbol, side: "buy", status },
       ]
       refetchPositions.mockResolvedValueOnce({
-        isError: true,
+        isError: refresh === "failed",
         data: exchangePositions,
       })
       result.handleRebalancePositions()

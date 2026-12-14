@@ -143,6 +143,8 @@ flowchart LR
       [#491](https://github.com/dataclique/moneymentum/issues/491),
       [infra PR #4](https://github.com/dataclique/infra/pull/4), and
       [PR #492](https://github.com/dataclique/moneymentum/pull/492).
+- [ ] Reuse unchanged dependencies across application releases --
+      [#562](https://github.com/dataclique/moneymentum/issues/562).
 - [ ] Release Moneymentum independently of the shared operating system --
       [#550](https://github.com/dataclique/moneymentum/issues/550) and
       [PR #551](https://github.com/dataclique/moneymentum/pull/551).

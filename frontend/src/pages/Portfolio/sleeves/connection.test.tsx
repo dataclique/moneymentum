@@ -74,11 +74,15 @@ it("loads a single Pear account after consent without a second connection click"
       ],
     }),
   )
+  request.mockResolvedValueOnce(Response.json({ positions: [] }))
   vi.stubGlobal("fetch", request)
   try {
     render(() => <SleevePanel wallet={wallet} />)
     expect(await screen.findByText("Pear · …345678")).toBeVisible()
-    expect(request).toHaveBeenCalledOnce()
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(request.mock.calls[1][1]).toMatchObject({
+      body: expect.stringContaining("positions"),
+    })
     expect(screen.queryByText("Save")).toBeNull()
   } finally {
     history.replaceState(null, "", "/")
@@ -140,6 +144,7 @@ it.each([401, 200])(
           ],
         }),
       )
+      .mockResolvedValueOnce(Response.json({ positions: [] }))
       .mockResolvedValueOnce(
         Response.json({
           instruments: symbols.map(base => ({
@@ -178,7 +183,7 @@ it.each([401, 200])(
           status === 401 ? "Connect to save to Pear" : "Save to Pear",
         ),
       ).toBeVisible()
-      expect(request).toHaveBeenCalledTimes(5)
+      expect(request).toHaveBeenCalledTimes(6)
     } finally {
       localStorage.removeItem(key)
       history.replaceState(null, "", "/")
@@ -187,3 +192,96 @@ it.each([401, 200])(
     }
   },
 )
+it("folds a live Pear basket into its named sleeve without duplicating the draft", async () => {
+  history.replaceState(null, "", "/portfolio?state=test")
+  vi.mocked(callback).mockResolvedValueOnce({
+    user: { wallet, token: "session" },
+    access: "test",
+  })
+  const key = "moneymentum.sleeves.v2." + wallet
+  const draft = JSON.stringify({
+    gross: 900,
+    sleeves: [
+      {
+        name: "Quant",
+        allocation: 100,
+        benchmark: "BTC",
+        anchor: 0,
+        adds: [],
+        legs: ["W", "TNSR"].map((ticker, i) => ({
+          ticker,
+          weight: i ? -50 : 50,
+          market: null,
+          rates: null,
+        })),
+      },
+    ],
+  })
+  localStorage.setItem(key, draft)
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (path: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { action: string }
+      if (path === "/hl/info") return Response.json({ W: "10", TNSR: "20" })
+      if (body.action === "accounts") {
+        return Response.json({
+          accounts: [
+            { id: "primary", alias: "Primary", connector: "hyperliquid" },
+          ],
+        })
+      }
+      if (body.action === "positions") {
+        return Response.json({
+          positions: [
+            {
+              positionId: "abc",
+              origin: "PEAR",
+              legs: [
+                { asset: "161", remaining: { quantity: "-3" } },
+                { asset: "224", remaining: { quantity: "+4" } },
+              ],
+            },
+          ],
+        })
+      }
+      if (body.action === "catalog") {
+        return Response.json({
+          instruments: ["W", "TNSR"].map((base, i) => ({
+            id: i ? "161" : "224",
+            type: "perp",
+            base,
+            tradeability: { status: "tradable" },
+            precision: {
+              quantity: { step: 1 },
+              notional: { min: 10, minBuffer: 0 },
+            },
+          })),
+        })
+      }
+      throw Error("Unexpected write")
+    }),
+  )
+  try {
+    const view = render(() => <SleevePanel wallet={wallet} />)
+    expect(await screen.findByText("Live $100.00")).toBeVisible()
+    expect(view.container.querySelectorAll(".groupbar")).toHaveLength(1)
+    expect(screen.getByLabelText("Collapse Quant")).toBeVisible()
+    expect(screen.getByText("Scale")).toBeVisible()
+    expect(screen.queryByText("Review chase")).toBeNull()
+    expect(screen.queryByText(/224/)).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Target" }))
+    expect(screen.queryByText("Scale")).toBeNull()
+    expect(screen.queryByText("Review chase")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Live" }))
+    expect(screen.getByText("Scale")).toBeVisible()
+    fireEvent.click(screen.getByLabelText("Collapse Quant"))
+    expect(screen.queryByText("Scale")).toBeNull()
+    expect(screen.getByText("Live $100.00")).toBeVisible()
+    expect(localStorage.getItem(key)).toBe(draft)
+  } finally {
+    localStorage.removeItem(key)
+    sessionStorage.clear()
+    history.replaceState(null, "", "/")
+    vi.unstubAllGlobals()
+  }
+})

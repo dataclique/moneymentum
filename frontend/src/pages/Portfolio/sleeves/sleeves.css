@@ -494,3 +494,41 @@
 .sleeves .leg-grid th:last-child {
   text-align: center;
 }
+.sleeves .live-value {
+  color: var(--foreground);
+  font: 600 12px var(--font-mono);
+  white-space: nowrap;
+  padding-inline: 8px;
+}
+.sleeves .live-legs {
+  width: 100%;
+  border-collapse: collapse;
+  font: 11px var(--font-mono);
+  text-align: right;
+}
+.sleeves .live-legs :is(td, th) {
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.sleeves .live-legs th {
+  font: 500 10px var(--font-sans);
+  color: var(--muted-foreground);
+}
+.sleeves .live-legs tr > :first-child {
+  text-align: left;
+  font-family: var(--font-sans);
+}
+@container (max-width:510px) {
+  .sleeves .groupbar:has(.live-value) {
+    flex-wrap: wrap;
+  }
+  .sleeves .groupbar:has(.live-value) :is(.name, .fold[aria-expanded="false"]) {
+    flex-basis: 50%;
+  }
+  .sleeves .groupbar:has(.sleeve-budget) .live-value {
+    margin-left: auto;
+  }
+  .sleeves .live-legs :is(td, th) {
+    padding: 6px 3px;
+  }
+}

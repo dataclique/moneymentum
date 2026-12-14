@@ -79,6 +79,157 @@ import { Show, onCleanup } from "solid-js"
 import { trading, quotes } from "./gateway"
 import { type Position, scale, order, drift, holdings, settings } from "./chase"
 import { untrack, onMount } from "solid-js"
+export type LiveSleeve = {
+  position: Position
+  legs: { ticker: string; qty: number; usd: number }[]
+  gross: number
+  scale: (pct: number) => void
+  rebalance: () => void
+  locked: () => boolean
+}
+export const reconcile = (sleeves: readonly Sleeve[], live: LiveSleeve[]) => {
+  const matches = live.map(row =>
+    sleeves.flatMap((s, i) =>
+      s.legs.length > 0 &&
+      new Set(s.legs.map(l => l.ticker)).size === s.legs.length &&
+      s.legs.length === row.legs.length &&
+      s.legs.every(l =>
+        row.legs.some(
+          r =>
+            r.ticker === l.ticker && Math.sign(l.weight) === Math.sign(r.qty),
+        ),
+      )
+        ? [i]
+        : [],
+    ),
+  )
+  const linked = new Map<number, LiveSleeve>()
+  const extra: LiveSleeve[] = []
+  live.forEach((row, i) => {
+    const candidates = matches[i]
+    const funded = candidates.filter(j => sleeves[j].allocation > 0)
+    const possible = funded.length ? funded : candidates
+    if (
+      possible.length === 1 &&
+      matches.filter(m => m.includes(possible[0])).length === 1
+    ) {
+      linked.set(possible[0], row)
+    } else extra.push(row)
+  })
+  return { linked, extra }
+}
+export const LiveBody = (props: {
+  row: LiveSleeve
+  target?: Sleeve
+  budget?: number
+}) => {
+  const [change, setChange] = createSignal<{ id: string; value: number }>()
+  const pct = () => {
+    const entry = change()
+    return entry?.id === props.row.position.positionId ? entry.value : 0
+  }
+  const disabled = () =>
+    props.row.locked() || !!props.row.position.activeExecution
+  return (
+    <>
+      <table class="live-legs">
+        <thead>
+          <tr>
+            <th>Asset</th>
+            <th>Side</th>
+            <th>Weight</th>
+            <th>Live USD</th>
+            <Show when={props.target}>
+              <th>Target USD</th>
+            </Show>
+          </tr>
+        </thead>
+        <tbody>
+          <For each={props.row.legs}>
+            {leg => (
+              <tr>
+                <td>{leg.ticker}</td>
+                <td>
+                  <span
+                    class={leg.qty > 0 ? "text-emerald-500" : "text-rose-500"}
+                  >
+                    {leg.qty > 0 ? "LONG" : leg.qty < 0 ? "SHORT" : "FLAT"}
+                  </span>
+                </td>
+                <td>
+                  {props.row.gross > 0
+                    ? ((100 * leg.usd) / props.row.gross).toFixed(2) + "%"
+                    : "—"}
+                </td>
+                <td title={String(leg.qty) + " units"}>
+                  {Number.isFinite(leg.usd) ? leg.usd.toFixed(2) : "—"}
+                </td>
+                <Show when={props.target}>
+                  {target => (
+                    <td>
+                      {(
+                        (Math.abs(
+                          target().legs.find(l => l.ticker === leg.ticker)
+                            ?.weight ?? 0,
+                        ) *
+                          (props.budget ?? 0)) /
+                        100
+                      ).toFixed(2)}
+                    </td>
+                  )}
+                </Show>
+              </tr>
+            )}
+          </For>
+        </tbody>
+      </table>
+      <div class="strip">
+        <label>
+          Change %{" "}
+          <input
+            aria-label="Change %"
+            type="number"
+            step="any"
+            min="-99.99"
+            value={pct()}
+            onInput={e =>
+              setChange({
+                id: props.row.position.positionId,
+                value: e.currentTarget.valueAsNumber,
+              })
+            }
+          />
+        </label>
+        <button
+          disabled={disabled() || !pct() || pct() <= -100}
+          onClick={() => {
+            props.row.scale(pct())
+          }}
+        >
+          Scale
+        </button>
+        <button
+          disabled={disabled()}
+          onClick={() => {
+            props.row.rebalance()
+          }}
+        >
+          Auto-rebalance
+        </button>
+        <button
+          class="ml-auto text-rose-500"
+          disabled={disabled()}
+          onClick={() => {
+            props.row.scale(-100)
+          }}
+        >
+          Close
+        </button>
+      </div>
+    </>
+  )
+}
+
 type Pending = { id: string; close: boolean; position?: string }
 export const LiveTrading = (props: {
   account: string
@@ -86,6 +237,7 @@ export const LiveTrading = (props: {
   token: string
   run: (job: () => Promise<void>) => void
   ask: (message: string, action: string) => Promise<boolean>
+  publish: (rows: LiveSleeve[]) => void
   register: (callback?: (s: Sleeve, budget: number) => Promise<void>) => void
   current: () => Sleeve | undefined
   budget: () => number
@@ -97,21 +249,81 @@ export const LiveTrading = (props: {
     run,
     ask,
     register,
+    publish,
     current,
     budget,
   } = untrack(() => ({ ...props }))
   const key = "moneymentum.pear.pending." + id
   const api = trading(token, access, id)
   const catalog = () => gateway(token).catalog()
-  const [rows, setRows] = createSignal<Position[]>()
+  const [loading, setLoading] = createSignal("Loading Pear sleeves…")
+  let version = 0
   const [note, setNote] = createSignal("")
   const [locked, lock] = createSignal(!!localStorage.getItem(key))
   const [watching, watch] = createSignal(false)
   let ended = false
   const disposed = () => ended
+  let instruments: Catalog | undefined
   const refresh = async () => {
-    const list = await api.positions()
-    setRows(list.filter(p => p.origin === "PEAR"))
+    const token = ++version
+    try {
+      const list = (await api.positions()).filter(p => p.origin === "PEAR")
+      if (list.length && !instruments) instruments = await catalog()
+      const markets = new Map(instruments?.map(i => [i.id, i.base]))
+      const labels = list.map(p => p.legs.map(l => markets.get(l.asset)))
+      if (labels.some(set => set.includes(undefined))) instruments = undefined
+      const tickers = [
+        ...new Set(labels.flat().filter((t): t is string => !!t)),
+      ]
+      const mids = await quotes({
+        legs: tickers.map(ticker => ({
+          ticker,
+          weight: 0,
+          market: null,
+          rates: null,
+        })),
+      }).catch((): Record<string, string> => ({}))
+      if (disposed() || token !== version) return
+      publish(
+        list.map((p, i) => {
+          const legs = p.legs.map((l, j) => {
+            const ticker = labels[i][j] ?? "Unknown asset"
+            const qty = Number(l.remaining.quantity)
+            return { ticker, qty, usd: Math.abs(qty * Number(mids[ticker])) }
+          })
+          return {
+            position: p,
+            legs,
+            gross: legs.reduce((sum, l) => sum + l.usd, 0),
+            locked: () =>
+              locked() || !!loading() || labels[i].includes(undefined),
+            scale: (pct: number) => {
+              run(() => submit({ p, pct }))
+            },
+            rebalance: () => {
+              run(async () => {
+                if (
+                  await ask(
+                    "Enable initial-weight rebalancing at the estimated minimum tradable drift for " +
+                      legs.map(l => l.ticker).join(", ") +
+                      "?",
+                    "Enable auto-rebalance",
+                  )
+                ) {
+                  setNote("")
+                  await automate(p.positionId)
+                }
+              })
+            },
+          }
+        }),
+      )
+      setLoading("")
+    } catch {
+      if (!disposed() && token === version) {
+        setLoading("Pear sleeves unavailable · retrying…")
+      }
+    }
   }
   const automate = async (position: string) => {
     const [info, c] = await Promise.all([api.detail(position), catalog()])
@@ -228,11 +440,11 @@ export const LiveTrading = (props: {
     const cfg = settings()
     const p = "p" in target ? target.p : undefined
     const closing = "pct" in target && target.pct === -100
-    const c = closing ? [] : await catalog()
+    const c = closing ? (instruments ?? []) : await catalog()
     const legs =
       closing && p
         ? p.legs.map(l => ({
-            ticker: l.asset,
+            ticker: c.find(i => i.id === l.asset)?.base ?? "Unknown asset",
             weight: 0,
             market: null,
             rates: null,
@@ -253,7 +465,7 @@ export const LiveTrading = (props: {
         t =>
           t.side +
           "  " +
-          t.symbol +
+          (c.find(i => i.id === t.symbol)?.base ?? t.symbol) +
           "   " +
           (t.mode === "USD" ? "$" : "× ") +
           t.amount,
@@ -302,7 +514,8 @@ export const LiveTrading = (props: {
         active.activeExecution ||
         JSON.stringify(active.legs) !== JSON.stringify(p.legs)
       ) {
-        throw Error("Exposure changed. Refresh positions.")
+        await refresh()
+        throw Error("Exposure changed. Review the updated sleeve.")
       }
     } else if (
       fresh.some(
@@ -332,6 +545,13 @@ export const LiveTrading = (props: {
     void track(pending).catch(() => setNote("Check pending execution on Pear"))
   }
   onMount(() => {
+    void refresh()
+    const timer = setInterval(() => {
+      if (!document.hidden) void refresh()
+    }, 30000)
+    onCleanup(() => {
+      clearInterval(timer)
+    })
     register((s, amount) => submit({ s, budget: amount }))
     if (locked() && localStorage.getItem(key) !== "unknown") {
       void resume().catch(() => setNote("Check pending execution on Pear"))
@@ -339,27 +559,12 @@ export const LiveTrading = (props: {
   })
   onCleanup(() => {
     ended = true
+    publish([])
     register()
   })
   return (
-    <>
+    <Show when={loading() || note() || locked()}>
       <div class="strip">
-        <button
-          onClick={() => {
-            run(refresh)
-          }}
-        >
-          {rows() ? "Refresh positions" : "Open positions"}
-        </button>
-        <Show when={rows()}>
-          <button
-            onClick={() => {
-              setRows(undefined)
-            }}
-          >
-            Hide
-          </button>
-        </Show>
         <Show when={locked() && !watching()}>
           <button
             onClick={() => {
@@ -369,87 +574,8 @@ export const LiveTrading = (props: {
             Check pending trade
           </button>
         </Show>
-        <small role="status">{note()}</small>
+        <small role="status">{note() || loading()}</small>
       </div>
-      <Show when={rows()?.length === 0}>No open Pear baskets</Show>
-      <For each={rows()}>
-        {p => {
-          const [pct, setPct] = createSignal(0)
-          return (
-            <details class="border-b py-2">
-              <summary class="cursor-pointer">
-                Pear · …{p.positionId.slice(-6)} · {p.legs.length} legs ·{" "}
-                {p.legs
-                  .slice(0, 3)
-                  .map(l => l.asset)
-                  .join(", ")}
-              </summary>
-              <div class="grid grid-cols-2 gap-x-4 py-2">
-                <For each={p.legs}>
-                  {l => (
-                    <div class="flex justify-between">
-                      <span>{l.asset}</span>
-                      <span>{l.remaining.quantity}</span>
-                    </div>
-                  )}
-                </For>
-              </div>
-              <div class="strip">
-                <label>
-                  Change %{" "}
-                  <input
-                    aria-label="Change %"
-                    type="number"
-                    step="any"
-                    min="-99.99"
-                    value={pct()}
-                    onChange={e => setPct(e.currentTarget.valueAsNumber)}
-                  />
-                </label>
-                <button
-                  disabled={
-                    locked() || !!p.activeExecution || !pct() || pct() <= -100
-                  }
-                  onClick={() => {
-                    const change = pct()
-                    run(() => submit({ p, pct: change }))
-                  }}
-                >
-                  Scale
-                </button>
-                <button
-                  disabled={locked() || !!p.activeExecution}
-                  onClick={() => {
-                    run(() => submit({ p, pct: -100 }))
-                  }}
-                >
-                  Close
-                </button>
-                <button
-                  disabled={locked() || !!p.activeExecution}
-                  onClick={() => {
-                    run(async () => {
-                      if (
-                        await ask(
-                          "Enable initial-weight rebalancing at the estimated minimum tradable drift for …" +
-                            p.positionId.slice(-6) +
-                            "?",
-                          "Enable auto-rebalance",
-                        )
-                      ) {
-                        setNote("")
-                        await automate(p.positionId)
-                      }
-                    })
-                  }}
-                >
-                  Auto-rebalance
-                </button>
-              </div>
-            </details>
-          )
-        }}
-      </For>
-    </>
+    </Show>
   )
 }

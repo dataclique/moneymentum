@@ -193,13 +193,15 @@ Pear** on each sleeve to create its own basket. The write grant also permits
 trading at Pear. The backend relays short-lived OAuth credentials without
 persisting them. Wallet keys remain in the wallet.
 
-**Open positions** shows each Pear basket separately. Enter a signed percentage
-to scale all remaining quantities together or close the whole position. Draft
-edits cannot replace live components. **Review chase** opens just the initial
-entry of a new sleeve. Trigger orders remain separate in Pear. Review the
-account, amounts and deadline action before confirming. Global settings beside
-the theme control apply to future chases. The default cancels unfilled amounts
-after 60 seconds, which can leave uneven fills.
+Pear baskets load automatically. A unique match on assets and sides shows
+**Live** and **Target** in the same sleeve. Unmatched baskets appear as separate
+sleeves. In the live view, enter a signed percentage to scale all remaining
+quantities together or close the whole position. Draft edits cannot replace live
+components. **Review chase** opens just the initial entry of a new sleeve.
+Trigger orders remain separate in Pear. Review the account, amounts and deadline
+action before confirming. Global settings beside the theme control apply to
+future chases. The default cancels unfilled amounts after 60 seconds, which can
+leave uneven fills.
 
 Keep the page open for execution tracking. Returning to the same account resumes
 tracking from this browser. After a complete open or scale, Moneymentum requests

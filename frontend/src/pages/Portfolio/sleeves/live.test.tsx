@@ -1,6 +1,7 @@
 import { render, screen, fireEvent, waitFor } from "@solidjs/testing-library"
 import { vi, it, expect, afterEach } from "vitest"
-import { LiveTrading } from "./Pear"
+import { createSignal, Show } from "solid-js"
+import { LiveTrading, LiveBody, type LiveSleeve } from "./Pear"
 const p = {
   positionId: "position1",
   origin: "PEAR",
@@ -73,21 +74,25 @@ it.each(["COMPLETE", "PARTIAL", "CLOSE", "DECLINED"])(
       }),
     )
     const ask = vi.fn(async () => scenario !== "DECLINED")
+    const [rows, publish] = createSignal<LiveSleeve[]>([])
     render(() => (
-      <LiveTrading
-        account="account"
-        access="access"
-        token="token"
-        register={() => undefined}
-        run={job => void job()}
-        ask={ask}
-        current={() => undefined}
-        budget={() => 0}
-      />
+      <>
+        <LiveTrading
+          publish={publish}
+          account="account"
+          access="access"
+          token="token"
+          register={() => undefined}
+          run={job => void job()}
+          ask={ask}
+          current={() => undefined}
+          budget={() => 0}
+        />
+        <Show when={rows()[0]}>{row => <LiveBody row={row()} />}</Show>
+      </>
     ))
-    fireEvent.click(screen.getByText("Open positions"))
-    fireEvent.click(await screen.findByText(/2 legs/))
-    fireEvent.change(screen.getByLabelText("Change %"), {
+    await screen.findByLabelText("Change %")
+    fireEvent.input(screen.getByLabelText("Change %"), {
       target: { value: "25" },
     })
     fireEvent.click(screen.getByText(scenario === "CLOSE" ? "Close" : "Scale"))

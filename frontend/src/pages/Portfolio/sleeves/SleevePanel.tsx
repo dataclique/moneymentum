@@ -64,7 +64,7 @@ import {
   type Sleeve,
   type Leg,
 } from "./model"
-import { Pear, LiveTrading } from "./Pear"
+import { Pear, LiveTrading, LiveBody, reconcile, type LiveSleeve } from "./Pear"
 import "./sleeves.css"
 
 const empty: Book = { gross: 0, sleeves: [] }
@@ -122,6 +122,12 @@ export const SleevePanel = (props: {
     }
   }
   const initial = untrack(restored)
+  const [positions, publish] = createSignal<LiveSleeve[]>([])
+  const unified = createMemo(() => reconcile(draft().sleeves, positions()))
+  const live = (i: number) => unified().linked.get(i)
+  const [editing, editTarget] = createSignal<number>()
+  const liveLabel = (row: LiveSleeve) =>
+    Number.isFinite(row.gross) ? "Live " + usd(row.gross) : "Live"
   const [selected, select] = createSignal(Math.max(0, initial))
   let submit: ((s: Sleeve, budget: number) => Promise<void>) | undefined
   const save = (next: Book) => {
@@ -971,6 +977,7 @@ export const SleevePanel = (props: {
           <Show when={account()} keyed>
             {id => (
               <LiveTrading
+                publish={publish}
                 account={id}
                 access={access()}
                 token={requireUser().token}
@@ -1032,6 +1039,7 @@ export const SleevePanel = (props: {
                     }
                     aria-expanded={expanded() && selected() === i}
                     onClick={() => {
+                      editTarget(undefined)
                       expand(selected() !== i || !expanded())
                       select(i)
                       try {
@@ -1081,7 +1089,13 @@ export const SleevePanel = (props: {
                       %
                     </label>
                   </Show>
+                  <Show when={live(i)}>
+                    {row => <span class="live-value">{liveLabel(row())}</span>}
+                  </Show>
                   <label class="sleeve-budget">
+                    <Show when={live(i)}>
+                      <span class="text-muted-foreground">Target</span>
+                    </Show>
                     $
                     <input
                       type="number"
@@ -1134,386 +1148,469 @@ export const SleevePanel = (props: {
                             }
                           }}
                         >
-                          Delete
+                          {live(i) ? "Delete target only" : "Delete"}
                         </DropdownMenuItem>
                       </DropdownMenuContent>
                     </DropdownMenu>
                   </Show>
                 </div>
                 <Show when={selected() === i && expanded()}>
-                  <Show when={preview()} keyed>
-                    {p => (
-                      <div class="weight-preview">
+                  <Show when={live(i)}>
+                    {row => (
+                      <>
                         <div class="strip">
-                          <strong>Preview</strong>
-                          <span>
-                            {p.benchmark.split(":").pop()} β{" "}
-                            {beta(exposure(p, "market"))}
-                          </span>
-                          <span>2Y β {beta(exposure(p, "rates"))}</span>
-                          <For each={p.anchor ? allocations(p, total()) : []}>
-                            {(size, i) => (
-                              <div>
-                                {i() === 0 ? "Chase" : "Add " + String(i())} ·{" "}
-                                {usd(size / 100)} ·{" "}
-                                {portions(p)[i()].toFixed(2)}%{" "}
-                                {i() > 0
-                                  ? " · −" +
-                                    p.adds[i() - 1].dip.toFixed(3) +
-                                    "% at " +
-                                    (
-                                      p.anchor *
-                                      (1 - p.adds[i() - 1].dip / 100)
-                                    ).toPrecision(7)
-                                  : ""}
-                              </div>
-                            )}
-                          </For>
                           <button
+                            aria-pressed={editing() !== i}
                             onClick={() => {
-                              change(p)
-                              configure(false)
+                              editTarget(undefined)
                             }}
                           >
-                            Apply
-                          </button>{" "}
+                            Live
+                          </button>
                           <button
-                            onClick={() => {
-                              propose(undefined)
-                              setReceipt(undefined)
-                              configure(false)
-                            }}
+                            aria-pressed={editing() === i}
+                            onClick={() => editTarget(i)}
                           >
-                            Cancel
+                            Target
                           </button>
                         </div>
-                        <Show when={details().length}>
-                          <small>{details().join(" · ")}</small>
+                        <Show when={editing() !== i}>
+                          <LiveBody
+                            row={row()}
+                            target={s()}
+                            budget={budgets(draft())[i]}
+                          />
                         </Show>
-                      </div>
+                      </>
                     )}
                   </Show>
-                  <Show when={s().legs.length}>
-                    <SleevePositions
-                      research={research()}
-                      prices={data.error ? undefined : data()?.prices}
-                      sleeve={editingSleeve()}
-                      continueTickers={continueTickers}
-                      preview={preview()}
-                      budget={total()}
-                      register={props.register}
-                      edit={leg}
-                      warn={notify}
-                      remove={index => {
-                        change({
-                          legs: current().legs.filter((_, j) => j !== index),
-                          anchor: 0,
-                        })
-                      }}
-                      asset={index => (
-                        <Ticker
-                          row={index}
-                          dismiss={() => {
-                            if (index === s().legs.length) {
-                              setContinuation(undefined)
-                            }
-                          }}
-                          label="Contract"
-                          catalog={catalogSearch}
-                          load={loadMarkets}
-                          value={s().legs[index]?.ticker ?? ""}
-                          commit={ticker => {
-                            if (index === s().legs.length) {
-                              add(ticker)
-                            } else {
-                              leg(index, { ticker, market: null, rates: null })
-                            }
-                          }}
-                        />
-                      )}
-                    />
-                  </Show>
-                  <div class="strip">
-                    <button
-                      aria-keyshortcuts="l"
-                      title="Add leg (L)"
-                      onClick={() => {
-                        add("")
-                      }}
-                    >
-                      + Leg
-                    </button>
-                    <Show when={s().legs.length}>
-                      <Show
-                        when={
-                          data.loading
-                            ? "Loading daily returns…"
-                            : progress() || fit()?.message
-                        }
-                      >
-                        {status => <small role="status">{status()}</small>}
-                      </Show>
-                      <button
-                        class="optimize"
-                        hidden={!!preview()}
-                        aria-expanded={settings()}
-                        onClick={() => {
-                          propose(undefined)
-                          configure(!settings())
-                          if (
-                            settings() &&
-                            s().legs.length > 1 &&
-                            s().legs.every(l => l.weight)
-                          ) {
-                            void run(previewWeights)
-                          }
-                        }}
-                      >
-                        Optimize
-                      </button>
-                      <button
-                        disabled={
-                          restoring() ||
-                          (props.walletLink?.waiting() ?? false) ||
-                          (!!preview() && preview() !== pearPreview())
-                        }
-                        onClick={() => void run(savePear, reportSaveError)}
-                      >
-                        {!account()
-                          ? access()
-                            ? "Choose account to save"
-                            : "Connect to save to Pear"
-                          : preview() && preview() === pearPreview()
-                            ? "Apply and save to Pear"
-                            : "Save to Pear"}
-                      </button>
-                      <Show when={account()}>
-                        <button
-                          disabled={!!preview() || !total()}
-                          onClick={() =>
-                            void run(async () => {
-                              if (submit) {
-                                await submit(untrack(current), untrack(total))
-                              }
-                            })
-                          }
-                        >
-                          Review chase
-                        </button>
-                      </Show>
-                    </Show>
-                  </div>
-                  <Show when={receipt()?.sleeve === s()}>
-                    <small role="status">{receipt()?.text}</small>
-                  </Show>
-                  <Show when={s().legs.length}>
-                    <Show when={settings()}>
-                      <div class="strip tuning">
-                        <label>
-                          Benchmark{" "}
-                          <Ticker
-                            label="Benchmark"
-                            catalog={catalogSearch}
-                            load={loadMarkets}
-                            value={current().benchmark}
-                            commit={ticker => {
-                              change({
-                                benchmark: ticker,
-                                anchor: 0,
-                                sample: undefined,
-                                legs: current().legs.map(l => ({
-                                  ...l,
-                                  market: null,
-                                  rates: null,
-                                })),
-                              })
-                            }}
-                          />
-                        </label>
-                        <label>
-                          Max leg %
-                          <input
-                            type="number"
-                            min="1"
-                            max="100"
-                            value={current().cap ?? 100}
-                            onChange={e => {
-                              change({ cap: Number(e.currentTarget.value) })
-                            }}
-                          />
-                        </label>
-                        <label>
-                          Days{" "}
-                          <input
-                            type="number"
-                            value={current().lookback ?? 60}
-                            onChange={e => {
-                              change({
-                                lookback: Number(e.currentTarget.value),
-                                sample: undefined,
-                                anchor: 0,
-                                legs: current().legs.map(l => ({
-                                  ...l,
-                                  market: null,
-                                  rates: null,
-                                })),
-                              })
-                            }}
-                          />
-                        </label>
-                        <button
-                          hidden={!!preview()}
-                          onClick={() => void run(previewWeights)}
-                        >
-                          Preview weights
-                        </button>
-                      </div>
-                    </Show>
-                    <details class="entry">
-                      <summary>
-                        Entry plan{" "}
-                        <span>
-                          Chase {usd((total() * portions(current())[0]) / 100)}{" "}
-                          ({Number(portions(current())[0].toFixed(2))}%)
-                        </span>
-                      </summary>
-                      <Index each={current().adds}>
-                        {(a, i) => (
+                  <Show when={!live(i) || editing() === i}>
+                    <Show when={preview()} keyed>
+                      {p => (
+                        <div class="weight-preview">
                           <div class="strip">
-                            <label>
-                              Size %{" "}
-                              <input
-                                type="number"
-                                step="any"
-                                value={a().share}
-                                onChange={e => {
-                                  trigger(i, {
-                                    share: Number(e.currentTarget.value),
-                                  })
-                                }}
-                              />
-                            </label>
-                            <label>
-                              Touch %{" "}
-                              <input
-                                type="number"
-                                min="1"
-                                max="100"
-                                placeholder="Manual"
-                                value={a().probability ?? ""}
-                                onChange={e => {
-                                  trigger(i, {
-                                    probability: e.currentTarget.value
-                                      ? Number(e.currentTarget.value)
-                                      : undefined,
-                                    dip: 0,
-                                  })
-                                }}
-                              />
-                            </label>
-                            <label>
-                              Days{" "}
-                              <input
-                                type="number"
-                                min="1"
-                                value={a().days ?? 7}
-                                onChange={e => {
-                                  trigger(i, {
-                                    days: Number(e.currentTarget.value),
-                                    dip: 0,
-                                  })
-                                }}
-                              />
-                            </label>
-                            <label>
-                              Dip %{" "}
-                              <input
-                                type="number"
-                                step="any"
-                                disabled={a().probability !== undefined}
-                                value={a().dip || ""}
-                                onChange={e => {
-                                  trigger(i, {
-                                    dip: Number(e.currentTarget.value),
-                                  })
-                                }}
-                              />
-                            </label>
+                            <strong>Preview</strong>
                             <span>
-                              {usd((total() * a().share) / 100)} ·{" "}
-                              {current().anchor && a().dip > 0
-                                ? (
-                                    current().anchor *
-                                    (1 - a().dip / 100)
-                                  ).toPrecision(7)
-                                : "Estimate pending"}
+                              {p.benchmark.split(":").pop()} β{" "}
+                              {beta(exposure(p, "market"))}
                             </span>
+                            <span>2Y β {beta(exposure(p, "rates"))}</span>
+                            <For each={p.anchor ? allocations(p, total()) : []}>
+                              {(size, i) => (
+                                <div>
+                                  {i() === 0 ? "Chase" : "Add " + String(i())} ·{" "}
+                                  {usd(size / 100)} ·{" "}
+                                  {portions(p)[i()].toFixed(2)}%{" "}
+                                  {i() > 0
+                                    ? " · −" +
+                                      p.adds[i() - 1].dip.toFixed(3) +
+                                      "% at " +
+                                      (
+                                        p.anchor *
+                                        (1 - p.adds[i() - 1].dip / 100)
+                                      ).toPrecision(7)
+                                    : ""}
+                                </div>
+                              )}
+                            </For>
                             <button
                               onClick={() => {
-                                change({
-                                  adds: current().adds.filter(
-                                    (_, j) => i !== j,
-                                  ),
-                                })
+                                change(p)
+                                configure(false)
                               }}
                             >
-                              Remove
+                              Apply
+                            </button>{" "}
+                            <button
+                              onClick={() => {
+                                propose(undefined)
+                                setReceipt(undefined)
+                                configure(false)
+                              }}
+                            >
+                              Cancel
                             </button>
                           </div>
+                          <Show when={details().length}>
+                            <small>{details().join(" · ")}</small>
+                          </Show>
+                        </div>
+                      )}
+                    </Show>
+                    <Show when={s().legs.length}>
+                      <SleevePositions
+                        research={research()}
+                        prices={data.error ? undefined : data()?.prices}
+                        sleeve={editingSleeve()}
+                        continueTickers={continueTickers}
+                        preview={preview()}
+                        budget={total()}
+                        register={props.register}
+                        edit={leg}
+                        warn={notify}
+                        remove={index => {
+                          change({
+                            legs: current().legs.filter((_, j) => j !== index),
+                            anchor: 0,
+                          })
+                        }}
+                        asset={index => (
+                          <Ticker
+                            row={index}
+                            dismiss={() => {
+                              if (index === s().legs.length) {
+                                setContinuation(undefined)
+                              }
+                            }}
+                            label="Contract"
+                            catalog={catalogSearch}
+                            load={loadMarkets}
+                            value={s().legs[index]?.ticker ?? ""}
+                            commit={ticker => {
+                              if (index === s().legs.length) {
+                                add(ticker)
+                              } else {
+                                leg(index, {
+                                  ticker,
+                                  market: null,
+                                  rates: null,
+                                })
+                              }
+                            }}
+                          />
                         )}
-                      </Index>
-                      <div class="strip">
+                      />
+                    </Show>
+                    <div class="strip">
+                      <button
+                        aria-keyshortcuts="l"
+                        title="Add leg (L)"
+                        onClick={() => {
+                          add("")
+                        }}
+                      >
+                        + Leg
+                      </button>
+                      <Show when={s().legs.length}>
+                        <Show
+                          when={
+                            data.loading
+                              ? "Loading daily returns…"
+                              : progress() || fit()?.message
+                          }
+                        >
+                          {status => <small role="status">{status()}</small>}
+                        </Show>
                         <button
+                          class="optimize"
+                          hidden={!!preview()}
+                          aria-expanded={settings()}
                           onClick={() => {
-                            change({
-                              adds: [
-                                ...current().adds,
-                                {
-                                  share: Math.max(
-                                    1,
-                                    Math.floor(portions(current())[0] / 3),
-                                  ),
-                                  days: 7,
-                                  probability: current().adds.length ? 35 : 70,
-                                  dip: 0,
-                                },
-                              ],
-                            })
+                            propose(undefined)
+                            configure(!settings())
+                            if (
+                              settings() &&
+                              s().legs.length > 1 &&
+                              s().legs.every(l => l.weight)
+                            ) {
+                              void run(previewWeights)
+                            }
                           }}
                         >
-                          + Basket trigger
+                          Optimize
                         </button>
-                        <button onClick={() => void run(checkEntries)}>
-                          Check entries
+                        <button
+                          disabled={
+                            restoring() ||
+                            (props.walletLink?.waiting() ?? false) ||
+                            (!!preview() && preview() !== pearPreview())
+                          }
+                          onClick={() => void run(savePear, reportSaveError)}
+                        >
+                          {!account()
+                            ? access()
+                              ? "Choose account to save"
+                              : "Connect to save to Pear"
+                            : preview() && preview() === pearPreview()
+                              ? "Apply and save to Pear"
+                              : "Save to Pear"}
                         </button>
-                        <label>
-                          <input
-                            type="checkbox"
-                            checked={split() === "adjust"}
-                            onChange={e => {
-                              setSplit(
-                                e.currentTarget.checked ? "adjust" : "fixed",
-                              )
+                        <Show when={account() && !live(i)}>
+                          <button
+                            disabled={!!preview() || !total()}
+                            onClick={() =>
+                              void run(async () => {
+                                if (submit) {
+                                  await submit(untrack(current), untrack(total))
+                                }
+                              })
+                            }
+                          >
+                            Review chase
+                          </button>
+                        </Show>
+                      </Show>
+                    </div>
+                    <Show when={receipt()?.sleeve === s()}>
+                      <small role="status">{receipt()?.text}</small>
+                    </Show>
+                    <Show when={s().legs.length}>
+                      <Show when={settings()}>
+                        <div class="strip tuning">
+                          <label>
+                            Benchmark{" "}
+                            <Ticker
+                              label="Benchmark"
+                              catalog={catalogSearch}
+                              load={loadMarkets}
+                              value={current().benchmark}
+                              commit={ticker => {
+                                change({
+                                  benchmark: ticker,
+                                  anchor: 0,
+                                  sample: undefined,
+                                  legs: current().legs.map(l => ({
+                                    ...l,
+                                    market: null,
+                                    rates: null,
+                                  })),
+                                })
+                              }}
+                            />
+                          </label>
+                          <label>
+                            Max leg %
+                            <input
+                              type="number"
+                              min="1"
+                              max="100"
+                              value={current().cap ?? 100}
+                              onChange={e => {
+                                change({ cap: Number(e.currentTarget.value) })
+                              }}
+                            />
+                          </label>
+                          <label>
+                            Days{" "}
+                            <input
+                              type="number"
+                              value={current().lookback ?? 60}
+                              onChange={e => {
+                                change({
+                                  lookback: Number(e.currentTarget.value),
+                                  sample: undefined,
+                                  anchor: 0,
+                                  legs: current().legs.map(l => ({
+                                    ...l,
+                                    market: null,
+                                    rates: null,
+                                  })),
+                                })
+                              }}
+                            />
+                          </label>
+                          <button
+                            hidden={!!preview()}
+                            onClick={() => void run(previewWeights)}
+                          >
+                            Preview weights
+                          </button>
+                        </div>
+                      </Show>
+                      <details class="entry">
+                        <summary>
+                          Entry plan{" "}
+                          <span>
+                            Chase{" "}
+                            {usd((total() * portions(current())[0]) / 100)} (
+                            {Number(portions(current())[0].toFixed(2))}%)
+                          </span>
+                        </summary>
+                        <Index each={current().adds}>
+                          {(a, i) => (
+                            <div class="strip">
+                              <label>
+                                Size %{" "}
+                                <input
+                                  type="number"
+                                  step="any"
+                                  value={a().share}
+                                  onChange={e => {
+                                    trigger(i, {
+                                      share: Number(e.currentTarget.value),
+                                    })
+                                  }}
+                                />
+                              </label>
+                              <label>
+                                Touch %{" "}
+                                <input
+                                  type="number"
+                                  min="1"
+                                  max="100"
+                                  placeholder="Manual"
+                                  value={a().probability ?? ""}
+                                  onChange={e => {
+                                    trigger(i, {
+                                      probability: e.currentTarget.value
+                                        ? Number(e.currentTarget.value)
+                                        : undefined,
+                                      dip: 0,
+                                    })
+                                  }}
+                                />
+                              </label>
+                              <label>
+                                Days{" "}
+                                <input
+                                  type="number"
+                                  min="1"
+                                  value={a().days ?? 7}
+                                  onChange={e => {
+                                    trigger(i, {
+                                      days: Number(e.currentTarget.value),
+                                      dip: 0,
+                                    })
+                                  }}
+                                />
+                              </label>
+                              <label>
+                                Dip %{" "}
+                                <input
+                                  type="number"
+                                  step="any"
+                                  disabled={a().probability !== undefined}
+                                  value={a().dip || ""}
+                                  onChange={e => {
+                                    trigger(i, {
+                                      dip: Number(e.currentTarget.value),
+                                    })
+                                  }}
+                                />
+                              </label>
+                              <span>
+                                {usd((total() * a().share) / 100)} ·{" "}
+                                {current().anchor && a().dip > 0
+                                  ? (
+                                      current().anchor *
+                                      (1 - a().dip / 100)
+                                    ).toPrecision(7)
+                                  : "Estimate pending"}
+                              </span>
+                              <button
+                                onClick={() => {
+                                  change({
+                                    adds: current().adds.filter(
+                                      (_, j) => i !== j,
+                                    ),
+                                  })
+                                }}
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          )}
+                        </Index>
+                        <div class="strip">
+                          <button
+                            onClick={() => {
+                              change({
+                                adds: [
+                                  ...current().adds,
+                                  {
+                                    share: Math.max(
+                                      1,
+                                      Math.floor(portions(current())[0] / 3),
+                                    ),
+                                    days: 7,
+                                    probability: current().adds.length
+                                      ? 35
+                                      : 70,
+                                    dip: 0,
+                                  },
+                                ],
+                              })
                             }}
-                          />{" "}
-                          Adjust split if needed
-                        </label>
-                      </div>
-                      <details class="method">
-                        <summary>How touch probability works</summary>
-                        <small>
-                          Touches use rolling daily closes of the signed
-                          geometric basket relative to each start. Overlapping
-                          windows count once per start. Intraday touches and
-                          actual fills can differ. Clear Touch % for a manual
-                          dip.
-                        </small>
+                          >
+                            + Basket trigger
+                          </button>
+                          <button onClick={() => void run(checkEntries)}>
+                            Check entries
+                          </button>
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={split() === "adjust"}
+                              onChange={e => {
+                                setSplit(
+                                  e.currentTarget.checked ? "adjust" : "fixed",
+                                )
+                              }}
+                            />{" "}
+                            Adjust split if needed
+                          </label>
+                        </div>
+                        <details class="method">
+                          <summary>How touch probability works</summary>
+                          <small>
+                            Touches use rolling daily closes of the signed
+                            geometric basket relative to each start. Overlapping
+                            windows count once per start. Intraday touches and
+                            actual fills can differ. Clear Touch % for a manual
+                            dip.
+                          </small>
+                        </details>
                       </details>
-                    </details>
+                    </Show>
                   </Show>
                 </Show>
               </>
             )}
+          </Index>
+          <Index each={unified().extra}>
+            {row => {
+              const storage = () =>
+                layoutKey + "." + account() + "." + row().position.positionId
+              const [folded, fold] = createSignal<Record<string, boolean>>({})
+              const open = () =>
+                folded()[storage()] ??
+                localStorage.getItem(storage()) === "open"
+              const name = () =>
+                row()
+                  .legs.slice(0, 3)
+                  .map(l => l.ticker)
+                  .join(" / ") +
+                (row().legs.length > 3
+                  ? " +" + String(row().legs.length - 3)
+                  : "")
+              return (
+                <>
+                  <div class="strip groupbar">
+                    <button
+                      class="fold flex-1"
+                      aria-label={(open() ? "Collapse " : "Expand ") + name()}
+                      aria-expanded={open()}
+                      onClick={() => {
+                        const next = !open()
+                        fold({ ...folded(), [storage()]: next })
+                        localStorage.setItem(
+                          storage(),
+                          next ? "open" : "closed",
+                        )
+                      }}
+                    >
+                      <ChevronRight size={14} />
+                      <span>{name()}</span>
+                    </button>
+                    <span class="live-value">{liveLabel(row())}</span>
+                    <span class="action-space" />
+                  </div>
+                  <Show when={open()}>
+                    <LiveBody row={row()} />
+                  </Show>
+                </>
+              )
+            }}
           </Index>
         </fieldset>
       </section>

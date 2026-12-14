@@ -10,6 +10,8 @@ Moneymentum makes those exposures legible and adjustable.
 
 ## Status
 
+- **Sleeves** under the portfolio panel menu supports local weekly drafts. See
+  [Pear basket execution](#pear-basket-execution).
 - **App entry** at `/` redirects to `/portfolio`.
 - **Frontend rebalancer** at `/portfolio` (working, used daily): weight-based
   positions, cross-account leverage, staged trade preview, execution against
@@ -142,3 +144,49 @@ checks must skip TLS verification for self-signed certificates.
 
 There is no standalone destroy command. To remove or reprovision resources, edit
 `infra/main.tf`, inspect `nix run .#tfPlan`, then apply the reviewed plan.
+
+## Pear basket execution
+
+Open **+ → Sleeves** in the dashboard. Set gross USD and allocate a percentage
+to each sleeve. Enter exact Hyperliquid symbols (including HIP-3 prefixes),
+positive long and negative short percentages, and joint daily market and 2Y
+return betas. Include hedge instruments in the same sleeve. Assign one basket
+per sleeve. Copies and imported Pear templates start unallocated. Repeated
+contracts in funded sleeves block trading. Drafts stay local to the browser.
+
+Each addition takes a percentage of sleeve gross. The initial chase gets the
+remainder. Optimization exchanges weight between pairs of instruments while
+preserving signs, 100% gross and a $10 floor in every order. The score is the
+sum of squared residual betas plus 0.01 times squared changes from normalized
+starting weights. The discrete search can reach a local minimum. Review the
+result before execution. Betas and dip percentages are user inputs.
+
+Pear restricts cross-origin browser requests. Build the standalone Chromium
+extension with the repository Nix shell active, from frontend:
+
+```sh
+bunx vite build --config pear/vite.config.mjs
+```
+
+Load frontend/dist/pear as an unpacked extension. Rebuild after a dashboard
+build clears dist. Open the toolbar action. Use the editor directly or export a
+dashboard draft and import its JSON file. These browser origins have separate
+storage. The extension requests access only to the Pear gateway. Its API key
+stays in page memory and is sent directly to Pear. Use a read key for imports. A
+write key grants live trading access. Disconnect after use.
+
+Select a Hyperliquid trade account. Save creates a new named template. Refitting
+with Pear minimums includes reported USD buffers and a 1% sell slippage
+estimate. Actual venue checks can differ. Confirm leverage, margin and open
+orders on Pear. Review chase submits a single post-only basket on confirmation
+and cancels any remainder after 60 seconds. Cancellation can leave partial
+exposure. Verify fills and set the weighted mid from Pear. Review each addition
+separately. The trigger adds by market order strictly below anchor × (1 − dip
+/ 100) after a fully completed chase. Both additions use the same anchor. Cancel
+unused orders on Pear at the weekly review.
+
+Local attempt records prevent automatic resubmission in the same browser
+profile. After an ambiguous response reconcile on Pear before clearing a record.
+Clearing does not cancel anything. Other profiles and devices do not share this
+guard. See the
+[Pear API](https://docs.pear.garden/api-integration/api-specification).

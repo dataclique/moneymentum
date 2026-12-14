@@ -1,0 +1,78 @@
+.sleeves {
+  height: 100%;
+  overflow: auto;
+  padding: 12px;
+  font: 13px/1.45 system-ui;
+  font-variant-numeric: tabular-nums;
+  color: var(--foreground, inherit);
+}
+.sleeves :is(input, button, select, .file) {
+  border: 1px solid var(--border, #80808070);
+  background: var(--background, transparent);
+  color: inherit;
+  border-radius: 5px;
+  padding: 5px 8px;
+  font: inherit;
+}
+.sleeves input {
+  width: 90px;
+}
+.sleeves .name {
+  width: 180px;
+}
+.sleeves :is(button, .file) {
+  cursor: pointer;
+}
+.sleeves :is(button:hover, button[aria-pressed="true"], .file:hover) {
+  background: #1c967325;
+  border-color: #1c9673;
+}
+.sleeves button:disabled {
+  opacity: 0.55;
+}
+.sleeves .file input {
+  display: none;
+}
+.sleeves .strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+.sleeves table {
+  border-collapse: collapse;
+  width: 100%;
+  text-align: right;
+}
+.sleeves th {
+  font-weight: 500;
+  opacity: 0.8;
+}
+.sleeves td,
+.sleeves th {
+  padding: 3px;
+}
+.sleeves td input {
+  width: 100%;
+  min-width: 64px;
+  box-sizing: border-box;
+  text-align: right;
+}
+.sleeves td:first-child input,
+.sleeves th:first-child {
+  text-align: left;
+  min-width: 120px;
+}
+.sleeves fieldset {
+  margin: 16px 0;
+  padding: 10px;
+  border: 1px solid #80808070;
+}
+.sleeves [role="alert"] {
+  color: #c34e38;
+}
+.sleeves small {
+  font-size: 12px;
+  opacity: 0.8;
+}

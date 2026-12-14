@@ -68,17 +68,25 @@ const apportion = (shares: number[], total: number) => {
   const extra = new Set(priority.slice(0, total - sum(floors)).map(x => x.i))
   return floors.map((x, i) => x + Number(extra.has(i)))
 }
-export const optimize = (s: Sleeve, gross: number, mode: Sizing): Sleeve => {
+export const optimize = (
+  s: Sleeve,
+  gross: number,
+  mode: Sizing,
+  minimumCents: readonly number[] = s.legs.map(() => 1000),
+): Sleeve => {
   validate(s)
   if (s.legs.some(l => l.market === null || l.rates === null)) {
     throw Error("Enter both betas for every leg.")
   }
   const units = mode === "whole" ? 100 : 10000
-  const floor = Math.ceil((1000 * units) / Math.min(...allocations(s, gross)))
-  const free = units - floor * s.legs.length
-  if (free < 0) throw Error("Smallest order cannot cover $10 per leg.")
+  const smallest = Math.min(...allocations(s, gross))
+  const floors = minimumCents.map(min =>
+    Math.ceil((Math.max(1000, min) * units) / smallest),
+  )
+  const free = units - sum(floors)
+  if (free < 0) throw Error("Smallest order cannot cover all leg minimums.")
   const base = s.legs.map(l => Math.abs(l.weight) / grossWeight(s))
-  const initial = apportion(base, free).map(x => x + floor)
+  const initial = apportion(base, free).map((x, i) => x + floors[i])
   const signed = (w: number[]) => ({
     ...s,
     legs: s.legs.map((l, i) => ({
@@ -102,7 +110,7 @@ export const optimize = (s: Sleeve, gross: number, mode: Sizing): Sleeve => {
       let best = current,
         loss = score(current)
       for (const [i, size] of current.entries()) {
-        if (size - step < floor) continue
+        if (size - step < floors[i]) continue
         for (const j of current.keys()) {
           if (i === j) continue
           const next = current.map(
@@ -188,4 +196,14 @@ export const orders = (
     payload: { type: "MARKET", legs: size(sizes[i + 1]) },
   }))
   return { chase, adds }
+}
+
+// Round once across sleeves so the order tickets respect the gross budget.
+export const budgets = (draft: Book) => {
+  const shares = draft.sleeves.map(s => Math.max(0, s.allocation))
+  const allocated = sum(shares)
+  if (!allocated) return shares
+  return apportion(shares, Math.round(draft.gross * allocated)).map(
+    cents => cents / 100,
+  )
 }

@@ -325,7 +325,7 @@ export const LiveTrading = (props: {
     localStorage.setItem(key, "unknown")
     lock(true)
     setNote("Submission unconfirmed · Check Pear before retrying")
-    const result = await api.chase(tickets, cfg, p?.positionId)
+    const result = await api.chase(tickets, cfg, closing, p?.positionId)
     const pending = { id: result.id, close: closing, position: p?.positionId }
     localStorage.setItem(key, JSON.stringify(pending))
     setNote("Pear accepted …" + result.id.slice(-6))

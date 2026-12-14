@@ -283,9 +283,15 @@ export const trading = (token: string, access: string, account: string) => {
       } while (cursor)
       return rows
     },
-    chase: async (legs: Ticket[], config: Settings, position?: string) =>
+    chase: async (
+      legs: Ticket[],
+      config: Settings,
+      close: boolean,
+      position?: string,
+    ) =>
       S.decodeUnknownSync(execution)(
         await send("chase", {
+          close,
           position,
           order: { ...config, type: "CHASE_LIMIT", legs },
         }),

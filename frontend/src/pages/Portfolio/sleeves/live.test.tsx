@@ -104,6 +104,7 @@ it.each(["COMPLETE", "PARTIAL", "CLOSE", "DECLINED"])(
     expect(writes).toEqual([
       expect.objectContaining({
         account: "account",
+        close: scenario === "CLOSE",
         position: "position1",
         order: expect.objectContaining({
           type: "CHASE_LIMIT",

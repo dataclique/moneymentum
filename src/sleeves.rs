@@ -234,6 +234,7 @@ enum Pear {
         access: String,
         account: Uuid,
         position: Option<Uuid>,
+        close: bool,
         order: Chase,
     },
     Detail {
@@ -256,7 +257,7 @@ enum Pear {
 struct Chase {
     #[serde(rename = "type")]
     kind: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     legs: Vec<ChaseLeg>,
     deadline_sec: u16,
     on_deadline: String,
@@ -447,9 +448,10 @@ async fn trade_request(
             access,
             account,
             position,
+            close,
             order,
         } => {
-            if !order.valid(position.is_some()) {
+            if close != order.legs.is_empty() || !order.valid(position.is_some()) {
                 return Err(BAD);
             }
             if let Some(id) = position {

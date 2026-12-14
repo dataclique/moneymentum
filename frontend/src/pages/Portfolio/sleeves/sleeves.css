@@ -1,7 +1,9 @@
 .sleeves {
-  height: 100%;
+  max-height: 72%;
+  flex: 0 1 auto;
+  min-height: 84px;
   overflow: auto;
-  padding: 12px;
+  padding: 0 8px;
   font: 13px/1.45 system-ui;
   font-variant-numeric: tabular-nums;
   color: var(--foreground, inherit);
@@ -75,4 +77,39 @@
 .sleeves small {
   font-size: 12px;
   opacity: 0.8;
+}
+
+.sleeves fieldset.workspace {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.sleeves .groupbar {
+  background: #78859818;
+  padding: 4px;
+  border-bottom: 1px solid #80808040;
+}
+.sleeves .groupbar button:first-child {
+  flex: 1;
+  text-align: left;
+  font-weight: 600;
+  border: 0;
+}
+.sleeves input[type="checkbox"] {
+  width: auto;
+}
+.sleeves summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.sleeves input[type="number"] {
+  width: 74px;
+}
+.sleeves table {
+  display: block;
+  overflow-x: auto;
+}
+.sleeves td:first-child {
+  width: 40%;
 }

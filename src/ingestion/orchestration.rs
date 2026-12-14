@@ -681,12 +681,12 @@ mod tests {
         let (store, projection, _pool) = ingestion_store().await;
         let first_pass = create_runs_for_active_units(&store, &projection).await;
         assert!(first_pass.error.is_none());
-        assert!(!first_pass.enqueued.is_empty());
+        assert_ne!(first_pass.enqueued.len(), 0);
 
         let outcome = create_runs_for_active_units(&store, &projection).await;
 
         assert!(outcome.error.is_none());
-        assert!(outcome.enqueued.is_empty());
+        assert_eq!(outcome.enqueued.len(), 0);
     }
 
     #[traced_test]

@@ -1,0 +1,211 @@
+import { allocations, optimize, sum, type Sleeve } from "./model"
+export type Split = "fixed" | "adjust"
+export const minOrder = (min: readonly number[]) => {
+  if (!min.length || min.some(x => !Number.isSafeInteger(x) || x < 1000)) {
+    throw Error("Missing instrument minimum.")
+  }
+  let lo = 0,
+    hi = Math.max(...min) * 100
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2)
+    if (sum(min.map(m => Math.ceil((100 * m) / mid))) <= 100) hi = mid
+    else lo = mid
+  }
+  return hi
+}
+// Project onto a fixed budget with identical lower bounds in cents.
+const nearest = (sizes: number[], floor: number) => {
+  let left = sum(sizes)
+  const result = [...sizes]
+  const sorted = sizes.map((x, i) => ({ x, i })).sort((a, b) => a.x - b.x)
+  for (const [k, { x, i }] of sorted.entries()) {
+    const rest = sorted.slice(k)
+    const cut = Math.ceil((sum(rest.map(v => v.x)) - left) / rest.length)
+    result[i] = Math.max(floor, x - cut)
+    left -= result[i]
+  }
+  return result
+}
+export const plan = (s: Sleeve, gross: number, min: number[], split: Split) => {
+  if (min.length !== s.legs.length) throw Error("Missing instrument minimum.")
+  const cap = s.cap ?? 100
+  if (
+    !Number.isInteger(cap) ||
+    cap < 1 ||
+    cap > 100 ||
+    cap * min.length < 100
+  ) {
+    throw Error("Increase maximum leg weight.")
+  }
+  const floor = Math.max(
+    minOrder(min),
+    ...min.map(x => Math.ceil((x * 100) / cap)),
+  )
+  return optimize(resize(s, gross, floor, split), gross, "whole", min)
+}
+export const checkSplit = (
+  s: Sleeve,
+  gross: number,
+  min: number[],
+  split: Split,
+) => {
+  const floor = Math.max(
+    ...min.map((m, i) => Math.ceil((m * 100) / Math.abs(s.legs[i].weight))),
+  )
+  if (!Number.isFinite(floor)) throw Error("Enter nonzero whole weights.")
+  return resize(s, gross, floor, split)
+}
+const resize = (s: Sleeve, gross: number, floor: number, split: Split) => {
+  const sizes = allocations(s, gross)
+  const budget = sum(sizes)
+  if (
+    budget < floor * sizes.length ||
+    (split === "fixed" && Math.min(...sizes) < floor)
+  ) {
+    const need =
+      split === "fixed"
+        ? Math.ceil((floor * budget) / Math.min(...sizes))
+        : floor * sizes.length
+    throw Error(
+      "Each basket order needs $" +
+        (floor / 100).toFixed(2) +
+        ". Allow about $" +
+        (need / 100).toFixed(2) +
+        " for this split, adjust shares or remove a trigger.",
+    )
+  }
+  const projected = split === "adjust" ? nearest(sizes, floor) : sizes
+  const adds = s.adds.map((a, i) => ({
+    ...a,
+    share: (projected[i + 1] * 100) / budget,
+  }))
+  return { ...s, adds, anchor: 0 }
+}
+export const touches = (
+  prices: number[],
+  days: number,
+  probability: number,
+) => {
+  if (
+    !Number.isInteger(days) ||
+    days < 1 ||
+    days >= prices.length ||
+    !(probability > 0 && probability <= 100)
+  ) {
+    throw Error("Check horizon and target probability.")
+  }
+  const dips = prices
+    .slice(0, -days)
+    .flatMap((start, i) => {
+      const path = prices.slice(i, i + days + 1)
+      return path.every(x => Number.isFinite(x) && x > 0)
+        ? [100 * (1 - Math.min(...path) / start)]
+        : []
+    })
+    .sort((a, b) => b - a)
+  const count = dips.length
+  const dip = dips[Math.ceil((count * probability) / 100) - 1]
+  if (!dip) {
+    throw Error(
+      "No positive dip at this target across " +
+        String(count) +
+        " complete windows.",
+    )
+  }
+  return { dip, count, hits: dips.filter(x => x >= dip).length }
+}
+type History = Map<string, Map<number, number>>
+export const history = async (names: string[]): Promise<History> => {
+  const response = await fetch("/api/candles/1d")
+  if (!response.ok) throw Error("Daily candles unavailable.")
+  const series: History = new Map(
+    names.map(n => [
+      n.replace(":", "-").toUpperCase(),
+      new Map<number, number>(),
+    ]),
+  )
+  for (const line of (await response.text()).trim().split("\n")) {
+    const row: unknown = JSON.parse(line)
+    if (
+      !row ||
+      typeof row !== "object" ||
+      !("ticker" in row) ||
+      !("timestamp" in row) ||
+      !("close" in row)
+    ) {
+      continue
+    }
+    const day = Date.parse(String(row.timestamp)) / 86400000
+    if (
+      Number.isInteger(day) &&
+      day + 1 <= Date.now() / 86400000 &&
+      Number(row.close) > 0
+    ) {
+      series.get(String(row.ticker).toUpperCase())?.set(day, Number(row.close))
+    }
+  }
+  return series
+}
+export const seriesFor = (s: Sleeve, data: History, days: number) => {
+  if (!Number.isInteger(days) || days < 2 || days > 5000) {
+    throw Error("Use 2–5000 completed days.")
+  }
+  const read = (name: string) => {
+    const values = data.get(name.replace(":", "-").toUpperCase())
+    if (!values?.size) throw Error("No daily candles for " + name)
+    return Array.from(
+      { length: days + 1 },
+      (_, i) =>
+        values.get(Math.floor(Date.now() / 86400000) - 1 - days + i) ?? NaN,
+    )
+  }
+  const prices = s.legs.map(l => read(l.ticker))
+  const ratios = Array.from({ length: days + 1 }, (_, i) =>
+    Math.exp(
+      sum(prices.map((p, j) => (Math.log(p[i]) * s.legs[j].weight) / 100)),
+    ),
+  )
+  return {
+    ratios,
+    fit: () => {
+      const returns = (p: number[]) => p.slice(1).map((x, i) => x / p[i] - 1)
+      const market = returns(read(s.benchmark)),
+        rates = returns(read("para:2Y"))
+      const rows = market
+        .map((_, i) => [
+          market[i],
+          rates[i],
+          ...prices.map(p => p[i + 1] / p[i] - 1),
+        ])
+        .filter(r => r.every(Number.isFinite))
+      if (rows.length < 4) throw Error("Insufficient matched daily returns.")
+      const center = (i: number) => {
+        const mean = sum(rows.map(r => r[i])) / rows.length
+        return rows.map(r => r[i] - mean)
+      }
+      const dot = (a: number[], b: number[]) => sum(a.map((x, i) => x * b[i]))
+      const x = center(0),
+        y = center(1),
+        xx = dot(x, x),
+        yy = dot(y, y),
+        xy = dot(x, y),
+        det = xx * yy - xy * xy
+      if (!(det > 1e-10 * xx * yy)) {
+        throw Error("Choose two independent benchmarks.")
+      }
+      return {
+        count: rows.length,
+        legs: s.legs.map((l, i) => {
+          const z = center(i + 2),
+            xz = dot(x, z),
+            yz = dot(y, z)
+          return {
+            ...l,
+            market: (xz * yy - yz * xy) / det,
+            rates: (yz * xx - xz * xy) / det,
+          }
+        }),
+      }
+    },
+  }
+}

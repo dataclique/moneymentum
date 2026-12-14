@@ -512,7 +512,7 @@ fn catalogue_from_instruments(
             expiry,
             expiry_unix: timestamp,
         };
-        instrument_by_name.insert(row.instrument_name.clone(), meta.clone());
+        instrument_by_name.insert(row.instrument_name, meta.clone());
         by_expiry.entry(timestamp).or_default().push(meta);
     }
 

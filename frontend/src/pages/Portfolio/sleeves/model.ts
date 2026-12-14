@@ -10,8 +10,19 @@ export const sleeve = S.Struct({
   name: S.String,
   allocation: number,
   benchmark: S.String,
+  lookback: S.optional(number),
+  cap: S.optional(number),
+  split: S.optional(S.Literal("fixed", "adjust")),
+  sample: S.optional(number),
   legs: S.Array(leg),
-  adds: S.Array(S.Struct({ share: number, dip: number })),
+  adds: S.Array(
+    S.Struct({
+      share: number,
+      dip: number,
+      days: S.optional(number),
+      probability: S.optional(number),
+    }),
+  ),
   anchor: number,
 })
 export const book = S.Struct({ gross: number, sleeves: S.Array(sleeve) })
@@ -51,10 +62,9 @@ export const allocations = (s: Sleeve, gross: number) => {
   if (
     !Number.isSafeInteger(budget) ||
     sizes.some(x => !Number.isSafeInteger(x) || x <= 0) ||
-    s.adds.some(a => !(a.dip > 0 && a.dip < 100)) ||
-    new Set(s.adds.map(a => a.dip)).size !== adds.length
+    portions(s).some(x => x <= 0)
   ) {
-    throw Error("Use positive sizes and distinct dips between 0% and 100%.")
+    throw Error("Allocate a positive amount to each entry.")
   }
   return sizes
 }
@@ -83,10 +93,25 @@ export const optimize = (
   const floors = minimumCents.map(min =>
     Math.ceil((Math.max(1000, min) * units) / smallest),
   )
+  const cap = ((s.cap ?? 100) * units) / 100
+  if (
+    !Number.isInteger(cap) ||
+    cap > units ||
+    cap * s.legs.length < units ||
+    floors.some(f => f > cap)
+  ) {
+    throw Error("Raise the leg cap or increase the smallest order.")
+  }
   const free = units - sum(floors)
   if (free < 0) throw Error("Smallest order cannot cover all leg minimums.")
   const base = s.legs.map(l => Math.abs(l.weight) / grossWeight(s))
-  const initial = apportion(base, free).map((x, i) => x + floors[i])
+  const initial = apportion(base, free).map((x, i) =>
+    Math.min(cap, x + floors[i]),
+  )
+  for (let remaining = units - sum(initial); remaining > 0; remaining--) {
+    const next = initial.findIndex(w => w < cap)
+    initial[next]++
+  }
   const signed = (w: number[]) => ({
     ...s,
     legs: s.legs.map((l, i) => ({
@@ -112,7 +137,7 @@ export const optimize = (
       for (const [i, size] of current.entries()) {
         if (size - step < floors[i]) continue
         for (const j of current.keys()) {
-          if (i === j) continue
+          if (i === j || current[j] + step > cap) continue
           const next = current.map(
             (v, k) => v + step * (Number(k === j) - Number(k === i)),
           )
@@ -151,53 +176,6 @@ export const weighted = (s: Sleeve, ids: ReadonlyMap<string, string>) => {
   }
   return legs
 }
-export const orders = (
-  s: Sleeve,
-  gross: number,
-  ids: ReadonlyMap<string, string>,
-) => {
-  const basket = weighted(s, ids)
-  const sizes = allocations(s, gross)
-  const size = (cents: number) => {
-    const amounts = apportion(
-      basket.map(l => l.weight),
-      cents,
-    )
-    return basket.map(({ symbol, side }, i) => {
-      if (amounts[i] < 1000) {
-        throw Error("Below $10 per leg: " + s.legs[i].ticker)
-      }
-      return {
-        symbol,
-        side,
-        mode: "USD",
-        amount: (amounts[i] / 100).toFixed(2),
-      }
-    })
-  }
-  const chase = {
-    type: "CHASE_LIMIT",
-    deadlineSec: 60,
-    onDeadline: "CANCEL",
-    legs: size(sizes[0]),
-  }
-  const adds = s.adds.map((a, i) => ({
-    type: "MARKET",
-    intent: "ADJUST",
-    condition: {
-      type: "weighted_ratio",
-      data: {
-        priceSource: "mid",
-        track: "TROUGH",
-        threshold: s.anchor * (1 - a.dip / 100),
-        basket,
-      },
-    },
-    payload: { type: "MARKET", legs: size(sizes[i + 1]) },
-  }))
-  return { chase, adds }
-}
-
 // Round once across sleeves so the order tickets respect the gross budget.
 export const budgets = (draft: Book) => {
   const shares = draft.sleeves.map(s => Math.max(0, s.allocation))

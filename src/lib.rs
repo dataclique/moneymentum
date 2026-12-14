@@ -16,6 +16,7 @@ mod portfolio;
 mod quant;
 mod readonly_portfolio;
 mod screener;
+mod sleeves;
 mod timeframe;
 mod venue;
 
@@ -1107,6 +1108,7 @@ async fn mount_derive_options_routes(
 /// Wires every moneymentum route to its handler and injects the shared state.
 fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
+        .nest("/portfolio/sleeves", sleeves::routes())
         .route("/health", get(health))
         .route("/candles/{timeframe}", get(get_candles))
         .route("/factors/{timeframe}", get(get_factors))
@@ -1302,6 +1304,52 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn sleeve_login_accepts_wallet_signature_once() {
+        use ethers_core::{
+            k256::ecdsa::SigningKey,
+            utils::{hash_message, secret_key_to_address},
+        };
+        use serde_json::{Value, json};
+        let key = SigningKey::from_slice(&[7; 32]).unwrap();
+        let address = secret_key_to_address(&key);
+        let data_dir = tempfile::tempdir().unwrap();
+        let router = test_router(data_dir.path()).await;
+        let request = |route: &str, body: Value| {
+            let mut req = post_json(&format!("/portfolio/sleeves/{route}"), &body);
+            req.headers_mut()
+                .insert(header::ORIGIN, "http://localhost:5173".parse().unwrap());
+            req
+        };
+        let challenge = request("challenge", json!({"address":address,"chain":1}));
+        let response = router.clone().oneshot(challenge).await.unwrap();
+        let result: Value = serde_json::from_str(&body_text(response).await).unwrap();
+        let message = result["message"].as_str().unwrap();
+        let (sig, id) = key
+            .sign_prehash_recoverable(hash_message(message).as_bytes())
+            .unwrap();
+        let signature = format!("0x{sig}{:02x}", 27 + id.to_byte());
+        let login = || request("login", json!({"message":message,"signature":signature}));
+        let response = router.clone().oneshot(login()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: Value = serde_json::from_str(&body_text(response).await).unwrap();
+        let mut load = request("sync", Value::Null);
+        let token = result["token"].as_str().unwrap();
+        load.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert_eq!(
+            router.clone().oneshot(load).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            router.oneshot(login()).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     fn post_empty(uri: &str) -> Request<Body> {

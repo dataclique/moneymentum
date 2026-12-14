@@ -11,7 +11,7 @@ Moneymentum makes those exposures legible and adjustable.
 ## Status
 
 - **Sleeves** under the portfolio panel menu supports local weekly drafts. See
-  [Pear basket execution](#pear-basket-execution).
+  [Portfolio sleeves](#portfolio-sleeves).
 - **App entry** at `/` redirects to `/portfolio`.
 - **Frontend rebalancer** at `/portfolio` (working, used daily): weight-based
   positions, cross-account leverage, staged trade preview, execution against
@@ -145,48 +145,44 @@ checks must skip TLS verification for self-signed certificates.
 There is no standalone destroy command. To remove or reprovision resources, edit
 `infra/main.tf`, inspect `nix run .#tfPlan`, then apply the reviewed plan.
 
-## Pear basket execution
+## Portfolio sleeves
 
-Open **+ → Sleeves** in the dashboard. Set gross USD and allocate a percentage
-to each sleeve. Enter exact Hyperliquid symbols (including HIP-3 prefixes),
-positive long and negative short percentages, and joint daily market and 2Y
-return betas. Include hedge instruments in the same sleeve. Assign one basket
-per sleeve. Copies and imported Pear templates start unallocated. Repeated
-contracts in funded sleeves block trading. Drafts stay local to the browser.
+In Portfolio select **+ Sleeve**. Set gross USD, percentage allocation and
+signed leg weights. Include hedges in the same sleeve. Use exact Hyperliquid
+tickers, including HIP-3 prefixes. Targets stay separate from holdings.
+Duplicate and imported baskets start unallocated. Repeated funded contracts
+block Pear saves.
 
-Each addition takes a percentage of sleeve gross. The initial chase gets the
-remainder. Optimization exchanges weight between pairs of instruments while
-preserving signs, 100% gross and a $10 floor in every order. The score is the
-sum of squared residual betas plus 0.01 times squared changes from normalized
-starting weights. The discrete search can reach a local minimum. Review the
-result before execution. Betas and dip percentages are user inputs.
+**Sign in with wallet** signs a five-minute, single-use challenge. **Save
+portfolio** writes a new SQLite revision. Sign in on another device to load it.
+Export local changes before reloading a conflicting version. Local drafts use
+separate browser storage per wallet. Import guest or legacy drafts explicitly.
+For HTTPS set the service environment variable `MONEYMENTUM_ORIGIN` to the exact
+public origin without a trailing slash. Loopback HTTP works in development. The
+backend applies the additive sleeve migration on startup. Previous binaries can
+ignore these tables.
 
-Pear restricts cross-origin browser requests. Build the standalone Chromium
-extension with the repository Nix shell active, from frontend:
+**Optimize** estimates market and para:2Y betas jointly using matched completed
+daily simple returns with an intercept. Rates exposure is to the contract
+return. Preview searches whole percentage weights by pair exchanges, preserving
+sides and reducing squared residual betas plus 0.01 times squared weight drift.
+This is a local search. Apply commits the preview to the browser draft.
 
-```sh
-bunx vite build --config pear/vite.config.mjs
-```
+Each basket addition has a share, horizon and target touch frequency. The chase
+gets the remainder. For each complete rolling window the estimator measures the
+largest decline from its starting signed geometric basket ratio across daily
+closes. The selected dip was reached in at least the target fraction of windows.
+The preview applies it to current mids. Overlapping windows are dependent. Daily
+touches cannot establish intraday fills.
 
-Load frontend/dist/pear as an unpacked extension. Rebuild after a dashboard
-build clears dist. Open the toolbar action. Use the editor directly or export a
-dashboard draft and import its JSON file. These browser origins have separate
-storage. The extension requests access only to the Pear gateway. Its API key
-stays in page memory and is sent directly to Pear. Use a read key for imports. A
-write key grants live trading access. Disconnect after use.
+Sizing checks every entry against the larger of $10 and the instrument minimum,
+with 1% short slippage, quantity step rounding and the reported buffer. The
+optional split adjustment minimizes squared dollar changes subject to those
+floors. Recheck the live minimum in Pear as prices move.
 
-Select a Hyperliquid trade account. Save creates a new named template. Refitting
-with Pear minimums includes reported USD buffers and a 1% sell slippage
-estimate. Actual venue checks can differ. Confirm leverage, margin and open
-orders on Pear. Review chase submits a single post-only basket on confirmation
-and cancels any remainder after 60 seconds. Cancellation can leave partial
-exposure. Verify fills and set the weighted mid from Pear. Review each addition
-separately. The trigger adds by market order strictly below anchor × (1 − dip
-/ 100) after a fully completed chase. Both additions use the same anchor. Cancel
-unused orders on Pear at the weekly review.
-
-Local attempt records prevent automatic resubmission in the same browser
-profile. After an ambiguous response reconcile on Pear before clearing a record.
-Clearing does not cancel anything. Other profiles and devices do not share this
-guard. See the
-[Pear API](https://docs.pear.garden/api-integration/api-specification).
+**Connect Pear** requests OAuth consent with PKCE. Select a Hyperliquid account
+and confirm **Save to Pear** to create a template. The write grant also permits
+trading at Pear. Moneymentum exposes only account discovery, instrument metadata
+and saved baskets through fixed routes. The backend relays short-lived OAuth
+credentials without persisting them. Wallet keys remain in the wallet. Entry
+plans stay in Moneymentum. No orders are placed.

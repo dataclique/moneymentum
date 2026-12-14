@@ -1,8 +1,0 @@
-{
-  "manifest_version": 3,
-  "name": "Moneymentum · Pear",
-  "version": "1.0.0",
-  "host_permissions": ["https://pro-gateway.pearprotocol.io/*"],
-  "action": { "default_title": "Open Moneymentum sleeves" },
-  "background": { "service_worker": "open.js" }
-}

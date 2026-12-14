@@ -63,7 +63,6 @@ import {
   readDeriveGreeksVisible,
   writeDeriveGreeksVisible,
 } from "@/components/derive-options/deriveChromeStorage"
-import { SleevePanel } from "./sleeves/SleevePanel"
 import { QuantPanel } from "./components/QuantPanel"
 import { RiskPanel } from "./components/RiskPanel"
 import {
@@ -113,9 +112,8 @@ type PortfolioPanelId =
   | "factors"
   | "risk"
   | "quant"
-  | "sleeves"
 
-type ClosablePanelId = "performance" | "factors" | "risk" | "quant" | "sleeves"
+type ClosablePanelId = "performance" | "factors" | "risk" | "quant"
 
 type PanelCatalogEntry =
   | {
@@ -168,13 +166,6 @@ const panelCatalog: PanelCatalogEntry[] = [
     component: "staged",
     tabComponent: "stagedTab",
     closable: false,
-  },
-  {
-    id: "sleeves",
-    title: "SLEEVES",
-    component: "sleeves",
-    tabComponent: "closableTab",
-    closable: true,
   },
   {
     id: "quant",
@@ -918,13 +909,6 @@ const PortfolioPage = () => {
         </div>
       </KeyboardAwareDockviewProviders>
     ),
-    sleeves: () => (
-      <KeyboardAwareDockviewProviders>
-        <div class="portfolio-dockview-panel-body">
-          <SleevePanel />
-        </div>
-      </KeyboardAwareDockviewProviders>
-    ),
     quant: () => (
       <KeyboardAwareDockviewProviders>
         <div class="portfolio-dockview-panel-body">
@@ -1170,8 +1154,7 @@ const PortfolioPage = () => {
   })
 
   const keyboardActions = (): PortfolioKeyboardActions => ({
-    isQuantActive: () =>
-      ["quant", "sleeves"].includes(dockviewApi()?.activePanel?.id ?? ""),
+    isQuantActive: () => dockviewApi()?.activePanel?.id === "quant",
     activatePanel: (panelId: KeyboardPanelId) => {
       dockviewApi()?.getPanel(panelId)?.api.setActive()
     },

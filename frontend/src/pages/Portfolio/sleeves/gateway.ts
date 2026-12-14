@@ -1,5 +1,5 @@
 import * as S from "effect/Schema"
-import { orders, weighted, type Sleeve } from "./model"
+import { weighted, type Sleeve } from "./model"
 
 const instrument = S.Struct({
   type: S.String,
@@ -21,68 +21,63 @@ const saved = S.Struct({
     }),
   ),
 })
-const execution = S.Struct({
-  execution: S.Struct({
-    id: S.String,
-    status: S.String,
-    fulfillment: S.optional(S.String),
-    position: S.optional(S.Struct({ id: S.String })),
-  }),
-})
 const accounts = S.Struct({
   accounts: S.Array(
     S.Struct({ id: S.String, connector: S.String, alias: S.String }),
   ),
 })
 export type Catalog = ReadonlyArray<typeof instrument.Type>
-export const gateway = (key: string, account?: string) => {
-  const request = async (path: string, body?: unknown): Promise<unknown> => {
-    const response = await fetch("https://pro-gateway.pearprotocol.io" + path, {
-      method: body ? "POST" : "GET",
-      redirect: "error",
-      cache: "no-store",
-      credentials: "omit",
-      headers: {
-        "x-api-key": key,
-        ...(account ? { "x-trade-account-id": account } : {}),
-        ...(body ? { "Content-Type": "application/json" } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(15000),
-    })
-    if (!response.ok) throw Error("Pear HTTP " + String(response.status))
-    return response.json()
+export const post = async (
+  path: string,
+  body: unknown,
+  token?: string,
+): Promise<unknown> => {
+  const response = await fetch("/api/portfolio/sleeves/" + path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: "Bearer " + token } : {}),
+    },
+    body: JSON.stringify(body),
+    redirect: "error",
+    cache: "no-store",
+    signal: AbortSignal.timeout(20000),
+  })
+  if (response.status === 409) {
+    throw Error("A newer draft exists. Export your changes before reloading.")
   }
+  if (!response.ok) {
+    throw Error(
+      "Request failed (" +
+        String(response.status) +
+        "). Check wallet and Pear authorization.",
+    )
+  }
+  return response.json()
+}
+export const gateway = (token: string, access = "", account = "") => {
+  const request = (action: string, fields: Record<string, unknown> = {}) =>
+    post("pear", { action, ...fields }, token)
   return {
-    accounts: async () =>
-      S.decodeUnknownSync(accounts)(
-        await request("/trade-accounts"),
-      ).accounts.filter(a => a.connector === "hyperliquid"),
     catalog: async () =>
       S.decodeUnknownSync(S.Struct({ instruments: S.Array(instrument) }))(
-        await request("/instruments?connector=hyperliquid"),
+        await request("catalog"),
       ).instruments.filter(i => i.type === "hip3" || i.type === "perp"),
+    accounts: async () =>
+      S.decodeUnknownSync(accounts)(
+        await request("accounts", { access }),
+      ).accounts.filter(a => a.connector === "hyperliquid"),
     list: async () =>
       S.decodeUnknownSync(S.Struct({ baskets: S.Array(saved) }))(
-        await request("/baskets/saved"),
+        await request("list", { access, account }),
       ).baskets,
-    save: async (body: unknown) =>
+    save: async (basket: unknown) =>
       S.decodeUnknownSync(S.Struct({ basket: saved }))(
-        await request("/baskets/saved", body),
+        await request("save", { access, account, basket }),
       ).basket.name,
-    chase: async (body: unknown) =>
-      S.decodeUnknownSync(execution)(await request("/trade/open", body))
-        .execution,
-    status: async (id: string) =>
-      S.decodeUnknownSync(execution)(
-        await request("/executions/" + encodeURIComponent(id)),
-      ).execution,
-    trigger: async (body: unknown) =>
-      S.decodeUnknownSync(
-        S.Struct({ trigger: S.Struct({ id: S.String, status: S.String }) }),
-      )(await request("/triggers/open", body)).trigger,
   }
 }
+
 export const fromSaved = (
   entry: typeof saved.Type,
   catalog: Catalog,
@@ -97,7 +92,7 @@ export const fromSaved = (
     if (!ticker) throw Error("Unknown Pear instrument " + l.symbol)
     return {
       ticker,
-      weight: l.weight * (l.side === "BUY" ? 100 : -100),
+      weight: Number((l.weight * (l.side === "BUY" ? 100 : -100)).toFixed(10)),
       market: null,
       rates: null,
     }
@@ -109,47 +104,55 @@ export const tradable = (catalog: Catalog) =>
       .filter(x => x.tradeability.status === "tradable")
       .map(x => [x.base, x.id]),
   )
+const whole = (s: Sleeve, c: Catalog) => {
+  if (s.legs.some(l => !Number.isInteger(l.weight))) {
+    throw Error("Use whole percentages before saving.")
+  }
+  return weighted(s, tradable(c))
+}
 export const snapshot = (s: Sleeve, catalog: Catalog) => ({
   name: s.name,
-  legs: weighted(s, tradable(catalog)),
+  legs: whole(s, catalog),
 })
-export const readyPosition = (x: typeof execution.Type.execution) => {
-  if (x.status !== "COMPLETED" || x.fulfillment !== "COMPLETE" || !x.position) {
-    throw Error(
-      "Chase " +
-        x.status +
-        " / " +
-        (x.fulfillment ?? "pending") +
-        ". Check fills on Pear.",
-    )
-  }
-  return x.position.id
-}
-export const minimums = (s: Sleeve, catalog: Catalog) =>
+export const minimums = (
+  s: Sleeve,
+  catalog: Catalog,
+  mids: Record<string, string>,
+) =>
   s.legs.map(l => {
     const item = catalog.find(
       i => i.base === l.ticker && i.tradeability.status === "tradable",
     )
-    if (typeof item?.precision.notional.min !== "number") {
-      throw Error("Check instrument: " + l.ticker)
+    const price = Number(mids[l.ticker])
+    if (!item || !Number.isFinite(price) || price <= 0) {
+      throw Error("Missing tradable contract or mid for " + l.ticker)
     }
     const { min, minBuffer } = item.precision.notional
-    return Math.ceil(100 * (min / (l.weight < 0 ? 0.99 : 1) + minBuffer))
+    const step = price * item.precision.quantity.step
+    if (min === null || !(step > 0) || minBuffer < 0) {
+      throw Error("Missing size rules for " + l.ticker)
+    }
+    const required = Math.max(10, min) / (l.weight < 0 ? 0.99 : 1)
+    return Math.ceil((Math.ceil(required / step) * step + minBuffer) * 100)
   })
-export const planFor = (s: Sleeve, gross: number, catalog: Catalog) => {
-  const plan = orders(s, gross, tradable(catalog))
-  const floors = minimums(s, catalog)
-  for (const order of [plan.chase, ...plan.adds.map(a => a.payload)]) {
-    order.legs.forEach((l, i) => {
-      if (Math.round(Number(l.amount) * 100) < floors[i]) {
-        throw Error(
-          s.legs[i].ticker +
-            " needs $" +
-            (floors[i] / 100).toFixed(2) +
-            " per order. Refit or consolidate additions.",
-        )
-      }
-    })
-  }
-  return plan
+export const quotes = async (s: Sleeve) => {
+  const dexes = [
+    ...new Set(
+      s.legs.map(l => (l.ticker.includes(":") ? l.ticker.split(":")[0] : "")),
+    ),
+  ]
+  const data = await Promise.all(
+    dexes.map(async dex => {
+      const response = await fetch("/hl/info", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "allMids", dex }),
+      })
+      if (!response.ok) throw Error("Market mids unavailable.")
+      return S.decodeUnknownSync(S.Record({ key: S.String, value: S.String }))(
+        await response.json(),
+      )
+    }),
+  )
+  return data.reduce<Record<string, string>>((all, x) => ({ ...all, ...x }), {})
 }

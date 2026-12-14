@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Slider } from "@/components/ui/slider"
 import type { OrderSide } from "@/hooks/useTrading"
+import { SleevePanel } from "../../sleeves/SleevePanel"
 import { useWallet } from "@/hooks/useWallet"
 import { tryUsePortfolioShell } from "../../portfolioShellContext"
 import { useFactorScores } from "../../hooks/useFactorScores"
@@ -82,7 +83,7 @@ interface PositionsPanelProps {
 }
 
 export const PositionsPanel = (props: PositionsPanelProps): JSX.Element => {
-  const { isConnected } = useWallet()
+  const { isConnected, mainAddress } = useWallet()
   const shell = tryUsePortfolioShell()
   const focusVenue = (
     request: Parameters<NonNullable<typeof shell>["focusVenue"]>[0],
@@ -219,6 +220,9 @@ export const PositionsPanel = (props: PositionsPanelProps): JSX.Element => {
       tabIndex={0}
       data-portfolio-panel="portfolio"
     >
+      <Show when={mainAddress()?.toLowerCase() ?? "guest"} keyed>
+        {wallet => <SleevePanel wallet={wallet} />}
+      </Show>
       <div class="flex min-h-0 flex-1 flex-col">
         <Show
           when={!props.isLoading}

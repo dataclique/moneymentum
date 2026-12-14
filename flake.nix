@@ -72,8 +72,6 @@
           bun2nix = bun2nix.packages.${system}.default;
         };
 
-        deploymentTools = import ./deployment-tools.nix { inherit pkgs; };
-
         cargoClippyHook = pkgs.writeShellScript "moneymentum-cargo-clippy" ''
           set -euo pipefail
           export RUSTFLAGS="-D warnings"
@@ -265,7 +263,22 @@
         packages = {
           deploy-rs = deploy-rs.packages.${system}.deploy-rs;
           inherit gitbutler-cli;
-          inherit (deploymentTools) rekey;
+
+          rekey = pkgs.writeShellApplication {
+            name = "rekey";
+            runtimeInputs = [
+              pkgs.rage
+              pkgs.ragenix
+            ];
+            text = ''
+              identity=~/.ssh/id_ed25519
+              if [ "''${1:-}" = "-i" ]; then
+                identity="$2"
+                shift 2
+              fi
+              ragenix --rules ./config/secrets.nix -i "$identity" -r
+            '';
+          };
 
           default = rustPkgs.package;
           application =

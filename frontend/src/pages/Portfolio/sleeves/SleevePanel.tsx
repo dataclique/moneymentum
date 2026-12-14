@@ -1,3 +1,4 @@
+import type { createWalletLink } from "./walletLink"
 import { LeverageControl } from "../components/PositionsPanel/LeverageControl"
 import { SleevePositions, type SleeveResearch } from "./SleevePositions"
 import type { PositionsTableMeta } from "../components/PositionsPanel/positions-data-table"
@@ -14,12 +15,14 @@ import {
 } from "@/components/ui/dropdown-menu"
 import {
   session as sessionSchema,
+  authorize,
   signIn,
   sync,
   callback,
   type Session,
 } from "./auth"
 import {
+  PearExpired,
   ServiceUnavailable,
   SessionExpired,
   gateway,
@@ -61,7 +64,7 @@ import {
   type Sleeve,
   type Leg,
 } from "./model"
-import { Pear } from "./Pear"
+import { Pear, LiveTrading } from "./Pear"
 import "./sleeves.css"
 
 const empty: Book = { gross: 0, sleeves: [] }
@@ -80,6 +83,7 @@ const newSleeve = (allocation: number): Sleeve => ({
 })
 export const SleevePanel = (props: {
   research?: SleeveResearch
+  walletLink?: ReturnType<typeof createWalletLink>
   wallet?: string
   equity?: readonly [number, string] | null
 
@@ -104,7 +108,22 @@ export const SleevePanel = (props: {
   const { ask, Confirmation } = createConfirmation()
   const [deleted, remember] = createSignal<{ sleeve: Sleeve; index: number }>()
   const [draft, setDraft] = createSignal(load())
-  const [selected, select] = createSignal(0)
+  const layoutKey = key + ".fold"
+  const restored = () => {
+    try {
+      const index = Number(localStorage.getItem(layoutKey) ?? 0)
+      return Number.isInteger(index) &&
+        index >= -1 &&
+        index < draft().sleeves.length
+        ? index
+        : 0
+    } catch {
+      return 0
+    }
+  }
+  const initial = untrack(restored)
+  const [selected, select] = createSignal(Math.max(0, initial))
+  let submit: ((s: Sleeve, budget: number) => Promise<void>) | undefined
   const save = (next: Book) => {
     try {
       localStorage.setItem(key, JSON.stringify(S.decodeUnknownSync(book)(next)))
@@ -240,11 +259,15 @@ export const SleevePanel = (props: {
       void refetch()
     } else enableSearch(true)
   }
+  const [accounts, setAccounts] = createSignal<
+    Awaited<ReturnType<ReturnType<typeof gateway>["accounts"]>>
+  >([])
+  const [phase, setPhase] = createSignal("")
   const [access, setAccess] = createSignal("")
   const [account, choose] = createSignal("")
   const [busy, setBusy] = createSignal(false)
   const [revision, setRevision] = createSignal<number>()
-  const [expanded, expand] = createSignal(true)
+  const [expanded, expand] = createSignal(initial !== -1)
   const [rates] = createResource(
     () => {
       if (!props.research?.columns.includes("rate") || !expanded()) return false
@@ -264,13 +287,20 @@ export const SleevePanel = (props: {
     return { ...base, funding: { ...base.funding, ...rates() } }
   })
   const [settings, configure] = createSignal(false)
+  const [pearPreview, setPearPreview] = createSignal<Sleeve>()
+  const [receipt, setReceipt] = createSignal<{ sleeve: Sleeve; text: string }>()
   const [preview, propose] = createSignal<Sleeve>()
   const split = (): Split => current().split ?? "fixed"
   const setSplit = (split: Split) => {
     change({ split })
   }
   const [details, describe] = createSignal<string[]>([])
-  const run = async (job: () => Promise<void>) => {
+  const run = async (
+    job: () => Promise<void>,
+    onError = (text: string) => {
+      notify(text)
+    },
+  ) => {
     if (busy()) return
     setBusy(true)
     notify("")
@@ -278,18 +308,25 @@ export const SleevePanel = (props: {
       await job()
     } catch (e) {
       if (e instanceof SessionExpired) logout()
-      notify(problem(e))
+      if (e instanceof PearExpired) disconnectPear()
+      onError(problem(e))
     } finally {
+      setPhase("")
       setBusy(false)
     }
   }
   const sessionKey = "moneymentum.session." + wallet
+  const disconnectPear = () => {
+    setReceipt(undefined)
+    choose("")
+    setAccess("")
+    setAccounts([])
+  }
   const logout = () => {
     sessionStorage.removeItem(sessionKey)
     setUser(undefined)
     setRevision(undefined)
-    choose("")
-    setAccess("")
+    disconnectPear()
   }
   const [restoring, setRestoring] = createSignal(false)
   let disposed = false
@@ -303,8 +340,6 @@ export const SleevePanel = (props: {
     if (session.wallet.toLowerCase() !== wallet) {
       throw Error("Reconnect the portfolio wallet and sign in again.")
     }
-    choose("")
-    setAccess("")
     setRevision(undefined)
     const before = draft()
     const remote = await sync(session)
@@ -350,11 +385,22 @@ export const SleevePanel = (props: {
     return session
   }
   const finishPear = async () => {
+    setPhase("Connecting Pear…")
     const result = await callback()
     if (result) {
       await login(result.user)
+      if (disposed) return
+      const available = await gateway(
+        result.user.token,
+        result.access,
+      ).accounts()
+      if (!available.length) {
+        throw Error("No Hyperliquid account found in Pear.")
+      }
+      setAccounts(available)
       setAccess(result.access)
-      setActions(true)
+      if (available.length === 1) choose(available[0].id)
+      else setActions(true)
     }
   }
   onMount(() => {
@@ -412,7 +458,40 @@ export const SleevePanel = (props: {
       notify("Could not read that browser draft.")
     }
   }
-  const authenticate = async () => login(await signIn())
+  const connected = () => props.walletLink?.address() === wallet
+  const authenticate = async () => {
+    if (!user() && !connected()) {
+      if (!props.walletLink) throw Error("Wallet connection is not configured.")
+      await props.walletLink.connect()
+      return
+    }
+    if (!user()) {
+      setPhase("Sign in with wallet…")
+      const session = await signIn(wallet)
+      if (disposed || !connected()) return
+      await login(session)
+    }
+    if (disposed) return
+    setPhase("Connecting Pear…")
+    await authorize(requireUser())
+  }
+  createEffect(() => {
+    const link = props.walletLink
+    if (link?.waiting() && connected() && !busy() && !restoring()) {
+      link.cancel()
+      if (!access()) void run(authenticate)
+    }
+  })
+  const connectionLabel = () => {
+    if (phase()) return phase()
+    if (restoring()) return "Connecting…"
+    if (props.walletLink?.waiting()) return "Connecting wallet…"
+    if (account()) return "Pear · …" + account().slice(-6)
+    if (access()) return "Choose Pear account"
+    if (user()) return "Connect Pear"
+    return connected() ? "Sign & connect Pear" : "Connect wallet"
+  }
+  const reloadDraft = async () => login(requireUser())
   const cloud = async () => {
     const version = revision()
     if (version === undefined) {
@@ -423,7 +502,7 @@ export const SleevePanel = (props: {
       book: draft(),
     })
     setRevision(result.revision)
-    notify("Portfolio saved · revision " + String(result.revision))
+    notify("Draft synced to Moneymentum · revision " + String(result.revision))
   }
   const inspect = async (s: Sleeve) => {
     const [catalog, mids] = await Promise.all([
@@ -450,36 +529,68 @@ export const SleevePanel = (props: {
       })
     }
   }
+  const pearStatus = (text: string) => setReceipt({ sleeve: current(), text })
+  const reportSaveError = (text: string) =>
+    pearStatus("Save unconfirmed · " + text)
   const savePear = async () => {
-    const s = current()
-    if (invalid() || !account()) {
-      throw Error("Check allocation, overlapping contracts and Pear account.")
-    }
-    const { catalog, minima } = await inspect(s)
-    if (s.legs.some(l => !Number.isInteger(l.weight))) {
-      const rounded = plan(measured(), total(), minima, split())
-      snapshot(rounded, catalog)
-      propose({ ...rounded, anchor: 0 })
-      describe(["Apply whole percentages before saving to Pear."])
+    if (!account()) {
+      if (access()) {
+        setActions(true)
+        document
+          .querySelector<HTMLSelectElement>('[aria-label="Pear account"]')
+          ?.focus()
+      } else await authenticate()
       return
     }
-    const basket = snapshot(s, catalog)
-    check(s, minima)
-    if (
-      await ask(
-        "Save " +
-          s.name +
-          " to Pear account …" +
-          account().slice(-6) +
-          "? No orders will be placed.",
-        "Save to Pear",
-      )
-    ) {
-      const name = await gateway(requireUser().token, access(), account()).save(
-        basket,
-      )
-      notify("Saved " + name + " to Pear.")
+    const original = current()
+    const target = preview() ?? original
+    const destination = account()
+    const stale = () =>
+      disposed || original !== current() || destination !== account()
+    const label = "Pear account …" + destination.slice(-6)
+    if (invalid()) throw Error("Check allocations and overlapping contracts.")
+    pearStatus("Checking entry sizes…")
+    const { catalog, minima } = await inspect(target)
+    if (stale()) return
+    if (target.legs.some(l => !Number.isInteger(l.weight))) {
+      const rounded = {
+        ...plan(measured(), total(), minima, split()),
+        anchor: 0,
+      }
+      snapshot(rounded, catalog)
+      setPearPreview(rounded)
+      propose(rounded)
+      describe([])
+      pearStatus("Review whole percentages before saving.")
+      return
     }
+    const basket = snapshot(target, catalog)
+    check(target, minima)
+    setReceipt(undefined)
+    const applying = target !== original
+    if (
+      !(await ask(
+        (applying ? "Apply the proposed weights and save " : "Save ") +
+          target.name +
+          " to " +
+          label +
+          "? No orders will be placed.",
+        applying ? "Apply and save to Pear" : "Save to Pear",
+      ))
+    ) {
+      return
+    }
+    if (stale()) return
+    pearStatus("Saving and verifying on Pear…")
+    const name = await gateway(requireUser().token, access(), destination).save(
+      basket,
+    )
+    if (stale()) return
+    if (applying) {
+      change(target)
+      configure(false)
+    }
+    pearStatus(name + " verified in " + label + " · Saved Baskets")
   }
   const [data, { refetch: reload }] = createResource<
     Awaited<ReturnType<typeof historyData>>,
@@ -769,23 +880,20 @@ export const SleevePanel = (props: {
             >
               + Sleeve
             </button>
-            <Show
-              when={user()}
-              fallback={
-                <button
-                  class="quiet"
-                  disabled={restoring()}
-                  title="Sign in with wallet"
-                  onClick={() => void run(authenticate)}
-                >
-                  {restoring() ? "Connecting…" : "Sign in"}
-                </button>
+            <button
+              class="quiet"
+              disabled={restoring() || props.walletLink?.waiting()}
+              title={
+                account()
+                  ? "Pear account settings"
+                  : "Connect wallet, sign in and authorize Pear. Pear write access includes trading. Trades require review."
+              }
+              onClick={() =>
+                access() ? setActions(!actions()) : void run(authenticate)
               }
             >
-              <button class="quiet" onClick={() => void run(cloud)}>
-                Save
-              </button>
-            </Show>
+              {connectionLabel()}
+            </button>
             <button
               class="more"
               aria-label="Portfolio actions"
@@ -828,27 +936,54 @@ export const SleevePanel = (props: {
                   />
                 </label>
                 <Show when={user()}>
-                  <button onClick={() => void run(authenticate)}>
-                    Reload saved
+                  <button
+                    disabled={revision() === undefined}
+                    onClick={() => void run(cloud)}
+                  >
+                    Sync draft to Moneymentum
+                  </button>
+                  <button onClick={() => void run(reloadDraft)}>
+                    Load Moneymentum draft
                   </button>
                 </Show>
               </div>
             </Show>
-            <Show when={user()} keyed>
+            <Show when={!!access() && user()} keyed>
               {session => (
                 <>
                   <Pear
                     user={session}
+                    accounts={accounts()}
+                    account={account()}
                     access={access()}
                     append={append}
                     run={job => void run(job)}
                     busy={busy()}
-                    onAccount={choose}
+                    onAccount={id => {
+                      setReceipt(undefined)
+                      choose(id)
+                    }}
                   />
                 </>
               )}
             </Show>
           </div>
+          <Show when={account()} keyed>
+            {id => (
+              <LiveTrading
+                account={id}
+                access={access()}
+                token={requireUser().token}
+                run={job => void run(job)}
+                ask={ask}
+                register={fn => {
+                  submit = fn
+                }}
+                current={current}
+                budget={total}
+              />
+            )}
+          </Show>
           <Show when={invalid()}>
             <p role="alert">
               Check allocations or repeated contracts {conflicts().join(", ")}
@@ -899,6 +1034,14 @@ export const SleevePanel = (props: {
                     onClick={() => {
                       expand(selected() !== i || !expanded())
                       select(i)
+                      try {
+                        localStorage.setItem(
+                          layoutKey,
+                          String(expanded() ? i : -1),
+                        )
+                      } catch {
+                        notify("Could not remember layout.")
+                      }
                       propose(undefined)
                       configure(false)
                     }}
@@ -1037,6 +1180,7 @@ export const SleevePanel = (props: {
                           <button
                             onClick={() => {
                               propose(undefined)
+                              setReceipt(undefined)
                               configure(false)
                             }}
                           >
@@ -1128,19 +1272,40 @@ export const SleevePanel = (props: {
                         Optimize
                       </button>
                       <button
-                        hidden={!account() || !!preview()}
-                        disabled={!account()}
-                        onClick={() => {
-                          select(i)
-                          expand(true)
-                          propose(undefined)
-                          void run(savePear)
-                        }}
+                        disabled={
+                          restoring() ||
+                          (props.walletLink?.waiting() ?? false) ||
+                          (!!preview() && preview() !== pearPreview())
+                        }
+                        onClick={() => void run(savePear, reportSaveError)}
                       >
-                        Save to Pear
+                        {!account()
+                          ? access()
+                            ? "Choose account to save"
+                            : "Connect to save to Pear"
+                          : preview() && preview() === pearPreview()
+                            ? "Apply and save to Pear"
+                            : "Save to Pear"}
                       </button>
+                      <Show when={account()}>
+                        <button
+                          disabled={!!preview() || !total()}
+                          onClick={() =>
+                            void run(async () => {
+                              if (submit) {
+                                await submit(untrack(current), untrack(total))
+                              }
+                            })
+                          }
+                        >
+                          Review chase
+                        </button>
+                      </Show>
                     </Show>
                   </div>
+                  <Show when={receipt()?.sleeve === s()}>
+                    <small role="status">{receipt()?.text}</small>
+                  </Show>
                   <Show when={s().legs.length}>
                     <Show when={settings()}>
                       <div class="strip tuning">

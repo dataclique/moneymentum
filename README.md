@@ -187,9 +187,22 @@ with 1% short slippage, quantity step rounding and the reported buffer. The
 optional split adjustment minimizes squared dollar changes subject to those
 floors. Recheck the live minimum in Pear as prices move.
 
-**Connect Pear** requests OAuth consent with PKCE. Select a Hyperliquid account
-and confirm **Save to Pear** to create a template. The write grant also permits
-trading at Pear. Moneymentum exposes only account discovery, instrument metadata
-and saved baskets through fixed routes. The backend relays short-lived OAuth
-credentials without persisting them. Wallet keys remain in the wallet. Entry
-plans stay in Moneymentum. No orders are placed.
+Pear authorization uses OAuth with PKCE. A single Hyperliquid account is
+selected automatically. Choose one if several are linked. Confirm **Save to
+Pear** on each sleeve to create its own basket. The write grant also permits
+trading at Pear. The backend relays short-lived OAuth credentials without
+persisting them. Wallet keys remain in the wallet.
+
+**Open positions** shows each Pear basket separately. Enter a signed percentage
+to scale all remaining quantities together or close the whole position. Draft
+edits cannot replace live components. **Review chase** opens just the initial
+entry of a new sleeve. Trigger orders remain separate in Pear. Review the
+account, amounts and deadline action before confirming. Global settings beside
+the theme control apply to future chases. The default cancels unfilled amounts
+after 60 seconds, which can leave uneven fills.
+
+Keep the page open for execution tracking. Returning to the same account resumes
+tracking from this browser. After a complete open or scale, Moneymentum requests
+initial-weight auto-rebalance and checks Pear's response. The estimated minimum
+drift is the largest buffered leg minimum divided by current gross, rounded up
+to a basis point. Check partial fills and unconfirmed automation in Pear.

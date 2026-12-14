@@ -67,6 +67,8 @@ combinations by their effect on the whole portfolio, including cost and
 constraints. Contract browsing supports that decision; it is not the product's
 organizing workflow.
 
+- [x] Scale and close open Pear baskets from Portfolio --
+      [#555](https://github.com/dataclique/moneymentum/issues/555).
 - [x] Construct sleeves and send weighted baskets to Pear --
       [#552](https://github.com/dataclique/moneymentum/issues/552) /
       [PR #553](https://github.com/dataclique/moneymentum/pull/553).

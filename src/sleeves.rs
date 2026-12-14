@@ -220,24 +220,277 @@ enum Pear {
         account: String,
         basket: Value,
     },
+    Positions {
+        access: String,
+        account: Uuid,
+        cursor: Option<String>,
+    },
+    Execution {
+        access: String,
+        account: Uuid,
+        id: Uuid,
+    },
+    Chase {
+        access: String,
+        account: Uuid,
+        position: Option<Uuid>,
+        order: Chase,
+    },
+    Detail {
+        access: String,
+        account: Uuid,
+        id: Uuid,
+    },
+    Automate {
+        access: String,
+        account: Uuid,
+        position: Uuid,
+        config: Option<Uuid>,
+        drift: String,
+    },
     Catalog,
 }
 
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Chase {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    legs: Vec<ChaseLeg>,
+    deadline_sec: u16,
+    on_deadline: String,
+    reprice_threshold_bps: u8,
+    reprice_cooldown_sec: u8,
+}
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ChaseLeg {
+    symbol: String,
+    side: String,
+    mode: String,
+    amount: String,
+}
+impl Chase {
+    fn valid(&self, adjust: bool) -> bool {
+        let mut symbols = std::collections::HashSet::new();
+        self.kind == "CHASE_LIMIT"
+            && (10..=3600).contains(&self.deadline_sec)
+            && matches!(self.on_deadline.as_str(), "CANCEL" | "CROSS")
+            && (1..=100).contains(&self.reprice_threshold_bps)
+            && (2..=60).contains(&self.reprice_cooldown_sec)
+            && self.legs.len() <= 20
+            && (adjust || !self.legs.is_empty())
+            && self.legs.iter().all(|leg| {
+                leg.mode == if adjust { "QUANTITY" } else { "USD" }
+                    && matches!(leg.side.as_str(), "BUY" | "SELL")
+                    && (1..=64).contains(&leg.symbol.len())
+                    && !leg.symbol.contains(char::is_whitespace)
+                    && symbols.insert(&leg.symbol)
+                    && leg
+                        .amount
+                        .parse::<rust_decimal::Decimal>()
+                        .is_ok_and(|amount| {
+                            if adjust {
+                                amount > rust_decimal::Decimal::ZERO
+                            } else {
+                                amount >= rust_decimal::Decimal::TEN && amount.scale() <= 2
+                            }
+                        })
+            })
+    }
+}
+
+#[cfg(test)]
+mod chase_tests {
+    #[test]
+    fn existing_baskets_allow_only_proportional_changes_or_close() {
+        let mut order: super::Chase = serde_json::from_value(serde_json::json!({
+            "type":"CHASE_LIMIT","deadlineSec":60,"onDeadline":"CANCEL",
+            "repriceThresholdBps":2,"repriceCooldownSec":2,
+            "legs":[{"symbol":"BTC","mode":"QUANTITY","side":"SELL","amount":"0.5"},
+            {"symbol":"ETH","mode":"QUANTITY","side":"BUY","amount":"2"}]
+        }))
+        .unwrap();
+        let detail = serde_json::json!({"status":"OPEN","position":{"origin":"PEAR","exposure":{"BTC":"+1","ETH":"-4"}}});
+        assert!(order.valid(true) && order.matches_position(&detail));
+        order.legs[1].amount = "3".into();
+        assert!(!order.matches_position(&detail));
+        order.legs.pop();
+        assert!(!order.matches_position(&detail));
+        order.legs.clear();
+        assert!(order.valid(true) && order.matches_position(&detail));
+        assert!(!order.valid(false));
+    }
+
+    #[test]
+    fn chase_limits_are_checked_before_forwarding() {
+        let mut order: super::Chase = serde_json::from_value(serde_json::json!({
+            "type":"CHASE_LIMIT","deadlineSec":60,"onDeadline":"CANCEL",
+            "repriceThresholdBps":2,"repriceCooldownSec":2,
+            "legs":[{"symbol":"BTC","mode":"USD","side":"BUY","amount":"10.00"}]
+        }))
+        .unwrap();
+        assert!(order.valid(false));
+        order.legs[0].amount = "9.99".into();
+        assert!(!order.valid(false));
+        order.legs[0].amount = "15".into();
+        order.deadline_sec = 1;
+        assert!(!order.valid(false));
+    }
+}
 const PEAR: &str = "https://pro-gateway.pearprotocol.io";
-async fn pear(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(action): Json<Pear>,
-) -> Reply {
-    owner(&state.database_pool, &headers).await?;
-    let callback = format!("{}/portfolio", origin(&headers)?);
-    let client = Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(Policy::none())
-        .build()
-        .map_err(|_| INTERNAL)?;
+
+impl Chase {
+    fn path(&self, position: Option<Uuid>) -> String {
+        match position {
+            None => "open".into(),
+            Some(id) if self.legs.is_empty() => format!("{id}/close"),
+            Some(id) => format!("{id}/adjust"),
+        }
+    }
+    fn matches_position(&self, detail: &Value) -> bool {
+        let p = &detail["position"];
+        if detail["status"] != "OPEN" || p["origin"] != "PEAR" || !p["activeExecution"].is_null() {
+            return false;
+        }
+        if self.legs.is_empty() {
+            return true;
+        }
+        let Some(exposure) = p["exposure"].as_object() else {
+            return false;
+        };
+        if exposure.len() != self.legs.len() {
+            return false;
+        }
+        let mut ratio = None::<f64>;
+        self.legs.iter().all(|l| {
+            let Some(q) = exposure
+                .get(&l.symbol)
+                .and_then(Value::as_str)
+                .and_then(|v| v.parse::<f64>().ok())
+            else {
+                return false;
+            };
+            let Ok(n) = l.amount.parse::<f64>() else {
+                return false;
+            };
+            let r = if l.side == "BUY" { n / q } else { -n / q };
+            r.is_finite()
+                && r > -1.
+                && r != 0.
+                && (r - *ratio.get_or_insert(r)).abs() <= 0.001 * r.abs()
+        })
+    }
+}
+async fn trade_request(
+    client: &Client,
+    action: Pear,
+) -> Result<reqwest::RequestBuilder, StatusCode> {
+    Ok(match action {
+        Pear::Detail {
+            access,
+            account,
+            id,
+        } => client
+            .get(format!("{PEAR}/positions/{id}"))
+            .bearer_auth(access)
+            .header("x-trade-account-id", account.to_string()),
+        Pear::Automate {
+            access,
+            account,
+            position,
+            config,
+            drift,
+        } => {
+            if !drift.parse::<f64>().is_ok_and(|n| n > 0. && n <= 1.) {
+                return Err(BAD);
+            }
+            let initial = json!({"weightSource":"INITIAL_WEIGHT","positionId":position,"minimumDriftPct":drift});
+            let update = json!({"status":"ACTIVE","minimumDriftPct":drift});
+            let request = config.map_or_else(
+                || client.post(format!("{PEAR}/rebalance/auto")).json(&initial),
+                |id| {
+                    client
+                        .patch(format!("{PEAR}/rebalance/auto/{id}"))
+                        .json(&update)
+                },
+            );
+            request
+                .bearer_auth(access)
+                .header("x-trade-account-id", account.to_string())
+        }
+        Pear::Positions {
+            access,
+            account,
+            cursor,
+        } => client
+            .get({
+                let mut url =
+                    Url::parse(&format!("{PEAR}/positions/open")).map_err(|_| INTERNAL)?;
+                if let Some(value) = cursor {
+                    url.query_pairs_mut().append_pair("cursor", &value);
+                }
+                url
+            })
+            .bearer_auth(access)
+            .header("x-trade-account-id", account.to_string()),
+        Pear::Execution {
+            access,
+            account,
+            id,
+        } => client
+            .get(format!("{PEAR}/executions/{id}"))
+            .bearer_auth(access)
+            .header("x-trade-account-id", account.to_string()),
+        Pear::Chase {
+            access,
+            account,
+            position,
+            order,
+        } => {
+            if !order.valid(position.is_some()) {
+                return Err(BAD);
+            }
+            if let Some(id) = position {
+                let detail = client
+                    .get(format!("{PEAR}/positions/{id}"))
+                    .bearer_auth(&access)
+                    .header("x-trade-account-id", account.to_string())
+                    .send()
+                    .await
+                    .map_err(|_| UPSTREAM)?
+                    .error_for_status()
+                    .map_err(|_| UPSTREAM)?
+                    .json::<Value>()
+                    .await
+                    .map_err(|_| UPSTREAM)?;
+                if !order.matches_position(&detail) {
+                    return Err(StatusCode::CONFLICT);
+                }
+            }
+            let path = order.path(position);
+            client
+                .post(format!("{PEAR}/trade/{path}"))
+                .bearer_auth(access)
+                .header("x-trade-account-id", account.to_string())
+                .json(&order)
+        }
+        _ => return Err(BAD),
+    })
+}
+async fn pear_request(
+    client: &Client,
+    action: Pear,
+    callback: &str,
+) -> Result<reqwest::RequestBuilder, StatusCode> {
     let baskets = format!("{PEAR}/baskets/saved");
     let request = match action {
+        other @ (Pear::Positions { .. }
+        | Pear::Execution { .. }
+        | Pear::Chase { .. }
+        | Pear::Detail { .. }
+        | Pear::Automate { .. }) => return trade_request(client, other).await,
         Pear::Register => client.post(format!("{PEAR}/register")).json(&json!({
             "redirect_uris": [callback],
             "client_name": "Moneymentum",
@@ -254,7 +507,7 @@ async fn pear(
                 .extend_pairs([
                     ("grant_type", "authorization_code"),
                     ("client_id", &id),
-                    ("redirect_uri", &callback),
+                    ("redirect_uri", callback),
                     ("code", &code),
                     ("code_verifier", &verifier),
                 ])
@@ -282,6 +535,21 @@ async fn pear(
             .header("x-trade-account-id", account)
             .json(&basket),
     };
+    Ok(request)
+}
+async fn pear(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(action): Json<Pear>,
+) -> Reply {
+    owner(&state.database_pool, &headers).await?;
+    let callback = format!("{}/portfolio", origin(&headers)?);
+    let client = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(Policy::none())
+        .build()
+        .map_err(|_| INTERNAL)?;
+    let request = pear_request(&client, action, &callback).await?;
     let response = request.send().await.map_err(|_| UPSTREAM)?;
     if !response.status().is_success() {
         return Err(if response.status().is_client_error() {

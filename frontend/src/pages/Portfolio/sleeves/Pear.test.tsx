@@ -1,19 +1,27 @@
-import { it, expect } from "vitest"
-import { render, screen } from "@solidjs/testing-library"
+import { it, expect, vi } from "vitest"
+import { render, screen, fireEvent } from "@solidjs/testing-library"
 import { Pear } from "./Pear"
-it("explains the grant before linking and exposes no order action", () => {
+
+it("requires an explicit choice between multiple accounts", () => {
+  const choose = vi.fn()
   render(() => (
     <Pear
       user={{ wallet: "a", token: "t" }}
-      access=""
+      access="fixture"
+      accounts={[
+        { id: "1", alias: "One", connector: "hyperliquid" },
+        { id: "2", alias: "Two", connector: "hyperliquid" },
+      ]}
+      account=""
       append={() => undefined}
       run={() => undefined}
       busy={false}
-      onAccount={() => undefined}
+      onAccount={choose}
     />
   ))
-  expect(screen.getByText(/permission includes trading/)).toBeTruthy()
-  expect(screen.getAllByRole("button").map(b => b.textContent)).toEqual([
-    "Connect Pear",
-  ])
+  expect(screen.getByText("Import from Pear")).toBeDisabled()
+  fireEvent.change(screen.getByLabelText("Pear account"), {
+    target: { value: "2" },
+  })
+  expect(choose).toHaveBeenCalledWith("2")
 })

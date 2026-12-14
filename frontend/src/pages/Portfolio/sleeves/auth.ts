@@ -8,16 +8,18 @@ import { post } from "./gateway"
 import { book, type Book } from "./model"
 export const session = S.Struct({ wallet: S.String, token: S.String })
 export type Session = typeof session.Type
-export const signIn = async () => {
+export const signIn = async (wallet: string) => {
   const modal = await ensureEvmAppKit()
   if (!modal) throw Error("Wallet connection is not configured.")
   const provider = readConnectedEip1193Provider(modal)
   if (!provider) {
-    await modal.open({ view: "Connect" })
-    throw Error("Sign in after connecting your wallet.")
+    throw Error("Wallet disconnected. Connect your wallet again.")
   }
   const [address] = await provider.request({ method: "eth_accounts" })
   if (typeof address !== "string") throw Error("Connect a wallet first.")
+  if (address.toLowerCase() !== wallet) {
+    throw Error("Wallet changed. Reconnect to continue.")
+  }
   const chain = Number(await provider.request({ method: "eth_chainId" }))
   const { message } = S.decodeUnknownSync(S.Struct({ message: S.String }))(
     await post("challenge", { address, chain }),

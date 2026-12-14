@@ -124,14 +124,14 @@ outcomes, not just submission.
 #### Shared host delivery
 
 Move shared provisioning and host activation to
-[Infra](https://github.com/dataclique/infra) for Moneymentum, Yielduck, and
-Metagenda. Moneymentum retains its application package and service contract.
-This preparation can proceed alongside the product work.
+[Infra](https://github.com/dataclique/infra) for the shared host. Moneymentum
+retains its application package and service contract. This preparation can
+proceed alongside the product work.
 
 ```mermaid
 flowchart LR
     receiving["Infra receives provisioning"] --> removal["Moneymentum removes source provisioning"]
-    service["Infra receives Yielduck service wiring"] --> consumer["Moneymentum consumes reviewed wiring"]
+    service["Infra receives service wiring"] --> consumer["Moneymentum consumes reviewed wiring"]
     removal --> consumer
     consumer --> cutover["Shared host ownership and authorized cutover"]
 ```
@@ -139,7 +139,7 @@ flowchart LR
 - [ ] Land receiving provisioning before source removal --
       [infra PR #2](https://github.com/dataclique/infra/pull/2) and
       [PR #490](https://github.com/dataclique/moneymentum/pull/490).
-- [ ] Complete the paired Yielduck host integration --
+- [ ] Complete the paired host integration --
       [#491](https://github.com/dataclique/moneymentum/issues/491),
       [infra PR #4](https://github.com/dataclique/infra/pull/4), and
       [PR #492](https://github.com/dataclique/moneymentum/pull/492).

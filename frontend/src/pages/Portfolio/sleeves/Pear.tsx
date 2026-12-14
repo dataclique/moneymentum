@@ -1,4 +1,5 @@
-import { createSignal, For } from "solid-js"
+import { SleevePositions, type SleeveResearch } from "./SleevePositions"
+import { createMemo, createSignal, For } from "solid-js"
 import { gateway, fromSaved, type Catalog } from "./gateway"
 import type { Sleeve } from "./model"
 import type { Session } from "./auth"
@@ -121,8 +122,39 @@ export const reconcile = (sleeves: readonly Sleeve[], live: LiveSleeve[]) => {
 export const LiveBody = (props: {
   row: LiveSleeve
   target?: Sleeve
-  budget?: number
+  research?: SleeveResearch
+  prices?: Map<string, Map<number, number>>
 }) => {
+  const holdingsView = createMemo((): Sleeve => {
+    const { legs, gross } = props.row
+    const target = props.target
+    const order = new Map(target?.legs.map((leg, i) => [leg.ticker, i]))
+    const sorted = [...legs].sort((a, b) =>
+      target
+        ? (order.get(a.ticker) ?? Infinity) - (order.get(b.ticker) ?? Infinity)
+        : Math.sign(b.qty) - Math.sign(a.qty) ||
+          a.ticker.localeCompare(b.ticker),
+    )
+    return {
+      ...(target ?? {
+        name: "Pear",
+        benchmark: "BTC",
+        allocation: 0,
+        anchor: 0,
+        adds: [],
+      }),
+      legs: sorted.map(({ ticker, qty, usd }) => {
+        const leg = target?.legs.find(l => l.ticker === ticker)
+        return {
+          ticker,
+          market: leg?.market ?? null,
+          rates: leg?.rates ?? null,
+          zeroSide: qty < 0 ? "sell" : "buy",
+          weight: gross === 0 ? 0 : (Math.sign(qty) * 100 * usd) / gross,
+        }
+      }),
+    }
+  })
   const [change, setChange] = createSignal<{ id: string; value: number }>()
   const pct = () => {
     const entry = change()
@@ -132,57 +164,13 @@ export const LiveBody = (props: {
     props.row.locked() || !!props.row.position.activeExecution
   return (
     <>
-      <table class="live-legs">
-        <thead>
-          <tr>
-            <th>Asset</th>
-            <th>Side</th>
-            <th>Weight</th>
-            <th>Live USD</th>
-            <Show when={props.target}>
-              <th>Target USD</th>
-            </Show>
-          </tr>
-        </thead>
-        <tbody>
-          <For each={props.row.legs}>
-            {leg => (
-              <tr>
-                <td>{leg.ticker}</td>
-                <td>
-                  <span
-                    class={leg.qty > 0 ? "text-emerald-500" : "text-rose-500"}
-                  >
-                    {leg.qty > 0 ? "LONG" : leg.qty < 0 ? "SHORT" : "FLAT"}
-                  </span>
-                </td>
-                <td>
-                  {props.row.gross > 0
-                    ? ((100 * leg.usd) / props.row.gross).toFixed(2) + "%"
-                    : "—"}
-                </td>
-                <td title={String(leg.qty) + " units"}>
-                  {Number.isFinite(leg.usd) ? leg.usd.toFixed(2) : "—"}
-                </td>
-                <Show when={props.target}>
-                  {target => (
-                    <td>
-                      {(
-                        (Math.abs(
-                          target().legs.find(l => l.ticker === leg.ticker)
-                            ?.weight ?? 0,
-                        ) *
-                          (props.budget ?? 0)) /
-                        100
-                      ).toFixed(2)}
-                    </td>
-                  )}
-                </Show>
-              </tr>
-            )}
-          </For>
-        </tbody>
-      </table>
+      <SleevePositions
+        readOnly
+        sleeve={holdingsView()}
+        budget={props.row.gross}
+        research={props.research}
+        prices={props.prices}
+      />
       <div class="strip">
         <label>
           Change %{" "}

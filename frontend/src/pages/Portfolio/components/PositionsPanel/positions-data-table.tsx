@@ -47,6 +47,7 @@ const sleeveShortcuts = new Map([
 ])
 
 export interface PositionDraft {
+  readOnly?: boolean
   asset: (key: string) => JSX.Element
   layout: JSX.Element
   proposedHeading: JSX.Element
@@ -278,6 +279,7 @@ export const PositionsDataTable = (
 
   // createEffect: keep keyboard navigation order in sync with displayed rows
   createEffect(() => {
+    if (local.meta.draft?.readOnly) return
     const symbols = rowSymbols().filter(symbol => {
       const position = local.meta.targetPortfolio[symbol]
       return !(position?.kind === "perp" && position.readOnly)
@@ -326,7 +328,7 @@ export const PositionsDataTable = (
                           local.meta.draft?.headings}
                         <th
                           data-shortcut={
-                            local.meta.draft
+                            local.meta.draft && !local.meta.draft.readOnly
                               ? sleeveShortcuts.get(columnId)
                               : undefined
                           }

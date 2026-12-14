@@ -1177,8 +1177,9 @@ export const SleevePanel = (props: {
                         <Show when={editing() !== i}>
                           <LiveBody
                             row={row()}
-                            target={s()}
-                            budget={budgets(draft())[i]}
+                            target={measured()}
+                            research={research()}
+                            prices={data.error ? undefined : data()?.prices}
                           />
                         </Show>
                       </>
@@ -1606,7 +1607,7 @@ export const SleevePanel = (props: {
                     <span class="action-space" />
                   </div>
                   <Show when={open()}>
-                    <LiveBody row={row()} />
+                    <LiveBody row={row()} research={research()} />
                   </Show>
                 </>
               )

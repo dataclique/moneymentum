@@ -500,22 +500,11 @@
   white-space: nowrap;
   padding-inline: 8px;
 }
-.sleeves .live-legs {
-  width: 100%;
-  border-collapse: collapse;
-  font: 11px var(--font-mono);
-  text-align: right;
+.sleeves .leg-grid tbody tr {
+  height: 31px;
 }
-.sleeves .live-legs :is(td, th) {
-  padding: 7px 8px;
-  border-bottom: 1px solid var(--border);
-}
-.sleeves .live-legs th {
-  font: 500 10px var(--font-sans);
-  color: var(--muted-foreground);
-}
-.sleeves .live-legs tr > :first-child {
-  text-align: left;
+.sleeves .leg-grid tbody td:nth-child(2) {
+  text-align: center;
   font-family: var(--font-sans);
 }
 @container (max-width:510px) {
@@ -527,8 +516,5 @@
   }
   .sleeves .groupbar:has(.sleeve-budget) .live-value {
     margin-left: auto;
-  }
-  .sleeves .live-legs :is(td, th) {
-    padding: 6px 3px;
   }
 }

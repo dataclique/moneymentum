@@ -566,7 +566,7 @@ export const PositionsPanelRow = (props: {
               >
                 {draft => draft().asset(props.symbol)}
               </Show>{" "}
-              <Show when={locked()}>
+              <Show when={locked() && !props.draft}>
                 <span
                   class="text-muted-foreground text-[10px]"
                   title="HIP-3 · read-only"
@@ -609,17 +609,30 @@ export const PositionsPanelRow = (props: {
                       </span>
                     </td>
                     <td class={positionBodyCellClass("weight")}>
-                      <span class="font-mono">{weight()}%</span>
+                      <span class="font-mono">
+                        {Number.isFinite(Number(weight()))
+                          ? weight() + "%"
+                          : "—"}
+                      </span>
                     </td>
                     <td class={positionBodyCellClass("notional")}>
-                      <span class="font-mono">${notional().toFixed(2)}</span>
+                      <span class="font-mono">
+                        {Number.isFinite(notional())
+                          ? (props.draft ? "" : "$") + notional().toFixed(2)
+                          : "—"}
+                      </span>
                     </td>
+                    {props.draft?.factors(props.symbol)}
                     <For each={props.visibleMetricColumns}>
                       {columnId => renderMetricCell(columnId)}
                     </For>
                     <td
                       class={positionStickyBodyClass("actions", props.status)}
-                      title="HIP-3 positions are read-only"
+                      title={
+                        props.draft
+                          ? undefined
+                          : "HIP-3 positions are read-only"
+                      }
                     >
                       {" "}
                     </td>

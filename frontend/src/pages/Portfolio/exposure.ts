@@ -27,9 +27,9 @@ const isNumericString = (value: unknown): value is string =>
   value.trim() !== "" &&
   Number.isFinite(Number(value))
 
-const perpEquity = (history: History) => {
+const perpEquity = (history: History, window = "perpDay") => {
   const equity = history
-    .find(([period]) => period === "perpDay")?.[1]
+    .find(([period]) => period === window)?.[1]
     .accountValueHistory.slice(-1)[0]
 
   if (!equity) return Effect.succeed(undefined)
@@ -79,6 +79,27 @@ const venuePositions = (state: VenueState, dex: string) =>
         .map(({ coin, leverage, dex, usd }) => ({ coin, leverage, dex, usd })),
     ),
   )
+
+export const loadPerpEquity = (
+  user: string,
+  network: NetworkMode,
+  signal: AbortSignal,
+) =>
+  Effect.gen(function* () {
+    const info = <T>(type: string) =>
+      postJson<T>(
+        hyperliquidInfoUrl(network),
+        { type, user },
+        { signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) },
+      )
+    const [mode, history] = yield* Effect.all(
+      [info<string>("userAbstraction"), info<History>("portfolio")],
+      { concurrency: "unbounded" },
+    )
+    const unified = mode === "unifiedAccount" || mode === "portfolioMargin"
+    const point = yield* perpEquity(history, unified ? "day" : "perpDay")
+    return point ?? null
+  })
 
 export const loadExposure = (
   user: string,

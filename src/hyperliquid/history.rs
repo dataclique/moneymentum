@@ -50,7 +50,12 @@ impl FetchPlan {
 
         Ok(Self {
             earliest: history_limit.max(DateTime::<Utc>::UNIX_EPOCH),
-            overlap: interval.window_duration(1),
+            // A late settlement can leave yesterday incomplete even after
+            // today's rates arrived. Replay both UTC days in the same request.
+            overlap: match archive {
+                Archive::Funding => Duration::hours(48),
+                Archive::Candles(_) => interval.window_duration(1),
+            },
             checkpoints,
         })
     }
@@ -59,7 +64,6 @@ impl FetchPlan {
         let ticker = archive_base_ticker(market.as_str());
         let symbol = Symbol::from_raw(ticker.as_str());
 
-        // Replay one bar because the last archived candle may still have been open.
         self.checkpoints
             .get(&symbol)
             .and_then(|latest| latest.checked_sub_signed(self.overlap))
@@ -140,10 +144,13 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn incremental_fetches_replay_one_bar_per_contract() {
+    async fn incremental_fetches_replay_open_candles_and_recent_settlements() {
         let now = Utc.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap();
 
-        for archive in [Archive::Candles(Timeframe::OneHour), Archive::Funding] {
+        for (archive, overlap) in [
+            (Archive::Candles(Timeframe::OneHour), 1),
+            (Archive::Funding, 48),
+        ] {
             let history = sample_history(archive);
             let plan = FetchPlan::load(archive, HistoryMode::Incremental, Some(&history), now)
                 .await
@@ -151,11 +158,11 @@ mod tests {
 
             assert_eq!(
                 plan.start_for(&Market::new("xyz:NVDA".into())),
-                now - Duration::hours(2)
+                now - Duration::hours(1 + overlap)
             );
             assert_eq!(
                 plan.start_for(&Market::new("io:NVDA".into())),
-                now - Duration::hours(7)
+                now - Duration::hours(6 + overlap)
             );
             assert_eq!(
                 plan.start_for(&Market::new("BTC".into())),

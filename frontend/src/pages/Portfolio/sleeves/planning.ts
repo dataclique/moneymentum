@@ -115,16 +115,44 @@ export const touches = (
   return { dip, count, hits: dips.filter(x => x >= dip).length }
 }
 type History = Map<string, Map<number, number>>
-export const history = async (names: string[]): Promise<History> => {
-  const response = await fetch("/api/candles/1d")
+export class FundingUnavailable extends Error {}
+export const history = async (days: number) => {
+  const get = (path: string) =>
+    fetch("/api/candles/1d" + path + "?days=" + String(days), {
+      signal: AbortSignal.timeout(25000),
+      cache: "no-store",
+    })
+  const [response, carry] = await Promise.all([
+    get(""),
+    get("/funding").catch(() => {
+      throw new FundingUnavailable()
+    }),
+  ])
+  if (!carry.ok) throw new FundingUnavailable()
+  const funding: History = new Map()
+  const entries: unknown = await carry.json()
+  if (!Array.isArray(entries)) throw new FundingUnavailable()
+  for (const entry of entries) {
+    if (!Array.isArray(entry)) continue
+    const [ticker, day, rate] = entry as unknown[]
+    if (
+      typeof ticker !== "string" ||
+      typeof day !== "number" ||
+      typeof rate !== "number"
+    ) {
+      continue
+    }
+    const key = ticker.replace(":", "-").toUpperCase()
+    const values = funding.get(key) ?? new Map<number, number>()
+    values.set(day, rate)
+    funding.set(key, values)
+  }
   if (!response.ok) throw Error("Daily candles unavailable.")
-  const series: History = new Map(
-    names.map(n => [
-      n.replace(":", "-").toUpperCase(),
-      new Map<number, number>(),
-    ]),
-  )
+  const series: History = new Map()
+  const today = Math.floor(Date.now() / 86400000)
+  if (!response.body) throw Error("Empty candle history.")
   for (const line of (await response.text()).trim().split("\n")) {
+    if (!line.trim()) continue
     const row: unknown = JSON.parse(line)
     if (
       !row ||
@@ -136,17 +164,21 @@ export const history = async (names: string[]): Promise<History> => {
       continue
     }
     const day = Date.parse(String(row.timestamp)) / 86400000
-    if (
-      Number.isInteger(day) &&
-      day + 1 <= Date.now() / 86400000 &&
-      Number(row.close) > 0
-    ) {
-      series.get(String(row.ticker).toUpperCase())?.set(day, Number(row.close))
+    if (Number.isInteger(day) && day < today && Number(row.close) > 0) {
+      const key = String(row.ticker).replace(":", "-").toUpperCase()
+      const prices = series.get(key) ?? new Map<number, number>()
+      prices.set(day, Number(row.close))
+      series.set(key, prices)
     }
   }
-  return series
+  return { prices: series, funding }
 }
-export const seriesFor = (s: Sleeve, data: History, days: number) => {
+export const seriesFor = (
+  s: Sleeve,
+  data: History,
+  days: number,
+  funding?: History,
+) => {
   if (!Number.isInteger(days) || days < 2 || days > 5000) {
     throw Error("Use 2–5000 completed days.")
   }
@@ -168,15 +200,21 @@ export const seriesFor = (s: Sleeve, data: History, days: number) => {
   return {
     ratios,
     fit: () => {
-      const returns = (p: number[]) => p.slice(1).map((x, i) => x / p[i] - 1)
-      const market = returns(read(s.benchmark)),
-        rates = returns(read("para:2Y"))
+      const returns = (name: string, p: number[]) => {
+        const fees = funding?.get(name.replace(":", "-").toUpperCase())
+        const first = Math.floor(Date.now() / 86400000) - days
+        return p
+          .slice(1)
+          .map(
+            (x, i) =>
+              x / p[i] - 1 - (funding ? (fees?.get(first + i) ?? NaN) : 0),
+          )
+      }
+      const market = returns(s.benchmark, read(s.benchmark))
+      const rates = returns("para:2Y", read("para:2Y"))
+      const assets = prices.map((p, i) => returns(s.legs[i].ticker, p))
       const rows = market
-        .map((_, i) => [
-          market[i],
-          rates[i],
-          ...prices.map(p => p[i + 1] / p[i] - 1),
-        ])
+        .map((x, i) => [x, rates[i], ...assets.map(values => values[i])])
         .filter(r => r.every(Number.isFinite))
       if (rows.length < 4) throw Error("Insufficient matched daily returns.")
       const center = (i: number) => {

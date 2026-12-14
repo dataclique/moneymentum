@@ -6,7 +6,7 @@ import {
 } from "@/reown/evmAppKit"
 import { post } from "./gateway"
 import { book, type Book } from "./model"
-const session = S.Struct({ wallet: S.String, token: S.String })
+export const session = S.Struct({ wallet: S.String, token: S.String })
 export type Session = typeof session.Type
 export const signIn = async () => {
   const modal = await ensureEvmAppKit()

@@ -1,5 +1,7 @@
 import { render, screen, fireEvent } from "@solidjs/testing-library"
 import { expect, it, vi } from "vitest"
+import { createScratchpad } from "./scratchpad"
+import { PortfolioKeyboardProvider } from "../keyboard"
 import { SleevePanel } from "./SleevePanel"
 it("keeps copies unallocated across reloads", () => {
   localStorage.clear()
@@ -74,16 +76,21 @@ it("searches qualified tickers and commits the highest open interest match on En
     expect(options[0]).toHaveTextContent("xyz:GOLD")
     fireEvent.keyDown(input, { key: "Enter" })
     expect(input).toHaveValue("xyz:GOLD")
+    expect(screen.getByLabelText("Weight %")).toHaveFocus()
     expect(screen.queryByRole("listbox")).toBeNull()
     fireEvent.click(screen.getByText("+ Leg"))
     const second = screen.getAllByLabelText("Contract")[1]
     input.focus()
     fireEvent.input(input, { target: { value: "flx:g" } })
     fireEvent.keyDown(input, { key: "Tab" })
+    const weight = screen.getAllByLabelText("Weight %")[0]
+    expect(weight).toHaveFocus()
+    fireEvent.keyDown(weight, { key: "Tab" })
     expect(second).toHaveFocus()
     expect(input).toHaveValue("flx:GOLD")
     fireEvent.keyDown(second, { key: "Tab", shiftKey: true })
-    expect(input).toHaveFocus()
+    expect(weight).toHaveFocus()
+    weight.blur()
     expect(second).toHaveValue("")
     input.blur()
     fireEvent.click(screen.getByText("Optimize"))
@@ -92,7 +99,11 @@ it("searches qualified tickers and commits the highest open interest match on En
     fireEvent.input(benchmark, { target: { value: "flx:g" } })
     fireEvent.click(screen.getByRole("option"))
     expect(benchmark).toHaveValue("flx:GOLD")
-    expect(fetchMarkets).toHaveBeenCalledTimes(4)
+    expect(
+      fetchMarkets.mock.calls.filter(
+        ([url]) => !url.startsWith("/api/candles/1d"),
+      ),
+    ).toHaveLength(4)
   } finally {
     vi.unstubAllGlobals()
   }
@@ -123,4 +134,180 @@ it("keeps the draft when replacement is cancelled in the dashboard", async () =>
   expect(await screen.findByRole("dialog")).toHaveTextContent("Replace draft")
   fireEvent.click(screen.getByText("Cancel"))
   expect(screen.getByLabelText("Sleeve name")).toBeVisible()
+})
+
+it("sizes either side from USD and keeps navigation local to sleeve rows", () => {
+  localStorage.clear()
+  render(() => {
+    const pad = createScratchpad()
+    return (
+      <PortfolioKeyboardProvider actions={pad.keys}>
+        <SleevePanel register={pad.register} report={pad.report} />
+      </PortfolioKeyboardProvider>
+    )
+  })
+  fireEvent.change(screen.getByLabelText("Gross $"), {
+    target: { value: "1000" },
+  })
+  fireEvent.click(screen.getByText("+ Sleeve"))
+  fireEvent.change(screen.getByLabelText("Allocation %"), {
+    target: { value: "50" },
+  })
+  fireEvent.click(screen.getByText("+ Leg"))
+  fireEvent.click(screen.getByText("+ Leg"))
+  const [first, second] = screen.getAllByRole("row").slice(1)
+  fireEvent.click(screen.getAllByText("LONG")[0])
+  const usd = screen.getAllByLabelText("Notional USD")[0]
+  fireEvent.input(usd, { target: { value: "75" } })
+  const weight = screen.getAllByLabelText("Weight %")[0]
+  expect(weight).toHaveValue(15)
+  expect(screen.getByText("SHORT")).toBeVisible()
+  fireEvent.click(first)
+  fireEvent.keyDown(first, { key: "w" })
+  expect(weight).toHaveFocus()
+  fireEvent.input(weight, { target: { value: "20" } })
+  fireEvent.keyDown(weight, { key: "Enter" })
+  expect(usd).toHaveValue(100)
+  expect(screen.getAllByLabelText("Contract")[1]).toHaveFocus()
+  fireEvent.keyDown(screen.getAllByLabelText("Contract")[1], { key: "Escape" })
+  fireEvent.click(first)
+  fireEvent.keyDown(first, { key: "t" })
+  expect(screen.queryByText("SHORT")).toBeNull()
+  fireEvent.keyDown(first, { key: "j" })
+  expect(second).toHaveAttribute("aria-selected", "true")
+  fireEvent.keyDown(second, { key: "k" })
+  fireEvent.keyDown(first, { key: "n" })
+  expect(usd).toHaveFocus()
+  fireEvent.keyDown(usd, { key: "Escape" })
+  fireEvent.keyDown(first, { key: "d" })
+  expect(screen.getAllByLabelText("Contract")).toHaveLength(1)
+})
+
+it("scales all sleeves with perp equity and preserves the other budget on USD edits", () => {
+  localStorage.clear()
+  render(() => <SleevePanel equity={[Date.now(), "500"]} />)
+  fireEvent.click(screen.getByText("+ Sleeve"))
+  const amount = () => screen.getAllByLabelText(/Sleeve notional USD/)
+  fireEvent.change(amount()[0], { target: { value: "500" } })
+  expect(screen.getByLabelText("Gross $")).toHaveValue(500)
+  fireEvent.click(screen.getByText("+ Sleeve"))
+  fireEvent.change(amount()[1], { target: { value: "250" } })
+  expect(amount()[0]).toHaveValue(500)
+  expect(screen.getByLabelText("Gross $")).toHaveValue(750)
+  fireEvent.input(
+    screen.getByRole("spinbutton", { name: "Portfolio leverage" }),
+    { target: { value: "3" } },
+  )
+  expect(amount()[0]).toHaveValue(1000)
+  expect(amount()[1]).toHaveValue(500)
+})
+it("shows joint betas and optimizes 99.98% to 100% without a wallet", async () => {
+  localStorage.clear()
+  const legs = ["xyz:XYZ100", "para:2Y"].map((ticker, i) => ({
+    ticker,
+    weight: i ? -49.99 : 49.99,
+    market: null,
+    rates: null,
+  }))
+  localStorage.setItem(
+    "moneymentum.sleeves.v2.guest",
+    JSON.stringify({
+      gross: 0,
+      sleeves: [
+        {
+          name: "Test",
+          allocation: 100,
+          benchmark: legs[0].ticker,
+          legs,
+          adds: [],
+          anchor: 0,
+        },
+      ],
+    }),
+  )
+  const end = Math.floor(Date.now() / 86400000) - 1
+  const lines = [
+    [100, 101, 99, 100, 98],
+    [4, 4, 4.1, 4, 4.2],
+  ].flatMap((prices, j) =>
+    prices.map((close, i) =>
+      JSON.stringify({
+        ticker: legs[j].ticker.replace(":", "-"),
+        close,
+        timestamp: new Date((end - 4 + i) * 86400000).toISOString(),
+      }),
+    ),
+  )
+  const candles = vi.fn(async (url: string) =>
+    url.includes("/funding")
+      ? Response.json(
+          legs.flatMap(leg => [0, 1, 2, 3].map(i => [leg.ticker, end - i, 0])),
+        )
+      : new Response(lines.join("\n")),
+  )
+  vi.stubGlobal("fetch", candles)
+  try {
+    render(() => <SleevePanel />)
+    expect(await screen.findByText("4 matched days")).toBeVisible()
+    expect(screen.getAllByText("1.0000")).toHaveLength(2)
+    expect(screen.getByText("-0.4999")).toBeVisible()
+    fireEvent.click(screen.getByText("Optimize"))
+    fireEvent.click(await screen.findByText("Apply"))
+    expect(screen.getByText("100%")).toBeVisible()
+    expect(screen.getByText("-0.5000")).toBeVisible()
+    expect(candles).toHaveBeenCalledTimes(2)
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it("queues missing funding automatically and reports pending work", async () => {
+  localStorage.clear()
+  const leg = { ticker: "BTC", weight: 100, market: null, rates: null }
+  localStorage.setItem(
+    "moneymentum.sleeves.v2.guest",
+    JSON.stringify({
+      gross: 0,
+      sleeves: [
+        {
+          name: "Test",
+          allocation: 100,
+          benchmark: "BTC",
+          legs: [leg],
+          adds: [],
+          anchor: 0,
+        },
+      ],
+    }),
+  )
+  const timestamp = new Date(
+    (Math.floor(Date.now() / 86400000) - 1) * 86400000,
+  ).toISOString()
+  const rows = ["BTC", "para-2Y"]
+    .map(ticker => JSON.stringify({ ticker, timestamp, close: 1 }))
+    .join("\n")
+  const request = vi.fn(async (url: string) =>
+    url.includes("/refresh")
+      ? new Response(null, { status: 202 })
+      : url.includes("/funding")
+        ? Response.json([])
+        : new Response(rows),
+  )
+  vi.stubGlobal("fetch", request)
+  try {
+    render(() => <SleevePanel />)
+    expect(
+      await screen.findByText(
+        "Funding ingestion pending…",
+        {},
+        { timeout: 3000 },
+      ),
+    ).toBeVisible()
+    expect(request).toHaveBeenCalledWith(
+      "/api/candles/1d/refresh?source=funding",
+      expect.objectContaining({ method: "POST" }),
+    )
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

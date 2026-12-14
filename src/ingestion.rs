@@ -21,6 +21,7 @@
 mod job;
 mod orchestration;
 mod owner_lease;
+pub(crate) mod recovery;
 mod run;
 mod run_id;
 mod services;
@@ -34,8 +35,7 @@ pub(crate) use orchestration::{
     ActiveUnitsEnqueue, create_runs_for_active_units, default_ingestion_schedules, latest_status,
     recover_abandoned_runs, trigger_scheduled_ingestion,
 };
-#[cfg(test)]
-pub(crate) use orchestration::{IngestionError, create_run};
+pub(crate) use orchestration::{IngestionError, create_run, latest_for_work};
 pub(crate) use owner_lease::IngestionOwnerLease;
 pub use owner_lease::OwnerLeaseError;
 pub(crate) use run::IngestionRun;

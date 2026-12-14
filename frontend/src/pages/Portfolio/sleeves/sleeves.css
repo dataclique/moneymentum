@@ -1,6 +1,6 @@
 .sleeves {
-  max-height: 72%;
-  flex: 0 1 auto;
+  max-height: 100%;
+  flex: 1 1 auto;
   min-height: 40px;
   container-type: inline-size;
   overflow: auto;
@@ -10,7 +10,7 @@
   font-variant-numeric: tabular-nums;
   color: var(--foreground, inherit);
 }
-.sleeves :is(input, button, select, .file) {
+.sleeves :is(input, button, select, .file):not(.leg-grid *) {
   border: 1px solid var(--border, #80808070);
   background: var(--background, transparent);
   color: inherit;
@@ -18,7 +18,7 @@
   padding: 4px 7px;
   font: inherit;
 }
-.sleeves input {
+.sleeves input:not(.leg-grid *) {
   width: 90px;
 }
 
@@ -41,30 +41,6 @@
   align-items: center;
   gap: 8px;
   margin: 8px 0;
-}
-.sleeves table {
-  border-collapse: collapse;
-  width: 100%;
-  text-align: right;
-}
-.sleeves th {
-  font-weight: 500;
-  opacity: 0.8;
-}
-.sleeves td,
-.sleeves th {
-  padding: 3px;
-}
-.sleeves td input {
-  width: 100%;
-  min-width: 64px;
-  box-sizing: border-box;
-  text-align: right;
-}
-.sleeves td:first-child input,
-.sleeves th:first-child {
-  text-align: left;
-  min-width: 90px;
 }
 .sleeves fieldset {
   margin: 16px 0;
@@ -92,14 +68,11 @@
   cursor: pointer;
   font-weight: 600;
 }
-.sleeves input[type="number"] {
+.sleeves input[type="number"]:not(.leg-grid *) {
   width: 74px;
 }
 .sleeves .leg-grid {
   overflow-x: auto;
-}
-.sleeves td:first-child {
-  width: 32%;
 }
 
 .sleeves .toolbar {
@@ -164,8 +137,7 @@
   border-bottom: 1px solid var(--border);
   flex-wrap: nowrap;
 }
-.sleeves .groupbar :is(input, button),
-.sleeves .leg-grid :is(input, button) {
+.sleeves .groupbar :is(input, button) {
   background: transparent;
   border-color: transparent;
   padding: 3px 4px;
@@ -208,37 +180,36 @@
   width: 60px;
   text-align: right;
 }
-.sleeves .groupbar strong {
-  min-width: 76px;
+.sleeves .groupbar .sleeve-budget {
+  display: flex;
+  align-items: center;
+  font-weight: 600;
+}
+.sleeves .groupbar .sleeve-budget input {
+  width: 78px;
   text-align: right;
   margin-right: 4px;
 }
-.sleeves .leg-grid :is(td, th) {
-  padding: 2px 5px;
+.sleeves .leg-grid input[role="combobox"] {
+  width: 100%;
+  min-width: 87px;
+  font-weight: 500;
+  padding: 3px;
+}
+.sleeves .leg-grid input[aria-label$=" beta"] {
+  width: 58px;
+  text-align: right;
+  padding: 3px;
+}
+.sleeves .leg-grid tfoot :is(td, th),
+.sleeves .leg-grid thead th:not([class]) {
+  padding: 5px 8px;
+  text-align: right;
+  font-size: 11px;
   white-space: nowrap;
 }
-.sleeves .leg-grid input[type="number"] {
-  width: 100%;
-  min-width: 62px;
-}
-.sleeves .leg-grid input::placeholder {
-  color: var(--muted-foreground);
-}
-.sleeves .leg-grid thead th {
-  font-size: 11px;
-  padding-block: 6px;
-  color: var(--muted-foreground);
-  opacity: 1;
-}
-.sleeves .leg-grid tr {
-  border-bottom: 1px solid var(--border);
-}
-.sleeves .leg-grid tfoot :is(td, th) {
-  padding: 6px 10px;
-  font-weight: 500;
-}
-.sleeves .leg-grid tbody tr:hover {
-  background: color-mix(in srgb, var(--muted) 45%, transparent);
+.sleeves .leg-grid tfoot th {
+  text-align: left;
 }
 .sleeves .optimize {
   margin-left: auto;
@@ -263,12 +234,6 @@
 .sleeves :is(.share, .leg-grid) input::-webkit-outer-spin-button {
   appearance: none;
   margin: 0;
-}
-.sleeves .leg-grid thead th {
-  padding-inline: 10px;
-}
-.sleeves .leg-grid tr > :nth-child(3) {
-  padding-inline: 5px;
 }
 .ticker-menu {
   position: fixed;
@@ -305,4 +270,35 @@
 .ticker-menu span,
 .ticker-menu [role="status"] {
   color: var(--muted-foreground);
+}
+
+.sleeves .proposed {
+  color: var(--primary);
+  background: var(--muted);
+  text-align: right;
+  font-weight: 600;
+}
+.sleeves .tuning label {
+  display: grid;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+.sleeves .tuning {
+  align-items: end;
+}
+.sleeves .tuning input[type="number"] {
+  width: 66px;
+}
+.sleeves .weight-preview {
+  padding: 6px 0 10px;
+  border-top: 1px solid var(--border);
+}
+.sleeves .weight-preview .strip {
+  margin: 0 0 4px;
+}
+.sleeves .weight-preview button:first-of-type {
+  margin-left: auto;
+  background: var(--primary);
+  color: var(--primary-foreground);
 }

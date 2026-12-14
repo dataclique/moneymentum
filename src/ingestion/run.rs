@@ -28,7 +28,7 @@ pub enum IngestionRunStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct IngestionRun {
     pub(crate) status: IngestionRunStatus,
-    pub(super) started_at: DateTime<Utc>,
+    pub(crate) started_at: DateTime<Utc>,
     pub(super) schedule_key: String,
 }
 

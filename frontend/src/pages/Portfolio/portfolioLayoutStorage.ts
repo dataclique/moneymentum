@@ -7,7 +7,6 @@ export const REQUIRED_PORTFOLIO_PANEL_IDS = [
   "portfolio",
   "hyperliquid",
   "derive",
-  "staged",
 ] as const
 
 const layoutHasRequiredPanels = (

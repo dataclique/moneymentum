@@ -27,6 +27,7 @@ const accounts = S.Struct({
   ),
 })
 export type Catalog = ReadonlyArray<typeof instrument.Type>
+export class SessionExpired extends Error {}
 export const post = async (
   path: string,
   body: unknown,
@@ -43,6 +44,9 @@ export const post = async (
     cache: "no-store",
     signal: AbortSignal.timeout(20000),
   })
+  if (response.status === 401 && path === "sync") {
+    throw new SessionExpired("Wallet session expired. Sign in again.")
+  }
   if (response.status >= 500 && path !== "pear") {
     throw Error(
       "Moneymentum server unavailable (" +

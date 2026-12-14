@@ -106,7 +106,16 @@ export const PerformancePanel = () => {
   const [selectedMetricIds, setSelectedMetricIds] = createSignal<string[]>([])
   const [selectedWindowId, setSelectedWindowId] = createSignal<string>("1m")
   const [isMetricSelectorOpen, setIsMetricSelectorOpen] = createSignal(false)
-  const [period, setPeriod] = createSignal<PerformancePeriod>("30d")
+  const periodKey = "moneymentum.performance.period"
+  const stored = Effect.runSync(
+    Effect.orElseSucceed(
+      Effect.try(() => localStorage.getItem(periodKey)),
+      () => null,
+    ),
+  )
+  const [period, setPeriod] = createSignal<PerformancePeriod>(
+    PERIODS.find(p => p === stored) ?? "30d",
+  )
   const [scaleMode, setScaleMode] = createSignal<ChartScaleMode>("percent")
   const [includeHyperliquid, setIncludeHyperliquid] = createSignal(true)
   const [includeDerive, setIncludeDerive] = createSignal(true)
@@ -624,7 +633,19 @@ export const PerformancePanel = () => {
                 class="bg-transparent border border-border/40 rounded px-1 py-0.5 text-foreground"
                 value={period()}
                 onChange={event => {
-                  setPeriod(event.currentTarget.value as PerformancePeriod)
+                  const value = PERIODS.find(
+                    p => p === event.currentTarget.value,
+                  )
+                  if (value) {
+                    setPeriod(value)
+                    Effect.runSync(
+                      Effect.ignore(
+                        Effect.try(() => {
+                          localStorage.setItem(periodKey, value)
+                        }),
+                      ),
+                    )
+                  }
                 }}
               >
                 <For each={PERIODS}>

@@ -3,6 +3,7 @@ const number = S.Finite
 const leg = S.Struct({
   ticker: S.String,
   weight: number,
+  zeroSide: S.optional(S.Literal("buy", "sell")),
   market: S.NullOr(number),
   rates: S.NullOr(number),
 })
@@ -51,7 +52,7 @@ const validate = (s: Sleeve) => {
     keys.includes("") ||
     s.legs.some(l => !Number.isFinite(l.weight) || !l.weight)
   ) {
-    throw Error("Use 2–20 unique instruments with nonzero signed weights.")
+    throw Error("Use 2–20 unique instruments with nonzero weights.")
   }
   if (!s.name.trim()) throw Error("Name the sleeve.")
 }
@@ -89,9 +90,9 @@ export const optimize = (
     throw Error("Enter both betas for every leg.")
   }
   const units = mode === "whole" ? 100 : 10000
-  const smallest = Math.min(...allocations(s, gross))
+  const smallest = gross === 0 ? null : Math.min(...allocations(s, gross))
   const floors = minimumCents.map(min =>
-    Math.ceil((Math.max(1000, min) * units) / smallest),
+    smallest === null ? 1 : Math.ceil((Math.max(1000, min) * units) / smallest),
   )
   const cap = ((s.cap ?? 100) * units) / 100
   if (
@@ -101,6 +102,44 @@ export const optimize = (
     floors.some(f => f > cap)
   ) {
     throw Error("Raise the leg cap or increase the smallest order.")
+  }
+  // With both factors in the basket, keep the pick ratios and solve for
+  // the two hedges. Use constrained exchanges only when that is infeasible.
+  const marketIndex = s.legs.findIndex(l => l.ticker === s.benchmark)
+  const rateIndex = s.legs.findIndex(l => l.ticker === "para:2Y")
+  if (
+    marketIndex >= 0 &&
+    rateIndex >= 0 &&
+    marketIndex !== rateIndex &&
+    s.legs.length > 2
+  ) {
+    const picks = s.legs.filter((_, i) => i !== marketIndex && i !== rateIndex)
+    const hedge = (factor: "market" | "rates") =>
+      -sum(picks.map(l => l.weight * (l[factor] ?? 0)))
+    const targets = s.legs.map((l, i) =>
+      i === marketIndex
+        ? hedge("market")
+        : i === rateIndex
+          ? hedge("rates")
+          : l.weight,
+    )
+    const sizes = apportion(targets.map(Math.abs), units)
+    if (
+      sizes.every(
+        (size, i) =>
+          size >= floors[i] &&
+          size <= cap &&
+          Math.sign(targets[i]) === Math.sign(s.legs[i].weight),
+      )
+    ) {
+      return {
+        ...s,
+        legs: s.legs.map((l, i) => ({
+          ...l,
+          weight: (Math.sign(l.weight) * sizes[i] * 100) / units,
+        })),
+      }
+    }
   }
   const free = units - sum(floors)
   if (free < 0) throw Error("Smallest order cannot cover all leg minimums.")

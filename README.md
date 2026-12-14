@@ -13,9 +13,8 @@ Moneymentum makes those exposures legible and adjustable.
 - **+ Sleeve** in Portfolio creates target baskets with wallet sync. See
   [Portfolio sleeves](#portfolio-sleeves).
 - **App entry** at `/` redirects to `/portfolio`.
-- **Frontend rebalancer** at `/portfolio` (working, used daily): weight-based
-  positions, cross-account leverage, staged trade preview, execution against
-  Hyperliquid perps.
+- **Portfolio** is a research scratchpad for intended positions. Saving a basket
+  does not place orders or import live positions.
 - **Frontend prototype** at `/prototype`: design reference for the target UI.
 - **Backend** (active development): Rust + Axum API, Polars analytics,
   SQLite-backed ingestion runs and job queue. Ingests Hyperliquid
@@ -147,11 +146,19 @@ There is no standalone destroy command. To remove or reprovision resources, edit
 
 ## Portfolio sleeves
 
-In Portfolio select **+ Sleeve**. Set gross USD, percentage allocation and
-signed leg weights. Include hedges in the same sleeve. Use exact Hyperliquid
-tickers, including HIP-3 prefixes. Targets stay separate from holdings.
-Duplicate and imported baskets start unallocated. Repeated funded contracts
-block Pear saves.
+The backend checks 15m, 1h, 1d and 1w candles and hourly funding at startup and
+every minute. Missing or stale archives and interrupted jobs use the same Apalis
+queue as scheduled ingestion. A running job owns its interval. Retry attempts
+wait five minutes from the previous start unless it was abandoned. The sleeve
+panel polls for missing daily candles and funding automatically.
+
+Portfolio is a research scratchpad. Select **+ Sleeve**, set gross USD and
+allocate a percentage. Search for a contract, toggle Long or Short, and enter a
+positive weight or dollar amount. Include hedges in the same sleeve. Tab moves
+from ticker to weight to the next ticker. Outside inputs use j/k to move, w for
+weight, n for USD, t for side and d to remove a leg. The table shows intended
+baskets only. Saving a template places no orders. Duplicate and imported baskets
+start unallocated. Repeated funded contracts block Pear saves.
 
 **Sign in with wallet** signs a five-minute, single-use challenge. **Save
 portfolio** writes a new SQLite revision. Sign in on another device to load it.

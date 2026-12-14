@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use polars::prelude::{DataFrame, JsonWriter, PolarsError, SerWriter, df};
+use polars::prelude::{BooleanChunked, DataFrame, JsonWriter, PolarsError, SerWriter, df};
 use thiserror::Error;
 use tracing::{debug, instrument};
 
@@ -87,15 +87,33 @@ pub(crate) async fn candles_to_dataframe(candles: Vec<Candle>) -> Result<DataFra
 pub(crate) async fn read_candles_json(
     data_dir: &Path,
     timeframe: Timeframe,
+    days: Option<u32>,
 ) -> Result<Option<Vec<u8>>, CandleError> {
     let path = data_dir.join(timeframe.file_name());
     let Some(mut dataframe) = dataframe::read_csv(path).await? else {
         return Ok(None);
     };
 
-    let mut buffer = Vec::new();
-    JsonWriter::new(&mut buffer).finish(&mut dataframe)?;
-    Ok(Some(buffer))
+    tokio::task::spawn_blocking(move || {
+        if let Some(days) = days {
+            let first =
+                Utc::now().date_naive() - chrono::Duration::days(i64::from(days.min(5000)) + 1);
+            let cutoff = first.to_string();
+            let keep: BooleanChunked = dataframe
+                .column("timestamp")?
+                .str()?
+                .into_iter()
+                .map(|stamp| stamp.map(|time| time >= cutoff.as_str()))
+                .collect();
+            dataframe = dataframe.filter(&keep)?;
+            // Filtering can leave an empty leading chunk in a long archive.
+            dataframe.rechunk_mut();
+        }
+        let mut buffer = Vec::new();
+        JsonWriter::new(&mut buffer).finish(&mut dataframe)?;
+        Ok(Some(buffer))
+    })
+    .await?
 }
 
 #[cfg(test)]

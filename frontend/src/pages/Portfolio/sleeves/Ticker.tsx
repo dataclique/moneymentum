@@ -111,18 +111,6 @@ export const Ticker = (props: {
             ) {
               choose(options()[active()])
             }
-            const row = input.closest("tr")
-            const sibling = e.shiftKey
-              ? row?.previousElementSibling
-              : row?.nextElementSibling
-            const target = sibling?.querySelector<HTMLInputElement>(
-              'input[role="combobox"]',
-            )
-            if (target) {
-              e.preventDefault()
-              e.stopPropagation()
-              target.focus()
-            }
             return
           }
           if (e.key === "Escape") {

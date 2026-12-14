@@ -21,9 +21,7 @@
 .sleeves input {
   width: 90px;
 }
-.sleeves .name {
-  width: 180px;
-}
+
 .sleeves :is(button, .file) {
   cursor: pointer;
 }
@@ -66,7 +64,7 @@
 .sleeves td:first-child input,
 .sleeves th:first-child {
   text-align: left;
-  min-width: 120px;
+  min-width: 90px;
 }
 .sleeves fieldset {
   margin: 16px 0;
@@ -87,17 +85,6 @@
   padding: 0;
   min-width: 0;
 }
-.sleeves .groupbar {
-  background: #78859818;
-  padding: 4px;
-  border-bottom: 1px solid #80808040;
-}
-.sleeves .groupbar button:first-child {
-  flex: 1;
-  text-align: left;
-  font-weight: 600;
-  border: 0;
-}
 .sleeves input[type="checkbox"] {
   width: auto;
 }
@@ -108,12 +95,11 @@
 .sleeves input[type="number"] {
   width: 74px;
 }
-.sleeves table {
-  display: block;
+.sleeves .leg-grid {
   overflow-x: auto;
 }
 .sleeves td:first-child {
-  width: 40%;
+  width: 32%;
 }
 
 .sleeves .toolbar {
@@ -168,4 +154,119 @@
   .sleeves .toolbar {
     flex-wrap: wrap;
   }
+}
+
+.sleeves .groupbar {
+  gap: 4px;
+  margin: 0;
+  padding: 4px;
+  background: var(--muted);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: nowrap;
+}
+.sleeves .groupbar :is(input, button),
+.sleeves .leg-grid :is(input, button) {
+  background: transparent;
+  border-color: transparent;
+  padding: 3px 4px;
+  min-height: 26px;
+}
+.sleeves
+  :is(.groupbar, .leg-grid)
+  :is(input, button):is(:hover, :focus-visible) {
+  border-color: var(--border);
+  background: var(--background);
+}
+.sleeves .groupbar .name,
+.sleeves .fold[aria-expanded="false"] {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+}
+.sleeves .fold,
+.sleeves .share {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.sleeves .fold span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sleeves .fold svg {
+  flex: none;
+}
+.sleeves .fold[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+.sleeves .share {
+  color: var(--muted-foreground);
+  gap: 0;
+}
+.sleeves .share input[type="number"] {
+  width: 60px;
+  text-align: right;
+}
+.sleeves .groupbar strong {
+  min-width: 76px;
+  text-align: right;
+  margin-right: 4px;
+}
+.sleeves .leg-grid :is(td, th) {
+  padding: 2px 5px;
+  white-space: nowrap;
+}
+.sleeves .leg-grid input[type="number"] {
+  width: 100%;
+  min-width: 62px;
+}
+.sleeves .leg-grid input::placeholder {
+  color: var(--muted-foreground);
+}
+.sleeves .leg-grid thead th {
+  font-size: 11px;
+  padding-block: 6px;
+  color: var(--muted-foreground);
+  opacity: 1;
+}
+.sleeves .leg-grid tr {
+  border-bottom: 1px solid var(--border);
+}
+.sleeves .leg-grid tfoot :is(td, th) {
+  padding: 6px 10px;
+  font-weight: 500;
+}
+.sleeves .leg-grid tbody tr:hover {
+  background: color-mix(in srgb, var(--muted) 45%, transparent);
+}
+.sleeves .optimize {
+  margin-left: auto;
+}
+.sleeves .entry {
+  border-top: 1px solid var(--border);
+  padding: 8px 4px;
+}
+.sleeves .entry summary span {
+  float: right;
+  font-weight: 400;
+  color: var(--muted-foreground);
+}
+.sleeves .method summary {
+  font-weight: 400;
+  color: var(--muted-foreground);
+}
+.sleeves :is(.share, .leg-grid) input[type="number"] {
+  appearance: textfield;
+}
+.sleeves :is(.share, .leg-grid) input::-webkit-inner-spin-button,
+.sleeves :is(.share, .leg-grid) input::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+.sleeves .leg-grid thead th {
+  padding-inline: 10px;
+}
+.sleeves .leg-grid tr > :nth-child(3) {
+  padding-inline: 5px;
 }

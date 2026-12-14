@@ -71,3 +71,11 @@ it("round trips a 29 percent template", () => {
   )
   expect(saved.legs.map(l => l.weight)).toEqual([29, -71])
 })
+it("distinguishes a failed wallet challenge from Pear consent", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValue(new Response(null, { status: 500 })),
+  )
+  const { post } = await import("./gateway")
+  await expect(post("challenge", {})).rejects.toThrow(/Moneymentum server/)
+})

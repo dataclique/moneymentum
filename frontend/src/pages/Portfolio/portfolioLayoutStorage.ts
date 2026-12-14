@@ -83,6 +83,10 @@ export const writePortfolioDockviewLayout = (
 
 /** The slice of the Dockview API that layout restoration drives. */
 export interface PortfolioLayoutHost {
+  lookup: (
+    id: string,
+  ) => { component: string; tabComponent: string } | undefined
+  removePanel: (id: string) => void
   fromJSON: (layout: SerializedDockview) => void
   clear: () => void
   toJSON: () => SerializedDockview
@@ -131,7 +135,30 @@ const restoreSavedLayout = (
   layout: SerializedDockview,
 ): boolean => {
   try {
-    host.fromJSON(layout)
+    // Resolve renderers before Solid mounts them. Older Dockview snapshots
+    // also carry a nested view that takes precedence over contentComponent.
+    const entries = Object.entries(layout.panels).map(([id, panel]) => ({
+      id,
+      panel,
+      renderer: host.lookup(id),
+    }))
+    const panels = Object.fromEntries(
+      entries.map(({ id, panel, renderer }) => [
+        id,
+        {
+          ...panel,
+          id,
+          view: undefined,
+          contentComponent: renderer?.component ?? "retiredPanel",
+          tabComponent: renderer?.tabComponent,
+        },
+      ]),
+    )
+    host.fromJSON({ ...layout, panels })
+    // Let Dockview repair active tabs and prune empty groups itself.
+    const retired = entries.filter(entry => !entry.renderer)
+    for (const { id } of retired) host.removePanel(id)
+    if (retired.length) persistPortfolioDockviewLayout(host)
   } catch {
     return false
   }

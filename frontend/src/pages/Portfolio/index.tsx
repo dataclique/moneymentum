@@ -773,6 +773,7 @@ const PortfolioPage = () => {
   )
 
   const panelComponents = {
+    retiredPanel: () => null,
     portfolio: (_props: IDockviewPanelProps) => (
       <KeyboardAwareDockviewProviders>
         <div class="portfolio-dockview-panel-body">
@@ -1087,6 +1088,11 @@ const PortfolioPage = () => {
     setDockviewApi(event.api)
 
     const layoutHost: PortfolioLayoutHost = {
+      lookup: findPanelCatalogEntry,
+      removePanel: id => {
+        const panel = event.api.getPanel(id)
+        if (panel) event.api.removePanel(panel)
+      },
       fromJSON: layout => {
         event.api.fromJSON(layout)
       },
@@ -1274,7 +1280,7 @@ const PortfolioPage = () => {
             <VenueBalancesHeader book={book()} />
             <Show when={portfolio.sizingBlocked}>
               <span class="text-amber-500">
-                {portfolio.snapshotWarning} · editing paused
+                {portfolio.snapshotWarning} · live sizing paused
               </span>
             </Show>
             <div class="flex gap-1.5">

@@ -43,14 +43,23 @@ export const post = async (
     cache: "no-store",
     signal: AbortSignal.timeout(20000),
   })
-  if (response.status === 409) {
+  if (response.status >= 500 && path !== "pear") {
+    throw Error(
+      "Moneymentum server unavailable (" +
+        String(response.status) +
+        "). Retry once the backend is running.",
+    )
+  }
+  if (response.status === 409 && path === "sync") {
     throw Error("A newer draft exists. Export your changes before reloading.")
   }
   if (!response.ok) {
     throw Error(
       "Request failed (" +
         String(response.status) +
-        "). Check wallet and Pear authorization.",
+        (path === "pear"
+          ? "). Check Pear authorization."
+          : "). Sign in again with your wallet."),
     )
   }
   return response.json()

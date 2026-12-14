@@ -306,7 +306,7 @@ mod tests {
     async fn revisions_are_wallet_scoped_and_reject_stale_writes() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::raw_sql(include_str!(
-            "../migrations/20260618073808_wallet_sleeves.sql"
+            "../migrations/20261214023042_wallet_sleeves.sql"
         ))
         .execute(&pool)
         .await

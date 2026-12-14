@@ -15,3 +15,10 @@ it("keeps copies unallocated across reloads", () => {
   expect(screen.getByLabelText("Sleeve name")).toHaveValue("Macro")
   expect(screen.getByText(/Macro copy/)).toBeTruthy()
 })
+it("keeps file actions behind the portfolio menu", () => {
+  localStorage.clear()
+  render(() => <SleevePanel />)
+  expect(screen.queryByText("Export")).toBeNull()
+  fireEvent.click(screen.getByLabelText("Portfolio actions"))
+  expect(screen.getByText("Export")).toBeVisible()
+})

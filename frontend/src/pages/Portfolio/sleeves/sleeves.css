@@ -1,10 +1,12 @@
 .sleeves {
   max-height: 72%;
   flex: 0 1 auto;
-  min-height: 84px;
+  min-height: 40px;
+  container-type: inline-size;
   overflow: auto;
   padding: 0 8px;
-  font: 13px/1.45 system-ui;
+  font-size: 12px;
+  line-height: 1.4;
   font-variant-numeric: tabular-nums;
   color: var(--foreground, inherit);
 }
@@ -13,7 +15,7 @@
   background: var(--background, transparent);
   color: inherit;
   border-radius: 5px;
-  padding: 5px 8px;
+  padding: 4px 7px;
   font: inherit;
 }
 .sleeves input {
@@ -112,4 +114,58 @@
 }
 .sleeves td:first-child {
   width: 40%;
+}
+
+.sleeves .toolbar {
+  gap: 6px;
+  margin: 6px 0;
+  flex-wrap: nowrap;
+}
+.sleeves .toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.sleeves .toolbar input {
+  width: 76px;
+  font-variant-numeric: tabular-nums;
+}
+.sleeves .toolbar button {
+  white-space: nowrap;
+}
+.sleeves .allocation {
+  opacity: 0.65;
+  margin-right: auto;
+}
+.sleeves .toolbar .more,
+.sleeves .toolbar .quiet,
+.sleeves .actions :is(button, .file) {
+  border-color: transparent;
+}
+.sleeves .toolbar .more {
+  letter-spacing: 1px;
+}
+.sleeves .actions {
+  border-top: 1px solid #80808040;
+}
+.sleeves [role="status"] {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+@container (max-width:415px) {
+  .sleeves .allocation {
+    display: none;
+  }
+  .sleeves .toolbar label {
+    margin-right: auto;
+  }
+  .sleeves .toolbar {
+    gap: 2px;
+  }
+}
+@container (max-width:290px) {
+  .sleeves .toolbar {
+    flex-wrap: wrap;
+  }
 }

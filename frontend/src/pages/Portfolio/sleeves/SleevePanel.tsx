@@ -122,6 +122,7 @@ export const SleevePanel = (props: { wallet?: string }) => {
       anchor: 0,
     })
   }
+  const [actions, setActions] = createSignal(false)
   const [user, setUser] = createSignal<Session>()
   const [access, setAccess] = createSignal("")
   const [account, choose] = createSignal("")
@@ -183,6 +184,7 @@ export const SleevePanel = (props: { wallet?: string }) => {
     if (result) {
       await login(result.user)
       setAccess(result.access)
+      setActions(true)
     }
   }
   onMount(() => {
@@ -336,9 +338,9 @@ export const SleevePanel = (props: { wallet?: string }) => {
       }}
     >
       <fieldset class="workspace" disabled={busy()}>
-        <div class="strip">
+        <div class="strip toolbar">
           <label>
-            Portfolio gross ${" "}
+            Gross ${" "}
             <input
               type="number"
               min="0"
@@ -348,7 +350,9 @@ export const SleevePanel = (props: { wallet?: string }) => {
               }}
             />
           </label>
-          <b>{allocated().toFixed(2)}% allocated</b>
+          <span class="allocation">
+            {Number(allocated().toFixed(2))}% allocated
+          </span>
           <button
             onClick={() => {
               append(newSleeve(Math.max(0, 100 - allocated())))
@@ -356,38 +360,70 @@ export const SleevePanel = (props: { wallet?: string }) => {
           >
             + Sleeve
           </button>
-          <For each={previous()}>
-            {source => (
+          <Show
+            when={user()}
+            fallback={
               <button
-                onClick={() => {
-                  restore(source)
-                }}
+                class="quiet"
+                title="Sign in with wallet"
+                onClick={() => void run(authenticate)}
               >
-                {source.endsWith("guest") ? "Import guest" : "Import legacy"}
+                Sign in
               </button>
-            )}
-          </For>
-          <button onClick={exportDraft}>Export</button>
-          <label class="file">
-            Import
-            <input
-              type="file"
-              accept=".json"
-              onChange={e => {
-                void importDraft(e.currentTarget.files?.[0])
-                e.currentTarget.value = ""
-              }}
-            />
-          </label>
-        </div>
-        <div class="strip">
-          <button onClick={() => void run(authenticate)}>
-            {user() ? "Reload saved" : "Sign in with wallet"}
+            }
+          >
+            <button class="quiet" onClick={() => void run(cloud)}>
+              Save
+            </button>
+          </Show>
+          <button
+            class="more"
+            aria-label="Portfolio actions"
+            aria-expanded={actions()}
+            title="Files and accounts"
+            onClick={() => setActions(!actions())}
+          >
+            •••
           </button>
+        </div>
+        <div hidden={!actions()} class="actions">
+          <Show when={actions()}>
+            <div class="strip">
+              <For each={previous()}>
+                {source => (
+                  <button
+                    onClick={() => {
+                      restore(source)
+                    }}
+                  >
+                    {source.endsWith("guest")
+                      ? "Import guest"
+                      : "Import legacy"}
+                  </button>
+                )}
+              </For>
+              <button onClick={exportDraft}>Export</button>
+              <label class="file">
+                Import
+                <input
+                  type="file"
+                  accept=".json"
+                  onChange={e => {
+                    void importDraft(e.currentTarget.files?.[0])
+                    e.currentTarget.value = ""
+                  }}
+                />
+              </label>
+              <Show when={user()}>
+                <button onClick={() => void run(authenticate)}>
+                  Reload saved
+                </button>
+              </Show>
+            </div>
+          </Show>
           <Show when={user()} keyed>
             {session => (
               <>
-                <button onClick={() => void run(cloud)}>Save portfolio</button>
                 <Pear
                   user={session}
                   access={access()}
@@ -405,7 +441,9 @@ export const SleevePanel = (props: { wallet?: string }) => {
             Check allocations or repeated contracts {conflicts().join(", ")}
           </p>
         </Show>
-        <p role="status">{message()}</p>
+        <Show when={message()}>
+          <p role="status">{message()}</p>
+        </Show>
         <Index each={draft().sleeves}>
           {(s, i) => (
             <>
@@ -433,6 +471,7 @@ export const SleevePanel = (props: { wallet?: string }) => {
                   Optimize
                 </button>
                 <button
+                  hidden={!account()}
                   disabled={!account()}
                   onClick={() => {
                     select(i)

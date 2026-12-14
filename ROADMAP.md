@@ -151,7 +151,8 @@ flowchart LR
 - [ ] Preserve reachability, domain access, atomic service activation, and
       recoverable candle backups --
       [#312](https://github.com/dataclique/moneymentum/issues/312),
-      [#313](https://github.com/dataclique/moneymentum/issues/313),
+      [#313](https://github.com/dataclique/moneymentum/issues/313)
+      ([domain release #165](https://github.com/dataclique/moneymentum/issues/165)),
       [#422](https://github.com/dataclique/moneymentum/issues/422), and
       [#450](https://github.com/dataclique/moneymentum/issues/450).
 

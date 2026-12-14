@@ -55,7 +55,7 @@ render(
     <QueryClientProvider client={queryClient}>
       <ThemeProvider defaultTheme="dark" storageKey="vite-ui-theme">
         <NetworkProvider>
-          <Router>
+          <Router base={import.meta.env.BASE_URL.replace(/\/$/, "")}>
             <Route path="/" component={() => <Navigate href="/portfolio" />} />
             <Route path="/prototype" component={FullscreenLayout}>
               <Route path="/*" component={PrototypePage} />

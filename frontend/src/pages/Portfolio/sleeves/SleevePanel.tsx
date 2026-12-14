@@ -1,3 +1,7 @@
+import { createConfirmation } from "./confirmation"
+import { Ticker } from "./Ticker"
+import { markets } from "./markets"
+import { createResource } from "solid-js"
 import { ChevronRight, Ellipsis } from "lucide-solid"
 import {
   DropdownMenu,
@@ -58,16 +62,22 @@ export const SleevePanel = (props: { wallet?: string }) => {
       return empty
     }
   }
+  const { ask, Confirmation } = createConfirmation()
+  const [deleted, remember] = createSignal<{ sleeve: Sleeve; index: number }>()
   const [draft, setDraft] = createSignal(load())
   const [selected, select] = createSignal(0)
   const save = (next: Book) => {
     try {
       localStorage.setItem(key, JSON.stringify(S.decodeUnknownSync(book)(next)))
       propose(undefined)
+      remember(undefined)
       setDraft(next)
+
       notify("")
+      return true
     } catch {
       notify("Draft not saved. Check numbers and browser storage.")
+      return false
     }
   }
   const append = (s: Sleeve) => {
@@ -112,7 +122,7 @@ export const SleevePanel = (props: { wallet?: string }) => {
       const data = decode(await file.text())
       if (
         !draft().sleeves.length ||
-        confirm("Replace local drafts with this file?")
+        (await ask("Replace local drafts with this file?"))
       ) {
         save(data)
         select(0)
@@ -132,6 +142,19 @@ export const SleevePanel = (props: { wallet?: string }) => {
   }
   const [actions, setActions] = createSignal(false)
   const [user, setUser] = createSignal<Session>()
+  const [searching, enableSearch] = createSignal(false)
+  const [catalogSearch, { refetch }] = createResource(
+    () => (searching() ? (user()?.token ?? "") : false),
+    markets,
+  )
+  const loadMarkets = () => {
+    if (
+      catalogSearch.error ||
+      (!catalogSearch.loading && catalogSearch()?.partial)
+    ) {
+      void refetch()
+    } else enableSearch(true)
+  }
   const [access, setAccess] = createSignal("")
   const [account, choose] = createSignal("")
   const [busy, setBusy] = createSignal(false)
@@ -172,7 +195,7 @@ export const SleevePanel = (props: { wallet?: string }) => {
     ) {
       if (
         !draft().sleeves.length ||
-        confirm("Load your saved portfolio and replace this browser draft?")
+        (await ask("Load your saved portfolio and replace this browser draft?"))
       ) {
         save(remote.book)
         select(0)
@@ -204,12 +227,12 @@ export const SleevePanel = (props: { wallet?: string }) => {
     ["moneymentum.sleeves.v1", "moneymentum.sleeves.v2.guest"].filter(
       k => k !== key && localStorage.getItem(k),
     )
-  const restore = (source: string) => {
+  const restore = async (source: string) => {
     try {
       const data = decode(localStorage.getItem(source) ?? "")
       if (
         !draft().sleeves.length ||
-        confirm("Replace this draft with the browser copy?")
+        (await ask("Replace this draft with the browser copy?"))
       ) {
         save(data)
         select(0)
@@ -265,12 +288,13 @@ export const SleevePanel = (props: { wallet?: string }) => {
     const basket = snapshot(s, catalog)
     check(s, minima)
     if (
-      confirm(
+      await ask(
         "Save " +
           s.name +
           " to Pear account …" +
           account().slice(-6) +
           "? No orders will be placed.",
+        "Save to Pear",
       )
     ) {
       const name = await gateway(requireUser().token, access(), account()).save(
@@ -345,6 +369,7 @@ export const SleevePanel = (props: { wallet?: string }) => {
         e.stopPropagation()
       }}
     >
+      <Confirmation />
       <fieldset class="workspace" disabled={busy()}>
         <div class="strip toolbar">
           <label>
@@ -401,7 +426,7 @@ export const SleevePanel = (props: { wallet?: string }) => {
                 {source => (
                   <button
                     onClick={() => {
-                      restore(source)
+                      void restore(source)
                     }}
                   >
                     {source.endsWith("guest")
@@ -451,6 +476,33 @@ export const SleevePanel = (props: { wallet?: string }) => {
         </Show>
         <Show when={message()}>
           <p role="status">{message()}</p>
+        </Show>
+        <Show when={deleted()} keyed>
+          {removed => (
+            <div class="strip" role="status">
+              {removed.sleeve.name} removed
+              <button
+                onClick={() => {
+                  const rows = draft().sleeves
+                  if (
+                    save({
+                      ...draft(),
+                      sleeves: [
+                        ...rows.slice(0, removed.index),
+                        removed.sleeve,
+                        ...rows.slice(removed.index),
+                      ],
+                    })
+                  ) {
+                    select(removed.index)
+                    expand(true)
+                  }
+                }}
+              >
+                Undo
+              </button>
+            </div>
+          )}
         </Show>
         <Index each={draft().sleeves}>
           {(s, i) => (
@@ -525,14 +577,18 @@ export const SleevePanel = (props: { wallet?: string }) => {
                       </DropdownMenuItem>
                       <DropdownMenuItem
                         onSelect={() => {
-                          if (confirm("Delete this local sleeve?")) {
+                          const removed = { sleeve: s(), index: i }
+                          if (
                             save({
                               ...draft(),
                               sleeves: draft().sleeves.filter(
-                                (_, i) => i !== selected(),
+                                (_, index) => index !== i,
                               ),
                             })
+                          ) {
+                            remember(removed)
                             select(0)
+                            configure(false)
                           }
                         }}
                       >
@@ -561,13 +617,14 @@ export const SleevePanel = (props: { wallet?: string }) => {
                           {(l, i) => (
                             <tr>
                               <td>
-                                <input
-                                  aria-label="Contract"
-                                  placeholder="Ticker"
+                                <Ticker
+                                  label="Contract"
+                                  catalog={catalogSearch}
+                                  load={loadMarkets}
                                   value={l().ticker}
-                                  onChange={e => {
+                                  commit={ticker => {
                                     leg(i, {
-                                      ticker: e.currentTarget.value.trim(),
+                                      ticker,
                                       market: null,
                                       rates: null,
                                     })
@@ -822,11 +879,16 @@ export const SleevePanel = (props: { wallet?: string }) => {
                     <div class="strip">
                       <label>
                         Benchmark{" "}
-                        <input
+                        <Ticker
+                          label="Benchmark"
+                          catalog={catalogSearch}
+                          load={loadMarkets}
                           value={current().benchmark}
-                          onChange={e => {
+                          commit={ticker => {
                             change({
-                              benchmark: e.currentTarget.value,
+                              benchmark: ticker,
+                              anchor: 0,
+                              sample: undefined,
                               legs: current().legs.map(l => ({
                                 ...l,
                                 market: null,

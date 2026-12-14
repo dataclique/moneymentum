@@ -270,3 +270,39 @@
 .sleeves .leg-grid tr > :nth-child(3) {
   padding-inline: 5px;
 }
+.ticker-menu {
+  position: fixed;
+  z-index: 1000;
+  width: min(260px, calc(100vw - 8px));
+  background: var(--popover);
+  color: var(--popover-foreground);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 6px 20px #0003;
+  padding: 4px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.ticker-menu [role="listbox"] {
+  max-height: 196px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ticker-menu [role="option"],
+.ticker-menu [role="status"] {
+  padding: 6px 8px;
+  display: flex;
+  justify-content: space-between;
+}
+.ticker-menu [role="option"] {
+  cursor: pointer;
+  border-radius: 4px;
+}
+.ticker-menu [role="option"]:is(:hover, [aria-selected="true"]) {
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+.ticker-menu span,
+.ticker-menu [role="status"] {
+  color: var(--muted-foreground);
+}

@@ -123,6 +123,20 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it("reconnects after the options hub becomes available", async () => {
+  const fetch = installVenue(bootstrap, snapshot)
+  fetch.mockResolvedValueOnce(new Response(null, { status: 503 }))
+  render(() => <Probe />)
+  await waitFor(
+    () => {
+      expect(TestEventSource.instances).toHaveLength(1)
+    },
+    { timeout: 3000 },
+  )
+  expect(screen.getByTestId("error").textContent).toBe("")
+  expect(screen.getByTestId("loaded").textContent).toBe("true")
+})
+
 describe.each(["bootstrap", "snapshot"])("%s initialization errors", stage => {
   it.each([
     {

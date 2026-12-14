@@ -27,7 +27,7 @@ markets_refresh_token = "local-markets-refresh-token"
 # standalone `derive_cli` binary.
 [derive]
 port = 8100
-rest_base_url = "https://api.lyra.finance"
-ws_url = "wss://api.lyra.finance/ws"
-testnet_rest_base_url = "https://api-demo.lyra.finance"
-testnet_ws_url = "wss://api-demo.lyra.finance/ws"
+rest_base_url = "https://api.derive.xyz/v3"
+ws_url = "wss://api.derive.xyz/v3/ws"
+testnet_rest_base_url = "https://testnet.api.derive.xyz/v3"
+testnet_ws_url = "wss://testnet.api.derive.xyz/v3/ws"

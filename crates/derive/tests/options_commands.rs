@@ -86,10 +86,10 @@ async fn instruments(
     (
         status,
         Json(
-            json!({"result": venue.expiries.iter().enumerate().map(|(index, expiry)| json!({
+            json!({"result": {"pagination": {"num_pages": 1}, "instruments": venue.expiries.iter().enumerate().map(|(index, expiry)| json!({
         "instrument_name": format!("{asset}-{index}-C"), "is_active": true,
         "option_details": {"option_type": "C", "strike": "65000", "expiry": expiry}
-    })).collect::<Vec<_>>()}),
+    })).collect::<Vec<_>>()}}),
         ),
     )
 }
@@ -123,15 +123,15 @@ impl Fixture {
         let rest = serve_http(
             Router::new()
                 .route(
-                    "/public/get_all_currencies",
+                    "/public/get_all_live_instruments",
                     post(|| async {
                         Json(json!({"result": [
-                            {"currency": "BTC", "instrument_types": ["option"]},
-                            {"currency": "ETH", "instrument_types": ["option"]}
+                            "BTC-20271231-65000-C",
+                            "ETH-20271231-65000-C"
                         ]}))
                     }),
                 )
-                .route("/public/get_instruments", post(instruments))
+                .route("/public/get_all_instruments", post(instruments))
                 .route("/public/get_tickers", post(tickers))
                 .with_state(Arc::clone(&venue)),
         )

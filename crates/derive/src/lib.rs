@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Json;
@@ -13,7 +13,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response, sse::Event, sse::Sse};
 use axum::routing::{get, post};
 use chrono::{DateTime, TimeZone, Utc};
-use futures::{SinkExt, Stream, StreamExt, stream};
+use futures::{SinkExt, Stream, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -26,7 +26,6 @@ use url::Url;
 
 const ATM_TOLERANCE: f64 = 0.005;
 const DEFAULT_ASSET: &str = "BTC";
-const OPTION_ASSET_PROBE_CONCURRENCY: usize = 8;
 const TICKER_SLIM_INTERVAL_MS: &str = "100";
 const SUBSCRIBE_CHANNELS_PER_MESSAGE: usize = 25;
 const CATALOGUE_REFRESH_INTERVAL: Duration = Duration::from_mins(1);
@@ -88,10 +87,15 @@ struct InstrumentDto {
     option_details: Option<OptionDetailsDto>,
 }
 
-#[derive(Debug, Deserialize)]
-struct CurrencyDto {
-    currency: String,
-    instrument_types: Vec<String>,
+#[derive(Deserialize)]
+struct InstrumentPage {
+    instruments: Vec<InstrumentDto>,
+    pagination: Pagination,
+}
+
+#[derive(Deserialize)]
+struct Pagination {
+    num_pages: u32,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -352,19 +356,20 @@ impl Drop for DeriveState {
     }
 }
 
-/// Dual-network hubs: one websocket process per Derive deployment.
+type HubSlot = Arc<OnceLock<Arc<DeriveState>>>;
+
 struct DeriveNetworksState {
-    mainnet: Result<Arc<DeriveState>, DeriveError>,
-    testnet: Result<Arc<DeriveState>, DeriveError>,
+    mainnet: HubSlot,
+    testnet: HubSlot,
 }
 
 impl DeriveNetworksState {
     fn for_network(&self, network: DeriveNetwork) -> Result<&Arc<DeriveState>, StatusCode> {
         match network {
-            DeriveNetwork::Mainnet => self.mainnet.as_ref(),
-            DeriveNetwork::Testnet => self.testnet.as_ref(),
+            DeriveNetwork::Mainnet => self.mainnet.get(),
+            DeriveNetwork::Testnet => self.testnet.get(),
         }
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
     }
 }
 
@@ -409,25 +414,32 @@ async fn fetch_options_catalogue(
     asset: &str,
 ) -> Result<OptionsCatalogue, DeriveError> {
     let rest_url = format!(
-        "{}/public/get_instruments",
+        "{}/public/get_all_instruments",
         rest_base_url.as_str().trim_end_matches('/')
     );
-    let payload = json!({
-        "currency": asset,
-        "instrument_type": "option",
-        "expired": false
-    });
-
-    let response: RpcResponse<Vec<InstrumentDto>> = http
-        .post(&rest_url)
-        .json(&payload)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-
-    catalogue_from_instruments(response.result, Utc::now().timestamp())
+    let mut rows = Vec::new();
+    for page in 1..=u32::MAX {
+        let response: RpcResponse<InstrumentPage> = http
+            .post(&rest_url)
+            .json(&json!({
+                "currency": asset,
+                "instrument_type": "option",
+                "expired": false,
+                "page": page,
+                "page_size": 1000
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let result = response.result;
+        rows.extend(result.instruments);
+        if page >= result.pagination.num_pages {
+            break;
+        }
+    }
+    catalogue_from_instruments(rows, Utc::now().timestamp())
 }
 
 fn is_open_expiry(expiry_unix: i64, now_unix: i64) -> bool {
@@ -553,6 +565,20 @@ struct DiscoveredOptionAssets {
     default_catalogue: OptionsCatalogue,
 }
 
+// Derive option names end in -YYYYMMDD-strike-C/P. Other live instruments
+// share the same endpoint, including perpetuals and spot markets.
+fn option_underlying(name: &str) -> Option<&str> {
+    let mut parts = name.rsplitn(4, '-');
+    if !matches!(parts.next()?, "C" | "P") {
+        return None;
+    }
+    let _strike = parts.next()?;
+    let date = parts.next()?;
+    let asset = parts.next()?;
+    (date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()) && !asset.is_empty())
+        .then_some(asset)
+}
+
 /// Currencies Derive lists as option underlyings that currently have at least
 /// one active expiry. Prefer [`DEFAULT_ASSET`] as the first entry when present.
 /// The default asset's catalogue is returned so [`spawn_options_hub`] does not
@@ -562,10 +588,10 @@ async fn fetch_option_assets(
     rest_base_url: &Url,
 ) -> Result<DiscoveredOptionAssets, DeriveError> {
     let rest_url = format!(
-        "{}/public/get_all_currencies",
+        "{}/public/get_all_live_instruments",
         rest_base_url.as_str().trim_end_matches('/')
     );
-    let response: RpcResponse<Vec<CurrencyDto>> = http
+    let response: RpcResponse<Vec<String>> = http
         .post(&rest_url)
         .json(&json!({}))
         .send()
@@ -573,79 +599,26 @@ async fn fetch_option_assets(
         .error_for_status()?
         .json()
         .await?;
-
-    let mut candidates = response
+    let mut assets = response
         .result
+        .iter()
+        .filter_map(|name| option_underlying(name))
+        .collect::<BTreeSet<_>>()
         .into_iter()
-        .filter(|row| {
-            row.instrument_types
-                .iter()
-                .any(|instrument_type| instrument_type == "option")
-        })
-        .map(|row| row.currency)
+        .map(str::to_owned)
         .collect::<Vec<_>>();
-    candidates.sort();
-    candidates.dedup();
-
-    let probe_client = http.clone();
-    let probe_base_url = rest_base_url.clone();
-    let probed: Vec<(String, Result<OptionsCatalogue, DeriveError>)> = stream::iter(candidates)
-        .map(|currency| {
-            let http = probe_client.clone();
-            let rest_base_url = probe_base_url.clone();
-            async move {
-                let catalogue = fetch_options_catalogue(&http, &rest_base_url, &currency).await;
-                (currency, catalogue)
-            }
-        })
-        .buffer_unordered(OPTION_ASSET_PROBE_CONCURRENCY)
-        .collect()
-        .await;
-
-    let mut active = Vec::new();
-    for (currency, catalogue_result) in probed {
-        match catalogue_result {
-            Ok(catalogue) if catalogue_has_active_options(&catalogue) => {
-                active.push((currency, catalogue));
-            }
-            Ok(_) => {
-                debug!(currency = %currency, "skipping option currency with no active expiries");
-            }
-            Err(error) => {
-                warn!(
-                    currency = %currency,
-                    error = %error,
-                    "skipping option currency after catalogue probe failed"
-                );
-            }
-        }
+    if let Some(index) = assets.iter().position(|name| name == DEFAULT_ASSET) {
+        assets.swap(0, index);
     }
-
-    if active.is_empty() {
+    let asset = assets.first().ok_or_else(|| DeriveError::Api {
+        message: "Derive returned no live options".to_owned(),
+    })?;
+    let default_catalogue = fetch_options_catalogue(http, rest_base_url, asset).await?;
+    if !catalogue_has_active_options(&default_catalogue) {
         return Err(DeriveError::Api {
-            message: "derive returned no option currencies with active instruments".to_string(),
+            message: format!("No active expiries for {asset}"),
         });
     }
-
-    active.sort_by(|left, right| left.0.cmp(&right.0));
-    if let Some(default_index) = active
-        .iter()
-        .position(|(asset, _catalogue)| asset == DEFAULT_ASSET)
-    {
-        active.swap(0, default_index);
-    }
-
-    let assets = active
-        .iter()
-        .map(|(asset, _catalogue)| asset.clone())
-        .collect::<Vec<_>>();
-    let default_catalogue = active
-        .into_iter()
-        .next()
-        .map(|(_asset, catalogue)| catalogue)
-        .ok_or_else(|| DeriveError::Api {
-            message: "derive returned no option currencies with active instruments".to_string(),
-        })?;
 
     debug!(
         count = assets.len(),
@@ -1599,39 +1572,52 @@ async fn spawn_options_hub(
     Ok(state)
 }
 
-/// Options chain routes + background Derive websocket hubs (mainnet + testnet).
-///
-/// Paths match what the frontend hits through the Vite `/api` proxy
-/// (`/derive/options/...?network=`). No CORS layer -- same-origin via the proxy,
-/// same as the rest of moneymentum. For a standalone process with its own port,
-/// use [`derive_app`].
-///
-/// # Errors
-///
-/// Returns [`DeriveError`] when both networks fail to initialize. A failed
-/// network returns HTTP 503 without disabling the other network's routes.
+async fn start_network(rest: Url, ws: Url, network: DeriveNetwork) -> HubSlot {
+    let slot = Arc::new(OnceLock::new());
+    match spawn_options_hub(rest.clone(), ws.clone(), network).await {
+        Ok(state) => {
+            let _ = slot.set(state);
+        }
+        Err(error) => {
+            warn!(?network, %error, "Derive discovery failed, retrying in background");
+            let owner = Arc::downgrade(&slot);
+            tokio::spawn(async move {
+                let mut delay = Duration::from_secs(2);
+                loop {
+                    tokio::time::sleep(delay).await;
+                    if owner.strong_count() == 0 {
+                        return;
+                    }
+                    match spawn_options_hub(rest.clone(), ws.clone(), network).await {
+                        Ok(state) => {
+                            if let Some(slot) = owner.upgrade() {
+                                let _ = slot.set(state);
+                                info!(?network, "Derive options recovered");
+                            }
+                            return;
+                        }
+                        Err(error) => {
+                            delay = (delay * 2).min(Duration::from_mins(1));
+                            warn!(?network, %error, ?delay, "retrying Derive discovery");
+                        }
+                    }
+                }
+            });
+        }
+    }
+    slot
+}
+
+/// Mount both networks. Unavailable networks return 503 until discovery succeeds.
 pub async fn derive_options_router(config: DeriveConfig) -> Result<Router, DeriveError> {
     let (mainnet, testnet) = tokio::join!(
-        spawn_options_hub(config.rest_base_url, config.ws_url, DeriveNetwork::Mainnet),
-        spawn_options_hub(
+        start_network(config.rest_base_url, config.ws_url, DeriveNetwork::Mainnet),
+        start_network(
             config.testnet_rest_base_url,
             config.testnet_ws_url,
             DeriveNetwork::Testnet
         ),
     );
-    for (network, result) in [
-        (DeriveNetwork::Mainnet, &mainnet),
-        (DeriveNetwork::Testnet, &testnet),
-    ] {
-        if let Err(error) = result {
-            warn!(?network, error = %error, "derive options network unavailable");
-        }
-    }
-    if mainnet.is_err() && testnet.is_err() {
-        return Err(DeriveError::Api {
-            message: "neither Derive network could initialize".to_string(),
-        });
-    }
     let networks = Arc::new(DeriveNetworksState { mainnet, testnet });
 
     Ok(Router::new()
@@ -1695,8 +1681,13 @@ mod tests {
         connection: TestConnection,
     ) {
         let venue = serve_test_router(Router::new().route(
-            "/public/get_instruments",
-            post(move || async move { (status, Json(json!({"result": []}))) }),
+            "/public/get_all_instruments",
+            post(move || async move {
+                (
+                    status,
+                    Json(json!({"result": {"instruments": [], "pagination": {"num_pages": 1}}})),
+                )
+            }),
         ))
         .await;
         let catalogue = catalogue_from_instruments(
@@ -2087,18 +2078,80 @@ mod tests {
         TestServer { url, task }
     }
 
-    async fn test_rest_venue() -> TestServer {
+    fn venue_routes() -> Router {
         let router = Router::new()
-            .route("/public/get_all_currencies", post(|| async {
-                Json(json!({"result": [{"currency": "BTC", "instrument_types": ["option"]}]}))
+            .route("/public/get_all_live_instruments", post(|| async {
+                Json(json!({"result": ["BTC-20271231-65000-C"]}))
             }))
-            .route("/public/get_instruments", post(|| async {
-                Json(json!({"result": [{
+            .route("/public/get_all_instruments", post(|| async {
+                Json(json!({"result": {"pagination": {"num_pages": 1}, "instruments": [{
                     "instrument_name": "BTC-C", "is_active": true,
                     "option_details": {"option_type": "C", "strike": "65000", "expiry": Utc::now().timestamp() + 3600}
-                }]}))
+                }]}}))
             }));
-        serve_test_router(router).await
+        router
+    }
+
+    async fn test_rest_venue() -> TestServer {
+        serve_test_router(venue_routes()).await
+    }
+
+    #[tokio::test]
+    async fn both_networks_recover_after_initial_outage() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let offline = Arc::new(AtomicBool::new(true));
+        let unavailable = Arc::clone(&offline);
+        let venue = serve_test_router(venue_routes().layer(middleware::from_fn(
+            move |request: Request<Body>, next: Next| {
+                let down = unavailable.load(Relaxed);
+                async move {
+                    if down {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        next.run(request).await
+                    }
+                }
+            },
+        )))
+        .await;
+        let ws = Url::parse("ws://127.0.0.1:1").expect("WS URL");
+        let router = derive_options_router(DeriveConfig {
+            port: 0,
+            rest_base_url: venue.url.clone(),
+            testnet_rest_base_url: venue.url.clone(),
+            ws_url: ws.clone(),
+            testnet_ws_url: ws,
+        })
+        .await
+        .expect("mount unavailable routes");
+        let app = serve_test_router(router).await;
+        let client = build_http_client().expect("client");
+        for expected in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK] {
+            for network in ["mainnet", "testnet"] {
+                let url = app
+                    .url
+                    .join(&format!("derive/options/bootstrap?network={network}"))
+                    .expect("URL");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let status = client
+                            .get(url.clone())
+                            .send()
+                            .await
+                            .expect("response")
+                            .status();
+                        if status == expected {
+                            break;
+                        }
+                        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("network recovered");
+            }
+            offline.store(false, Relaxed);
+        }
     }
 
     async fn assert_one_network_remains_available(healthy: DeriveNetwork) {
@@ -2214,31 +2267,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aggregate_discovery_is_bounded_across_many_slow_currency_probes() {
+    async fn discovery_is_bounded_and_does_not_probe_every_currency() {
         let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed_probes = Arc::clone(&probes);
-        let router =
-            Router::new()
-                .route(
-                    "/public/get_all_currencies",
-                    post(|| async {
-                        let currencies = (0..56).map(|index| json!({
-                    "currency": format!("ASSET{index}"), "instrument_types": ["option"]
-                })).collect::<Vec<_>>();
-                        Json(json!({"result": currencies}))
-                    }),
-                )
-                .route(
-                    "/public/get_instruments",
-                    post(move || {
-                        let probes = Arc::clone(&observed_probes);
-                        async move {
-                            probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            tokio::time::sleep(Duration::from_secs(6)).await;
-                            Json(json!({"result": []}))
-                        }
-                    }),
-                );
+        let router = Router::new()
+            .route(
+                "/public/get_all_live_instruments",
+                post(|| async {
+                    let currencies = (0..56)
+                        .map(|index| format!("ASSET{index}-20271231-1-C"))
+                        .collect::<Vec<_>>();
+                    Json(json!({"result": currencies}))
+                }),
+            )
+            .route(
+                "/public/get_all_instruments",
+                post(move || {
+                    let probes = Arc::clone(&observed_probes);
+                    async move {
+                        probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                        Json(json!({"result": []}))
+                    }
+                }),
+            );
         let venue = serve_test_router(router).await;
         let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2260,13 +2312,13 @@ mod tests {
         )
         .await;
         assert!(
-            probes.load(std::sync::atomic::Ordering::Relaxed) >= 16,
+            probes.load(std::sync::atomic::Ordering::Relaxed) == 2,
             "both networks must enter concurrent discovery"
         );
         assert!(
             result
                 .expect("aggregate discovery must finish before the outer deadline")
-                .is_err()
+                .is_ok()
         );
     }
 

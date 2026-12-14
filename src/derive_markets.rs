@@ -16,8 +16,8 @@ use url::Url;
 
 use crate::dataframe::DataFrameError;
 
-pub(crate) const DERIVE_MAINNET_BASE_URL: &str = "https://api.lyra.finance";
-pub(crate) const DERIVE_TESTNET_BASE_URL: &str = "https://api-demo.lyra.finance";
+pub(crate) const DERIVE_MAINNET_BASE_URL: &str = "https://api.derive.xyz/v3";
+pub(crate) const DERIVE_TESTNET_BASE_URL: &str = "https://testnet.api.derive.xyz/v3";
 
 const INSTRUMENT_PAGE_SIZE: u32 = 1000;
 

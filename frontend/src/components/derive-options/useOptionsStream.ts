@@ -11,7 +11,7 @@ import * as Effect from "effect/Effect"
 import * as Either from "effect/Either"
 
 import type { NetworkMode } from "@/contexts/wallet-context"
-import { getErrorMessage } from "@/lib/error-message"
+import { getErrorMessage, isTransientRequestError } from "@/lib/error-message"
 import { NetworkError } from "@/lib/http"
 import * as deriveService from "@/services/derive/options"
 
@@ -410,6 +410,8 @@ export const useOptionsStream = (
     selectionBridge.clear()
     setBook(reconcile(emptyQuoteBook()))
 
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    let retryDelay = 1000
     const initialize = async () => {
       try {
         const boot = await Effect.runPromise(
@@ -519,6 +521,17 @@ export const useOptionsStream = (
           return
         }
         setErrorMessage(getErrorMessage(error))
+        if (isTransientRequestError(error)) {
+          retryTimer = setTimeout(() => {
+            if (
+              !loadWasCancelled() &&
+              selectionRevision === initializationRevision
+            ) {
+              void initialize()
+            }
+          }, retryDelay)
+          retryDelay = Math.min(30000, retryDelay * 2)
+        }
       } finally {
         if (
           !loadWasCancelled() &&
@@ -532,6 +545,7 @@ export const useOptionsStream = (
     void initialize()
 
     onCleanup(() => {
+      clearTimeout(retryTimer)
       load.cancelled = true
       controller.abort()
       expirySwitchInFlightRef.postAbort?.abort()

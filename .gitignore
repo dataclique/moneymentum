@@ -19,6 +19,3 @@
 .worktrees/
 .tmp/
 .vscode/settings.json
-.terraform/
-tfplan
-*.tfplan

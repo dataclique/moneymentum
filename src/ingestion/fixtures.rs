@@ -1,25 +1,23 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use event_sorcery::{Projection, Store, StoreBuilder};
 use rust_decimal_macros::dec;
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqlitePoolOptions;
-
-use crate::candle::Candle;
-use crate::finance::{Market, Symbol, hyperliquid_swap_ccxt_symbol};
-use crate::funding::FundingRate;
-use crate::hyperliquid::{Hyperliquid, HyperliquidError};
-use crate::market_catalog::MarketCatalog;
-use crate::market_enablement::MarketEnablement;
-use crate::market_metadata::MarketMetadata;
-use crate::timeframe::Timeframe;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::job::IngestionJobContext;
 use super::run::IngestionRun;
 use super::services::IngestionServices;
+use crate::candle::Candle;
+use crate::finance::{Market, archive_base_ticker, hyperliquid_archive_swap_symbol};
+use crate::funding::FundingRate;
+use crate::hyperliquid::{HistoryMode, Hyperliquid, HyperliquidError};
+use crate::market_catalog::MarketCatalog;
+use crate::market_enablement::MarketEnablement;
+use crate::market_metadata::MarketMetadata;
+use crate::timeframe::Timeframe;
 
 pub(crate) struct MockHyperliquid {
     pub(crate) fetch_market_metadata_calls: Option<Arc<AtomicU32>>,
@@ -81,8 +79,8 @@ impl Hyperliquid for MockHyperliquid {
             low: 95.0,
             close: 102.0,
             volume: 1000.0,
-            market: hyperliquid_swap_ccxt_symbol(market.as_str()),
-            symbol: Symbol::from_raw(market.as_str()),
+            market: hyperliquid_archive_swap_symbol(market.as_str()),
+            ticker: archive_base_ticker(market.as_str()),
         }])
     }
 
@@ -94,7 +92,7 @@ impl Hyperliquid for MockHyperliquid {
         Ok(vec![FundingRate {
             timestamp: Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
             rate: dec!(0.0001),
-            symbol: Symbol::from_raw(market.as_str()),
+            symbol: archive_base_ticker(market.as_str()),
         }])
     }
 }
@@ -155,6 +153,7 @@ pub(crate) async fn test_services_with_hyperliquid(
         .unwrap();
 
     IngestionServices {
+        history_mode: HistoryMode::Incremental,
         hyperliquid,
         data_dir: unique_test_data_dir(),
         max_concurrent_requests: 10,

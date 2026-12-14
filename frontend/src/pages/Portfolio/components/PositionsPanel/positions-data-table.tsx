@@ -257,7 +257,10 @@ export const PositionsDataTable = (
 
   // createEffect: keep keyboard navigation order in sync with displayed rows
   createEffect(() => {
-    const symbols = rowSymbols()
+    const symbols = rowSymbols().filter(symbol => {
+      const position = local.meta.targetPortfolio[symbol]
+      return !(position?.kind === "perp" && position.readOnly)
+    })
     keyboard?.setPortfolioSymbolOrder(symbols)
     if (keyboard?.focusedPanel() === "portfolio") {
       keyboard.ensurePortfolioSelection()
@@ -269,7 +272,16 @@ export const PositionsDataTable = (
       <table class="min-w-full w-max table-fixed">
         <colgroup>
           <For each={tableColumnIds()}>
-            {columnId => <col class={positionColumnWidthClass(columnId)} />}
+            {columnId => (
+              <col
+                class={
+                  columnId === "side" &&
+                  local.data().some(row => row.position.kind === "option")
+                    ? "w-[18rem]"
+                    : positionColumnWidthClass(columnId)
+                }
+              />
+            )}
           </For>
         </colgroup>
         <thead class="sticky top-0 z-20 bg-muted/90">

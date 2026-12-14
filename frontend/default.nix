@@ -24,6 +24,12 @@ in
     // {
       pname = "moneymentum-frontend";
 
+      # The release uses Vite aliases under top-level node_modules, as in CI.
+      bunInstallFlags = [
+        "--linker=hoisted"
+        "--frozen-lockfile"
+      ];
+
       buildPhase = ''
         bun run build
       '';

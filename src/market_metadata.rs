@@ -6,14 +6,14 @@
 //! module ties them together. The tradable set is catalog listings minus
 //! operator disables -- a join over two projections, which makes "a refresh
 //! never clobbers an operator disable" a structural guarantee rather than a
-//! careful merge (the bug the old `markets.csv` left-join had to avoid by hand).
-
-use std::collections::BTreeSet;
+//! careful merge (the bug the old `market_hyperliquid.csv` left-join had to
+//! avoid by hand).
 
 use chrono::{DateTime, Utc};
 use event_sorcery::{Projection, ProjectionError, SendError, Store};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use std::collections::BTreeSet;
+use tracing::{debug, info, warn};
 
 use crate::finance::{self, CcxtSymbol, Market, Symbol};
 use crate::hyperliquid::{Hyperliquid, HyperliquidError};
@@ -115,8 +115,8 @@ pub(crate) enum RefreshError {
     Enablement(#[from] ProjectionError<MarketEnablement>),
 }
 
-/// Refreshes the Hyperliquid universe from the live exchange and returns the
-/// tradable markets: every listed market the operator has not disabled.
+/// Refresh the native trading catalog and return enabled history sources.
+/// Builder contracts are data sources only. They must never inherit native asset IDs.
 ///
 /// Returned [`Market`] values keep the exchange-native coin casing from the
 /// live fetch. Hyperliquid's `candleSnapshot` and `fundingHistory` info
@@ -130,7 +130,7 @@ pub(crate) async fn refresh_markets(
     catalog: &Store<MarketCatalog>,
     catalog_projection: &Projection<MarketCatalog>,
     enablement_projection: &Projection<MarketEnablement>,
-) -> Result<Vec<Market>, RefreshError> {
+) -> Result<(Vec<Market>, Option<HyperliquidError>), RefreshError> {
     let fetched = client.fetch_market_metadata().await?;
     let observed: Vec<CatalogMarket> = fetched
         .iter()
@@ -160,22 +160,33 @@ pub(crate) async fn refresh_markets(
         .map(|(id, _): (MarketId, MarketEnablement)| id.into_symbol())
         .collect();
 
-    let tradable: Vec<Market> = fetched
-        .iter()
-        .filter(|market| !disabled.contains(&Symbol::from_raw(market.symbol.as_str())))
-        .map(|market| market.symbol.clone())
+    let (builders, failure) = match client.fetch_builder_markets().await {
+        Ok(markets) => (markets, None),
+        Err(error) => {
+            warn!(%error, "builder discovery failed, continuing native ingestion");
+            (Vec::new(), Some(error))
+        }
+    };
+
+    let history_markets: Vec<Market> = fetched
+        .into_iter()
+        .map(|market| market.symbol)
+        .chain(builders)
+        .filter(|market| !disabled.contains(&Symbol::from_raw(market.as_str())))
         .collect();
 
     let observed_at = catalog_projection
         .load(&VenueRef::Hyperliquid)
         .await?
         .map(|catalog| catalog.observed_at());
+
     info!(
-        markets = fetched.len(),
+        markets = history_markets.len(),
         observed_at = ?observed_at,
         "markets metadata refreshed"
     );
-    Ok(tradable)
+
+    Ok((history_markets, failure))
 }
 
 /// The tradable markets of a venue: catalog listings minus operator disables.
@@ -262,6 +273,7 @@ mod tests {
     }
 
     struct StubClient {
+        builders: Vec<Market>,
         metadata: Vec<MarketMetadata>,
     }
 
@@ -269,6 +281,10 @@ mod tests {
     impl Hyperliquid for StubClient {
         async fn fetch_market_metadata(&self) -> Result<Vec<MarketMetadata>, HyperliquidError> {
             Ok(self.metadata.clone())
+        }
+
+        async fn fetch_builder_markets(&self) -> Result<Vec<Market>, HyperliquidError> {
+            Ok(self.builders.clone())
         }
 
         async fn fetch_candles(
@@ -321,12 +337,43 @@ mod tests {
         markets.iter().map(Market::as_str).collect()
     }
 
+    #[tokio::test]
+    async fn builder_history_respects_disables_without_changing_trading_catalog() {
+        let (catalog, projection, enablement, flags) = market_stores().await;
+        let client = StubClient {
+            metadata: vec![metadata("BTC", 50, 0)],
+            builders: vec![
+                Market::new("xyz:NVDA".into()),
+                Market::new("io:NVDA".into()),
+            ],
+        };
+        enablement
+            .send(
+                &MarketId::new(VenueRef::Hyperliquid, Symbol::from_raw("xyz:NVDA")),
+                MarketEnablementCommand::Disable { reason: None },
+            )
+            .await
+            .unwrap();
+        let (history, failure) = refresh_markets(&client, &catalog, &projection, &flags)
+            .await
+            .unwrap();
+        assert!(failure.is_none());
+        assert_eq!(symbols(&history), vec!["BTC", "io:NVDA"]);
+        let native = projection
+            .load(&VenueRef::Hyperliquid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(native.markets().len(), 1);
+    }
+
     #[traced_test]
     #[tokio::test]
     async fn refresh_preserves_exchange_native_market_casing() {
         let (catalog, catalog_projection, _enablement, enablement_projection) =
             market_stores().await;
         let client = StubClient {
+            builders: vec![],
             metadata: vec![
                 metadata("BTC", 50, 0),
                 metadata("kPEPE", 10, 1),
@@ -334,7 +381,7 @@ mod tests {
             ],
         };
 
-        let tradable = refresh_markets(
+        let (history_markets, _) = refresh_markets(
             &client,
             &catalog,
             &catalog_projection,
@@ -343,7 +390,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(symbols(&tradable), vec!["BTC", "kPEPE", "kSHIB"]);
+        assert_eq!(symbols(&history_markets), vec!["BTC", "kPEPE", "kSHIB"]);
         assert!(crate::logs_contain_at(
             Level::INFO,
             &["markets metadata refreshed"]
@@ -356,10 +403,11 @@ mod tests {
         let (catalog, catalog_projection, enablement, enablement_projection) =
             market_stores().await;
         let client = StubClient {
+            builders: vec![],
             metadata: vec![metadata("BTC", 50, 0), metadata("ETH", 25, 1)],
         };
 
-        let tradable = refresh_markets(
+        let (history_markets, _) = refresh_markets(
             &client,
             &catalog,
             &catalog_projection,
@@ -367,7 +415,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(symbols(&tradable), vec!["BTC", "ETH"]);
+        assert_eq!(symbols(&history_markets), vec!["BTC", "ETH"]);
         assert!(crate::logs_contain_at(
             Level::INFO,
             &["markets metadata refreshed"]
@@ -382,7 +430,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tradable = refresh_markets(
+        let (history_markets, _) = refresh_markets(
             &client,
             &catalog,
             &catalog_projection,
@@ -390,7 +438,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(symbols(&tradable), vec!["ETH"]);
+        assert_eq!(symbols(&history_markets), vec!["ETH"]);
     }
 
     #[traced_test]
@@ -399,6 +447,7 @@ mod tests {
         let (catalog, catalog_projection, _enablement, enablement_projection) =
             market_stores().await;
         let client = StubClient {
+            builders: vec![],
             metadata: vec![
                 metadata("BTC", 50, 0),
                 metadata("ETH", 25, 1),
@@ -406,7 +455,7 @@ mod tests {
             ],
         };
 
-        let tradable = refresh_markets(
+        let (history_markets, _) = refresh_markets(
             &client,
             &catalog,
             &catalog_projection,
@@ -415,7 +464,7 @@ mod tests {
         .await
         .unwrap();
 
-        let mut discovered = symbols(&tradable);
+        let mut discovered = symbols(&history_markets);
         discovered.sort_unstable();
         assert_eq!(discovered, vec!["BTC", "ETH", "SOL"]);
         assert!(crate::logs_contain_at(
@@ -430,6 +479,7 @@ mod tests {
         let (catalog, catalog_projection, enablement, enablement_projection) =
             market_stores().await;
         let client = StubClient {
+            builders: vec![],
             metadata: vec![metadata("BTC", 50, 0), metadata("ETH", 25, 1)],
         };
         refresh_markets(

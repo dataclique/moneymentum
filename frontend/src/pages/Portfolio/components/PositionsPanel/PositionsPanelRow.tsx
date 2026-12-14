@@ -19,7 +19,14 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { cn } from "@/lib/cn"
 import type { OrderSide } from "@/hooks/useTrading"
-import { MIN_USD, type PortfolioInterface } from "../../hooks/usePortfolioState"
+import deriveIconUrl from "@/assets/venues/derive.png"
+import hyperliquidIconUrl from "@/assets/venues/hyperliquid.png"
+import {
+  MIN_USD,
+  isPerpPosition,
+  type PortfolioInterface,
+  type PortfolioVenue,
+} from "../../hooks/usePortfolioState"
 import {
   betaClassName,
   formatDecimal,
@@ -65,10 +72,22 @@ export interface PositionRowMetrics {
 }
 const LEVERAGE_KEYBOARD_ENTRY_TIMEOUT_MS = 1_000
 
+const positionInputClass = cn(
+  "text-right font-mono text-[11px] rounded border border-border bg-transparent px-1 py-0.5",
+  "[appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none",
+  "[&::-webkit-outer-spin-button]:appearance-none",
+)
+
 const getSideBadgeClass = (side: OrderSide) =>
   side === "buy"
     ? "bg-green-500/20 text-green-500"
     : "bg-red-500/20 text-red-500"
+
+const venueIconUrl = (venue: PortfolioVenue): string =>
+  venue === "hyperliquid" ? hyperliquidIconUrl : deriveIconUrl
+
+const venueLabel = (venue: PortfolioVenue): string =>
+  venue === "hyperliquid" ? "Hyperliquid" : "Derive"
 
 export const PositionsPanelRow = (props: {
   symbol: string
@@ -105,6 +124,7 @@ export const PositionsPanelRow = (props: {
     return new Decimal(notional()).div(props.totalNotional).mul(100).toFixed(2)
   })
 
+  let weightAtFocus = ""
   const [weightInput, setWeightInput] = createSignal("")
   const [isWeightFocused, setIsWeightFocused] = createSignal(false)
 
@@ -125,12 +145,44 @@ export const PositionsPanelRow = (props: {
     }
   })
 
+  const locked = () => {
+    const position = props.position()
+    return position.kind === "perp" && position.readOnly === true
+  }
   const isClosing = () => props.status === "closing"
 
   const isNew = () => props.status === "new"
 
+  const canEditLeverage = () => {
+    const position = props.position()
+    return isPerpPosition(position) && position.venue === "hyperliquid"
+  }
+
+  const positionLeverage = () => {
+    const position = props.position()
+    return isPerpPosition(position) ? position.leverage : 1
+  }
+
   const baseSymbol = () =>
     props.position().symbol.split("/")[0] ?? props.position().symbol
+
+  const positionVenue = () => props.position().venue
+
+  const optionSideHint = createMemo((): string | null => {
+    const position = props.position()
+    if (position.kind !== "option") return null
+    if (position.symbol.endsWith("-C")) {
+      return position.side === "buy"
+        ? "Profits if underlying rises"
+        : "Profits if underlying falls or stays flat"
+    }
+    if (position.symbol.endsWith("-P")) {
+      return position.side === "buy"
+        ? "Profits if underlying falls"
+        : "Profits if underlying rises or stays flat"
+    }
+    return "Option payoff unavailable"
+  })
 
   const leverageEditorSpan = () => leverageEditorColumnSpan()
 
@@ -290,6 +342,9 @@ export const PositionsPanelRow = (props: {
   let openedByKeyboardRequest = false
 
   const openLeverageEditor = () => {
+    if (!canEditLeverage()) {
+      return
+    }
     clearLeverageEditorTimers()
     resetLeverageKeyboardEntry()
     setIsLeverageEditorMounted(true)
@@ -437,7 +492,9 @@ export const PositionsPanelRow = (props: {
           rowElement = element
         }}
         onClick={() => {
-          props.onSelect?.()
+          if (!locked()) {
+            props.onSelect?.()
+          }
         }}
         class={cn(
           "border-b border-border/30 position-row h-7 transition-[height,opacity,background-color] duration-200 ease-out",
@@ -477,6 +534,12 @@ export const PositionsPanelRow = (props: {
               </div>
             </Show>
             <div class="flex min-w-0 flex-row items-center gap-[4px]">
+              <img
+                src={venueIconUrl(positionVenue())}
+                alt={venueLabel(positionVenue())}
+                title={venueLabel(positionVenue())}
+                class="h-3.5 w-3.5 shrink-0 rounded-sm"
+              />
               <span
                 class={cn(
                   "min-w-0 truncate font-medium",
@@ -485,17 +548,27 @@ export const PositionsPanelRow = (props: {
               >
                 {baseSymbol()}
               </span>
-              <kbd class={rowHintClass()}>l</kbd>
-              <LeverageEditorTrigger
-                isOpen={isLeverageEditorMounted()}
-                onOpen={openLeverageEditor}
-                onClose={closeLeverageEditor}
-                symbol={props.position().symbol}
-                leverage={props.position().leverage}
-                maxLeverage={props.maxLeverage}
-                leverageLimitsIsLoading={props.leverageLimitsIsLoading}
-                disabled={isClosing()}
-              />
+              <Show when={locked()}>
+                <span
+                  class="text-muted-foreground text-[10px]"
+                  title="HIP-3 · read-only"
+                >
+                  {positionLeverage() > 0 ? `${positionLeverage()}x ` : ""}🔒
+                </span>
+              </Show>
+              <Show when={!locked() && canEditLeverage()}>
+                <kbd class={rowHintClass()}>l</kbd>
+                <LeverageEditorTrigger
+                  isOpen={isLeverageEditorMounted()}
+                  onOpen={openLeverageEditor}
+                  onClose={closeLeverageEditor}
+                  symbol={props.position().symbol}
+                  leverage={positionLeverage()}
+                  maxLeverage={props.maxLeverage}
+                  leverageLimitsIsLoading={props.leverageLimitsIsLoading}
+                  disabled={isClosing()}
+                />
+              </Show>
             </div>
           </div>
         </td>
@@ -503,179 +576,217 @@ export const PositionsPanelRow = (props: {
           when={isLeverageEditorMounted()}
           fallback={
             <>
-              <td class={positionBodyCellClass("side")}>
-                <div class={positionBodyCellInnerClass}>
-                  <kbd class={rowHintClass()}>t</kbd>
-                  <button
-                    type="button"
-                    disabled={isClosing()}
-                    aria-label={`Switch ${baseSymbol()} side`}
-                    class={cn(
-                      SIDE_BADGE_CLASS,
-                      !isClosing() && "cursor-pointer",
-                      getSideBadgeClass(props.position().side),
-                      isClosing() && "grayscale opacity-50",
-                    )}
-                    onClick={() => {
-                      const nextSide =
-                        props.position().side === "buy" ? "sell" : "buy"
-                      props.onSideChange(props.position().symbol, nextSide)
-                    }}
-                  >
-                    {props.position().side === "buy" ? "LONG" : "SHORT"}
-                  </button>
-                </div>
-              </td>
-              <td class={positionBodyCellClass("weight")}>
-                <div class={positionBodyCellInnerClass}>
-                  <Show
-                    when={!isClosing()}
-                    fallback={
-                      <span class="text-rose-500 text-[10px]">→ 0%</span>
-                    }
-                  >
-                    <kbd class={rowHintClass()}>w</kbd>
+              <Show
+                when={!locked()}
+                fallback={
+                  <>
+                    <td class={positionBodyCellClass("side")}>
+                      <span
+                        class={cn(
+                          SIDE_BADGE_CLASS,
+                          getSideBadgeClass(props.position().side),
+                        )}
+                      >
+                        {props.position().side === "buy" ? "LONG" : "SHORT"}
+                      </span>
+                    </td>
+                    <td class={positionBodyCellClass("weight")}>
+                      <span class="font-mono">{weight()}%</span>
+                    </td>
+                    <td class={positionBodyCellClass("notional")}>
+                      <span class="font-mono">${notional().toFixed(2)}</span>
+                    </td>
+                    <For each={props.visibleMetricColumns}>
+                      {columnId => renderMetricCell(columnId)}
+                    </For>
+                    <td
+                      class={positionStickyBodyClass("actions", props.status)}
+                      title="HIP-3 positions are read-only"
+                    >
+                      {" "}
+                    </td>
+                  </>
+                }
+              >
+                <td class={positionBodyCellClass("side")}>
+                  <div class={positionBodyCellInnerClass}>
+                    <kbd class={rowHintClass()}>t</kbd>
+                    <button
+                      type="button"
+                      disabled={isClosing()}
+                      aria-label={`Switch ${baseSymbol()} side`}
+                      class={cn(
+                        SIDE_BADGE_CLASS,
+                        !isClosing() && "cursor-pointer",
+                        getSideBadgeClass(props.position().side),
+                        isClosing() && "grayscale opacity-50",
+                      )}
+                      onClick={() => {
+                        const nextSide =
+                          props.position().side === "buy" ? "sell" : "buy"
+                        props.onSideChange(props.position().symbol, nextSide)
+                      }}
+                    >
+                      {props.position().side === "buy" ? "LONG" : "SHORT"}
+                    </button>
+                    <Show when={optionSideHint()}>
+                      <span class="whitespace-nowrap text-[10px] text-muted-foreground">
+                        {optionSideHint()}
+                      </span>
+                    </Show>
+                  </div>
+                </td>
+                <td class={positionBodyCellClass("weight")}>
+                  <div class={positionBodyCellInnerClass}>
+                    <Show
+                      when={!isClosing()}
+                      fallback={
+                        <span class="text-rose-500 text-[10px]">→ 0%</span>
+                      }
+                    >
+                      <kbd class={rowHintClass()}>w</kbd>
+                      <input
+                        type="number"
+                        {...positionCellInputProps}
+                        {...{
+                          [PORTFOLIO_CELL_ATTR]: "weight",
+                          [PORTFOLIO_SYMBOL_ATTR]: props.symbol,
+                        }}
+                        value={weightInput()}
+                        onFocus={() => {
+                          weightAtFocus = weightInput()
+                          setIsWeightFocused(true)
+                          props.onCellEditFocus?.()
+                        }}
+                        onBlur={event => {
+                          const raw = event.currentTarget.value
+                          if (raw !== "" && raw !== weightAtFocus) {
+                            props.onWeightChange(
+                              props.position().symbol,
+                              Number(raw),
+                            )
+                          }
+                          setIsWeightFocused(false)
+                          setWeightInput(weight())
+                          props.onCellEditBlur?.(event)
+                        }}
+                        onInput={event =>
+                          setWeightInput(event.currentTarget.value)
+                        }
+                        step={0.5}
+                        min={0}
+                        max={100}
+                        class={cn("w-12", positionInputClass)}
+                      />
+                      <span class="text-muted-foreground text-[10px]">%</span>
+                    </Show>
+                  </div>
+                </td>
+                <td class={positionBodyCellClass("notional")}>
+                  <div class={positionBodyCellInnerClass}>
+                    <kbd class={rowHintClass()}>n</kbd>
+                    <span class="text-muted-foreground text-[10px]">$</span>
                     <input
                       type="number"
                       {...positionCellInputProps}
                       {...{
-                        [PORTFOLIO_CELL_ATTR]: "weight",
+                        [PORTFOLIO_CELL_ATTR]: "notional",
                         [PORTFOLIO_SYMBOL_ATTR]: props.symbol,
                       }}
-                      value={weightInput()}
+                      value={notionalInput()}
                       onFocus={() => {
-                        setIsWeightFocused(true)
+                        setIsNotionalFocused(true)
                         props.onCellEditFocus?.()
                       }}
                       onBlur={event => {
-                        setIsWeightFocused(false)
-                        setWeightInput(weight())
+                        setIsNotionalFocused(false)
+                        setNotionalInput(notional().toFixed(2))
                         props.onCellEditBlur?.(event)
                       }}
                       onInput={inputEvent => {
                         const raw = inputEvent.currentTarget.value
-                        setWeightInput(raw)
+                        setNotionalInput(raw)
                         const parsed = raw === "" ? 0 : Number.parseFloat(raw)
-                        const isValid =
-                          Number.isFinite(parsed) &&
-                          parsed >= 0 &&
-                          parsed <= 100
+                        const isValid = Number.isFinite(parsed) && parsed >= 0
 
                         if (!isValid) return
 
-                        props.onWeightChange(props.position().symbol, parsed)
+                        props.onNotionalChange(props.position().symbol, parsed)
                       }}
-                      step={0.5}
+                      disabled={isClosing()}
+                      step={1}
                       min={0}
-                      max={100}
-                      class="w-12 text-right font-mono text-[11px] rounded border border-border bg-transparent px-1 py-0.5 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                      class={cn("w-16", positionInputClass)}
                     />
-                    <span class="text-muted-foreground text-[10px]">%</span>
-                  </Show>
-                </div>
-              </td>
-              <td class={positionBodyCellClass("notional")}>
-                <div class={positionBodyCellInnerClass}>
-                  <kbd class={rowHintClass()}>n</kbd>
-                  <span class="text-muted-foreground text-[10px]">$</span>
-                  <input
-                    type="number"
-                    {...positionCellInputProps}
-                    {...{
-                      [PORTFOLIO_CELL_ATTR]: "notional",
-                      [PORTFOLIO_SYMBOL_ATTR]: props.symbol,
-                    }}
-                    value={notionalInput()}
-                    onFocus={() => {
-                      setIsNotionalFocused(true)
-                      props.onCellEditFocus?.()
-                    }}
-                    onBlur={event => {
-                      setIsNotionalFocused(false)
-                      setNotionalInput(notional().toFixed(2))
-                      props.onCellEditBlur?.(event)
-                    }}
-                    onInput={inputEvent => {
-                      const raw = inputEvent.currentTarget.value
-                      setNotionalInput(raw)
-                      const parsed = raw === "" ? 0 : Number.parseFloat(raw)
-                      const isValid = Number.isFinite(parsed) && parsed >= 0
-
-                      if (!isValid) return
-
-                      props.onNotionalChange(props.position().symbol, parsed)
-                    }}
-                    disabled={isClosing()}
-                    step={1}
-                    min={0}
-                    class="w-16 text-right font-mono text-[11px] rounded border border-border bg-transparent px-1 py-0.5 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-                  />
-                  <TooltipProvider>
-                    <Tooltip>
-                      <TooltipTrigger
-                        class={cn(
-                          "inline-flex h-3 w-3 shrink-0 items-center justify-center align-middle",
-                          !showWarning() && "pointer-events-none opacity-0",
-                        )}
-                      >
-                        <CircleAlert class="h-3 w-3 text-amber-500" />
-                      </TooltipTrigger>
-                      <TooltipContent class="text-xs">
-                        <Show when={!props.isPrecise && isDeltaBelowMinimum()}>
-                          <p>
-                            Delta ${props.symbolDelta.toFixed(2)} is below $
-                            {MIN_USD} minimum.
-                          </p>
-                        </Show>
-                        <Show when={isBelowMinimum()}>
-                          <p>
-                            Position ${notional().toFixed(2)} below ${MIN_USD}{" "}
-                            minimum.
-                          </p>
-                        </Show>
-                      </TooltipContent>
-                    </Tooltip>
-                  </TooltipProvider>
-                </div>
-              </td>
-              <For each={props.visibleMetricColumns}>
-                {columnId => renderMetricCell(columnId)}
-              </For>
-              <td
-                class={cn(
-                  positionStickyBodyClass("actions", props.status),
-                  stickyErrorBackgroundClass(),
-                )}
-                style={stickyCellStyle()}
-              >
-                <div class={positionBodyCellInnerClass}>
-                  <kbd class={rowHintClass()}>d</kbd>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    class="h-6 w-6"
-                    aria-label={
-                      isClosing()
-                        ? `Undo remove ${props.position().symbol}`
-                        : `Remove ${props.position().symbol}`
-                    }
-                    onClick={() => {
-                      if (isClosing()) {
-                        props.onUndoRemove(props.position().symbol)
-                      } else {
-                        props.onRemove(props.position().symbol)
+                    <TooltipProvider>
+                      <Tooltip>
+                        <TooltipTrigger
+                          class={cn(
+                            "inline-flex h-3 w-3 shrink-0 items-center justify-center align-middle",
+                            !showWarning() && "pointer-events-none opacity-0",
+                          )}
+                        >
+                          <CircleAlert class="h-3 w-3 text-amber-500" />
+                        </TooltipTrigger>
+                        <TooltipContent class="text-xs">
+                          <Show
+                            when={!props.isPrecise && isDeltaBelowMinimum()}
+                          >
+                            <p>
+                              Delta ${props.symbolDelta.toFixed(2)} is below $
+                              {MIN_USD} minimum.
+                            </p>
+                          </Show>
+                          <Show when={isBelowMinimum()}>
+                            <p>
+                              Position ${notional().toFixed(2)} below ${MIN_USD}{" "}
+                              minimum.
+                            </p>
+                          </Show>
+                        </TooltipContent>
+                      </Tooltip>
+                    </TooltipProvider>
+                  </div>
+                </td>
+                <For each={props.visibleMetricColumns}>
+                  {columnId => renderMetricCell(columnId)}
+                </For>
+                <td
+                  class={cn(
+                    positionStickyBodyClass("actions", props.status),
+                    stickyErrorBackgroundClass(),
+                  )}
+                  style={stickyCellStyle()}
+                >
+                  <div class={positionBodyCellInnerClass}>
+                    <kbd class={rowHintClass()}>d</kbd>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      class="h-6 w-6"
+                      aria-label={
+                        isClosing()
+                          ? `Undo remove ${props.position().symbol}`
+                          : `Remove ${props.position().symbol}`
                       }
-                    }}
-                  >
-                    <Show
-                      when={isClosing()}
-                      fallback={<Trash2 class="h-3 w-3" />}
+                      onClick={() => {
+                        if (isClosing()) {
+                          props.onUndoRemove(props.position().symbol)
+                        } else {
+                          props.onRemove(props.position().symbol)
+                        }
+                      }}
                     >
-                      <Undo2 class="h-3 w-3" />
-                    </Show>
-                  </Button>
-                </div>
-              </td>
+                      <Show
+                        when={isClosing()}
+                        fallback={<Trash2 class="h-3 w-3" />}
+                      >
+                        <Undo2 class="h-3 w-3" />
+                      </Show>
+                    </Button>
+                  </div>
+                </td>
+              </Show>{" "}
             </>
           }
         >
@@ -695,7 +806,7 @@ export const PositionsPanelRow = (props: {
               <div class="w-full max-w-[13.875rem]">
                 <LeverageSliderEditor
                   symbol={props.position().symbol}
-                  leverage={props.position().leverage}
+                  leverage={positionLeverage()}
                   maxLeverage={props.maxLeverage}
                   onLeverageChange={props.onLeverageChange}
                 />

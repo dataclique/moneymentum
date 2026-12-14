@@ -1,8 +1,9 @@
+import { portfolioTitle, builderPositions } from "../../exposure"
 import { render, screen, within } from "@solidjs/testing-library"
 import userEvent from "@testing-library/user-event"
 import { QueryClient, QueryClientProvider } from "@tanstack/solid-query"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { type ParentProps } from "solid-js"
+import { createSignal, type ParentProps } from "solid-js"
 
 import type { FactorScore } from "../../hooks/useFactorScores"
 import type { PortfolioInterface } from "../../hooks/usePortfolioState"
@@ -45,6 +46,10 @@ vi.mock("@/hooks/useWallet", () => ({
     isConnected: () => walletState.connection === "connected",
     mainAddress: () => null,
     setMainAddress: vi.fn(),
+    deriveCredentials: () => null,
+    networkMode: () => "testnet" as const,
+    isDeriveConnected: () => false,
+    isDeriveLocked: () => false,
   }),
 }))
 
@@ -122,6 +127,8 @@ const AllSymbolsWithSettings = () => {
 }
 
 const bitcoinPosition: PortfolioInterface = {
+  kind: "perp",
+  venue: "hyperliquid",
   symbol: "BTC/USDC:USDC",
   side: "buy",
   leverage: 2,
@@ -129,6 +136,8 @@ const bitcoinPosition: PortfolioInterface = {
 }
 
 const ethereumPosition: PortfolioInterface = {
+  kind: "perp",
+  venue: "hyperliquid",
   symbol: "ETH/USDC:USDC",
   side: "sell",
   leverage: 1,
@@ -141,6 +150,7 @@ const positionsPanelProps = (
   overrides: Partial<PositionsPanelProps> = {},
 ): PositionsPanelProps => ({
   hasTotalWeightExceeded: false,
+  hasUnderAllocation: false,
   currentPortfolio: { "BTC/USDC:USDC": bitcoinPosition },
   targetPortfolio: {
     "BTC/USDC:USDC": bitcoinPosition,
@@ -343,7 +353,8 @@ describe("AllSymbolsPanel metric visibility", () => {
     expect(
       screen.getByRole("button", { name: "Sort by Sharpe", hidden: true }),
     ).toBeInTheDocument()
-    expect(allSymbolsTable().headerCells().at(-1)?.textContent?.trim()).toBe(
+    const headerCells = allSymbolsTable().headerCells()
+    expect(headerCells[headerCells.length - 1]?.textContent?.trim()).toBe(
       "Sharpe",
     )
   })
@@ -370,9 +381,7 @@ describe("PositionsPanel", () => {
 
     renderPositionsPanel()
 
-    expect(
-      screen.getByText("Connect wallet to load your Hyperliquid portfolio"),
-    ).toBeInTheDocument()
+    expect(screen.getByText("Connect a venue to start")).toBeInTheDocument()
     expect(
       screen.queryByRole("table", { hidden: true }),
     ).not.toBeInTheDocument()
@@ -391,10 +400,75 @@ describe("PositionsPanel", () => {
     )
   })
 
+  it("does not stage a weight when gross changes while the field has focus", () => {
+    const onWeightChange = vi.fn()
+    const [gross, setGross] = createSignal(1000)
+    render(
+      () => (
+        <PositionsPanel
+          {...positionsPanelProps({ onWeightChange })}
+          targetTotalNotional={gross()}
+        />
+      ),
+      { wrapper: createWrapper() },
+    )
+    const field = screen.getByDisplayValue("60.00")
+    field.focus()
+    setGross(1200)
+    field.blur()
+    expect(onWeightChange).not.toHaveBeenCalled()
+    expect(field).toHaveValue(50)
+  })
+
+  it("sorts all 60 positions together and uses gross weights without builder controls", () => {
+    const native = Object.fromEntries(
+      Array.from({ length: 48 }, (_, index) => {
+        const symbol = `N${index}/USDC:USDC`
+        return [symbol, { ...bitcoinPosition, symbol, notional: 10 }]
+      }),
+    )
+    const extra = builderPositions(
+      Array.from({ length: 12 }, (_, index) => ({
+        coin: `xyz:T${index}`,
+        dex: "xyz",
+        usd: index === 0 ? -100 : 20,
+        leverage: 3,
+      })),
+    )
+    const [loaded, setLoaded] = createSignal(false)
+    const positions = () => (loaded() ? { ...native, ...extra } : native)
+    render(
+      () => (
+        <>
+          <span>{portfolioTitle(positions(), positions())}</span>
+          <PositionsPanel
+            {...positionsPanelProps()}
+            currentPortfolio={positions()}
+            targetPortfolio={positions()}
+            targetTotalNotional={loaded() ? 800 : 480}
+          />
+        </>
+      ),
+      { wrapper: createWrapper() },
+    )
+    expect(screen.getByText("PORTFOLIO (48)")).toBeInTheDocument()
+    setLoaded(true)
+    expect(screen.getByText("PORTFOLIO (60)")).toBeInTheDocument()
+    const table = screen.getByRole("table", { hidden: true })
+    const rows = table.querySelectorAll("[data-portfolio-row]")
+    expect(rows).toHaveLength(60)
+    expect(rows[0]).toHaveTextContent("xyz:T0")
+    expect(rows[0]).toHaveTextContent("12.50%")
+    expect(rows[0].querySelector("input,button")).toBeNull()
+    expect(within(table).getAllByDisplayValue("1.25")).toHaveLength(48)
+  })
   it("renders a row for every current and target position", () => {
     renderPositionsPanel()
 
     const positionsTable = screen.getByRole("table", { hidden: true })
+    expect(
+      positionsTable.querySelector("colgroup col:nth-child(2)"),
+    ).toHaveClass("w-[2.875rem]")
 
     expect(within(positionsTable).getByText("BTC")).toBeInTheDocument()
     expect(within(positionsTable).getByText("ETH")).toBeInTheDocument()
@@ -412,11 +486,36 @@ describe("PositionsPanel", () => {
     ).toHaveTextContent("SHORT")
   })
 
+  it("reserves side-column space for inline option payoff hints", () => {
+    const symbol = "ETH-20261225-2000-C"
+    renderPositionsPanel({
+      targetPortfolio: {
+        [symbol]: {
+          kind: "option",
+          venue: "derive",
+          symbol,
+          side: "buy",
+          notional: 500,
+          contracts: 0,
+          markPrice: 0,
+          entryPrice: 0,
+        },
+      },
+    })
+    const table = screen.getByRole("table", { hidden: true })
+    expect(
+      within(table).getByText("Profits if underlying rises"),
+    ).toBeInTheDocument()
+    expect(table.querySelector("colgroup col:nth-child(2)")).toHaveClass(
+      "w-[18rem]",
+    )
+  })
+
   it("prompts to add positions when the portfolio is empty", () => {
     renderPositionsPanel({ currentPortfolio: {}, targetPortfolio: {} })
 
     expect(
-      screen.getByText("Add positions from All Symbols."),
+      screen.getByText("Add positions from Hyperliquid or Derive."),
     ).toBeInTheDocument()
     expect(
       screen.queryByRole("table", { hidden: true }),
@@ -440,6 +539,34 @@ describe("PositionsPanel", () => {
     expect(screen.getByText("0.500000 BTC")).toBeInTheDocument()
     expect(screen.getByText("$30,000")).toBeInTheDocument()
   })
+
+  it.each([
+    { currentSide: "buy", targetSide: "sell", delta: "9.00" },
+    { currentSide: "sell", targetSide: "buy", delta: "9.00" },
+    { currentSide: "buy", targetSide: "buy", delta: "1.00" },
+  ] as const)(
+    "displays the signed rebalance delta for $currentSide to $targetSide",
+    ({ currentSide, targetSide, delta }) => {
+      const symbol = bitcoinPosition.symbol
+      renderPositionsPanel({
+        currentPortfolio: {
+          [symbol]: { ...bitcoinPosition, side: currentSide, notional: 4 },
+        },
+        targetPortfolio: {
+          [symbol]: { ...bitcoinPosition, side: targetSide, notional: 5 },
+        },
+        targetTotalNotional: 5,
+        isPrecise: false,
+        symbolsDeltaBelowMinimum: [symbol],
+      })
+      const alerts = screen.getByRole("region", {
+        name: "Portfolio validation messages",
+      })
+      expect(
+        within(alerts).getByText(`${symbol} (delta $${delta})`),
+      ).toBeInTheDocument()
+    },
+  )
 
   it("warns when target weights exceed the portfolio notional", () => {
     renderPositionsPanel({

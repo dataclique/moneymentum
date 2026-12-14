@@ -18,6 +18,7 @@ import {
   PORTFOLIO_SYMBOL_ATTR,
   ALL_SYMBOLS_SEARCH_ATTR,
   STAGED_PIN_ATTR,
+  DERIVE_PIN_ATTR,
   usePortfolioKeyboardContext,
   type PortfolioKeyboardActions,
   type KeyboardPanelId,
@@ -50,12 +51,13 @@ const onOpenWalletPinDialog = vi.fn()
 const [pinDialogOpen, setPinDialogOpen] = createSignal(false)
 const [connectionState, setConnectionState] =
   createSignal<StagedConnectionState>("ready")
+const [deriveSessionLocked, setDeriveSessionLocked] = createSignal(false)
 const [portfolioSymbols, setPortfolioSymbols] = createSignal([
   "BTC",
   "ETH",
   "SOL",
 ])
-const [allSymbols, setAllSymbols] = createSignal(["BTC", "ETH", "SOL", "DOGE"])
+const [hyperliquid, setAllSymbols] = createSignal(["BTC", "ETH", "SOL", "DOGE"])
 const [sides, setSides] = createSignal<Record<string, OrderSide>>({
   BTC: "buy",
   ETH: "buy",
@@ -69,14 +71,17 @@ const [leverages, setLeverages] = createSignal<Record<string, number>>({
 const [crossAccountLeverage, setCrossAccountLeverage] = createSignal(1)
 const [closing, setClosing] = createSignal<Record<string, boolean>>({})
 
+let quantActive = false
 const buildActions = (): PortfolioKeyboardActions => ({
+  isQuantActive: () => quantActive,
   activatePanel: panelId => {
     activatePanel(panelId)
   },
   getPortfolioSymbols: () => portfolioSymbols(),
-  getAllSymbolSymbols: () => allSymbols(),
+  getAllSymbolSymbols: () => hyperliquid(),
   isPinDialogOpen: () => pinDialogOpen(),
   connectionState: () => connectionState(),
+  isDeriveSessionLocked: () => deriveSessionLocked(),
   onRemove,
   onUndoRemove,
   onSideChange,
@@ -130,7 +135,7 @@ const Harness = (props: { children?: JSX.Element }) => (
                 [PORTFOLIO_CELL_ATTR]: "weight",
                 [PORTFOLIO_SYMBOL_ATTR]: symbol,
               }}
-              defaultValue="10"
+              value="10"
               aria-label={`${symbol} weight`}
             />
             <input
@@ -138,7 +143,7 @@ const Harness = (props: { children?: JSX.Element }) => (
                 [PORTFOLIO_CELL_ATTR]: "notional",
                 [PORTFOLIO_SYMBOL_ATTR]: symbol,
               }}
-              defaultValue="100"
+              value="100"
               aria-label={`${symbol} notional`}
             />
           </div>
@@ -147,36 +152,42 @@ const Harness = (props: { children?: JSX.Element }) => (
     </div>
     <div
       tabIndex={0}
-      {...{ [PORTFOLIO_PANEL_ATTR]: "allSymbols" }}
+      {...{ [PORTFOLIO_PANEL_ATTR]: "hyperliquid" }}
       data-testid="all-symbols-panel"
     >
       <input
         {...{ [ALL_SYMBOLS_SEARCH_ATTR]: "" }}
         aria-label="Search symbols"
-        defaultValue=""
+        value=""
       />
     </div>
     <div
       tabIndex={0}
-      {...{ [PORTFOLIO_PANEL_ATTR]: "staged" }}
-      data-testid="staged-panel"
+      {...{ [PORTFOLIO_PANEL_ATTR]: "derive" }}
+      data-testid="derive-panel"
     >
       <input
-        {...{ [STAGED_PIN_ATTR]: "" }}
-        aria-label="Enter PIN"
-        defaultValue=""
+        {...{ [DERIVE_PIN_ATTR]: "" }}
+        aria-label="Enter 6-digit PIN to load data"
+        value=""
       />
     </div>
+    {props.children ?? (
+      <div {...{ [PORTFOLIO_PANEL_ATTR]: "staged" }} data-testid="staged-panel">
+        <input {...{ [STAGED_PIN_ATTR]: "" }} aria-label="Enter PIN" value="" />
+      </div>
+    )}
     <SelectionProbe />
-    {props.children}
   </PortfolioKeyboardProvider>
 )
 
 describe("portfolio keyboard workflow", () => {
   beforeEach(() => {
+    quantActive = false
     vi.clearAllMocks()
     setPinDialogOpen(false)
     setConnectionState("ready")
+    setDeriveSessionLocked(false)
     setPortfolioSymbols(["BTC", "ETH", "SOL"])
     setAllSymbols(["BTC", "ETH", "SOL", "DOGE"])
     setSides({ BTC: "buy", ETH: "buy", SOL: "sell" })
@@ -193,19 +204,37 @@ describe("portfolio keyboard workflow", () => {
     render(() => <Harness />)
 
     fireEvent.keyDown(window, { key: "2" })
-    expect(activatePanel).toHaveBeenCalledWith("allSymbols")
-    expect(screen.getByTestId("focused-panel").textContent).toBe("allSymbols")
+    expect(activatePanel).toHaveBeenCalledWith("hyperliquid")
+    expect(screen.getByTestId("focused-panel").textContent).toBe("hyperliquid")
 
     activatePanel.mockClear()
     fireEvent.keyDown(window, { key: "2" })
     expect(activatePanel).not.toHaveBeenCalled()
 
     fireEvent.keyDown(window, { key: "3" })
+    expect(activatePanel).toHaveBeenCalledWith("derive")
+    expect(screen.getByTestId("focused-panel").textContent).toBe("derive")
+
+    fireEvent.keyDown(window, { key: "4" })
     expect(activatePanel).toHaveBeenCalledWith("staged")
     expect(screen.getByTestId("focused-panel").textContent).toBe("staged")
 
     fireEvent.keyDown(window, { key: "1" })
     expect(activatePanel).toHaveBeenCalledWith("portfolio")
+  })
+
+  it("focuses Derive PIN when opening panel 3 with a locked session", async () => {
+    setDeriveSessionLocked(true)
+    render(() => <Harness />)
+
+    fireEvent.keyDown(window, { key: "3" })
+    expect(activatePanel).toHaveBeenCalledWith("derive")
+
+    await vi.waitFor(() => {
+      expect(document.activeElement).toBe(
+        screen.getByLabelText("Enter 6-digit PIN to load data"),
+      )
+    })
   })
 
   it("navigates portfolio rows with j/k and restores selection", () => {
@@ -250,6 +279,26 @@ describe("portfolio keyboard workflow", () => {
     fireEvent.keyDown(screen.getByLabelText("BTC weight"), { key: "2" })
     expect(activatePanel).not.toHaveBeenCalled()
     expect(screen.getByTestId("focused-panel").textContent).toBe("portfolio")
+  })
+
+  it("does not edit positions from Quant Picks and allows keyboard navigation back", () => {
+    render(() => (
+      <Harness>
+        <section class="quant">
+          <summary tabIndex={0}>Quant results</summary>
+        </section>
+      </Harness>
+    ))
+    fireEvent.keyDown(window, { key: "j" })
+    quantActive = true
+    const target = screen.getByText("Quant results")
+    target.focus()
+    fireEvent.keyDown(target, { key: "d" })
+    fireEvent.keyDown(window, { key: "t" })
+    expect(onRemove).not.toHaveBeenCalled()
+    expect(onSideChange).not.toHaveBeenCalled()
+    fireEvent.keyDown(window, { key: "1" })
+    expect(activatePanel).toHaveBeenCalledWith("portfolio")
   })
 
   it("toggles side with t and delete with d", () => {
@@ -333,8 +382,9 @@ describe("portfolio keyboard workflow", () => {
   })
 
   it("submits staged with mod+Enter and clears with mod+shift+backspace", () => {
+    // key 4 focuses staged
     render(() => <Harness />)
-    fireEvent.keyDown(window, { key: "3" })
+    fireEvent.keyDown(window, { key: "4" })
 
     fireEvent.keyDown(window, { key: "Enter", metaKey: true })
     expect(onStagedSubmit).toHaveBeenCalled()
@@ -350,14 +400,14 @@ describe("portfolio keyboard workflow", () => {
   it("opens wallet pin dialog on mod+Enter when agent missing", () => {
     setConnectionState("agentMissing")
     render(() => <Harness />)
-    fireEvent.keyDown(window, { key: "3" })
+    fireEvent.keyDown(window, { key: "4" })
     fireEvent.keyDown(window, { key: "Enter", ctrlKey: true })
     expect(onOpenWalletPinDialog).toHaveBeenCalled()
     expect(onStagedSubmit).not.toHaveBeenCalled()
   })
 
-  it("opens wallet pin dialog on mod+Enter when wallet disconnected from any panel", () => {
-    setConnectionState("walletDisconnected")
+  it("does not submit or open pin dialog on mod+Enter when choosing a venue", () => {
+    setConnectionState("chooseVenue")
     render(() => <Harness />)
 
     fireEvent.keyDown(window, { key: "1" })
@@ -369,7 +419,7 @@ describe("portfolio keyboard workflow", () => {
     expect(onSideChange).toHaveBeenCalledWith("BTC", "sell")
 
     fireEvent.keyDown(window, { key: "Enter", metaKey: true })
-    expect(onOpenWalletPinDialog).toHaveBeenCalled()
+    expect(onOpenWalletPinDialog).not.toHaveBeenCalled()
     expect(onStagedSubmit).not.toHaveBeenCalled()
   })
 
@@ -378,7 +428,7 @@ describe("portfolio keyboard workflow", () => {
     render(() => <Harness />)
 
     fireEvent.keyDown(window, { key: "2" })
-    expect(activatePanel).toHaveBeenCalledWith("allSymbols")
+    expect(activatePanel).toHaveBeenCalledWith("hyperliquid")
 
     fireEvent.keyDown(window, { key: "1" })
     expect(screen.getByTestId("selected-symbol").textContent).toBe("BTC")
@@ -418,11 +468,11 @@ describe("portfolio keyboard workflow", () => {
     expect(bar.textContent).toContain("search")
     expect(bar.textContent).not.toContain("weight")
 
-    fireEvent.keyDown(window, { key: "3" })
+    fireEvent.keyDown(window, { key: "4" })
     expect(bar.textContent).toContain("rebalance")
   })
 
-  it("keeps Enter on the real staged PIN field without global blur", () => {
+  it("keeps Enter on the real staged PIN field without global blur", async () => {
     setConnectionState("agentLocked")
     render(() => (
       <Harness>
@@ -438,12 +488,12 @@ describe("portfolio keyboard workflow", () => {
       </Harness>
     ))
 
-    fireEvent.keyDown(window, { key: "3" })
-    const pinInput = screen.getByPlaceholderText(
-      "Enter 6-digit PIN to rebalance",
-    )
-    pinInput.focus()
-    expect(document.activeElement).toBe(pinInput)
+    fireEvent.keyDown(window, { key: "4" })
+    const pinInput = screen.getByPlaceholderText("Enter 6-digit PIN to unlock")
+    expect(activatePanel).toHaveBeenCalledWith("staged")
+    await vi.waitFor(() => {
+      expect(document.activeElement).toBe(pinInput)
+    })
 
     fireEvent.keyDown(pinInput, { key: "Enter" })
     expect(document.activeElement).toBe(pinInput)

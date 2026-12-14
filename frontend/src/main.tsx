@@ -1,6 +1,6 @@
 /* @refresh reload */
 import { render } from "solid-js/web"
-import { Router, Route } from "@solidjs/router"
+import { Navigate, Router, Route } from "@solidjs/router"
 import { lazy } from "solid-js"
 import { QueryClient, QueryClientProvider } from "@tanstack/solid-query"
 import { AppLayout, FullscreenLayout } from "./App"
@@ -9,12 +9,10 @@ import { ThemeProvider } from "./components/ui/theme-provider"
 import "./fonts.css"
 import "./index.css"
 
-const LandingPage = lazy(() => import("./pages/Landing"))
 const PortfolioPage = lazy(() => import("./pages/Portfolio"))
 const MainPage = lazy(() => import("./pages/MainPage"))
 const PrototypePage = lazy(() => import("./pages/Prototype"))
 const TokenPage = lazy(() => import("./pages/TokenPage"))
-const DeriveOptionsPage = lazy(() => import("./pages/DeriveOptions"))
 
 const NotFound = () => <div>Page not found</div>
 
@@ -57,10 +55,8 @@ render(
     <QueryClientProvider client={queryClient}>
       <ThemeProvider defaultTheme="dark" storageKey="vite-ui-theme">
         <NetworkProvider>
-          <Router>
-            <Route path="/" component={FullscreenLayout}>
-              <Route path="/" component={LandingPage} />
-            </Route>
+          <Router base={import.meta.env.BASE_URL.replace(/\/$/, "")}>
+            <Route path="/" component={() => <Navigate href="/portfolio" />} />
             <Route path="/prototype" component={FullscreenLayout}>
               <Route path="/*" component={PrototypePage} />
             </Route>
@@ -71,10 +67,7 @@ render(
               <Route path="/" component={MainPage} />
             </Route>
             <Route path="/token/:ticker" component={AppLayout}>
-              <Route path="/" component={TokenPage} />
-            </Route>
-            <Route path="/derive-options" component={AppLayout}>
-              <Route path="/" component={DeriveOptionsPage} />
+              <Route path="/" component={() => <TokenPage timeframe="1h" />} />
             </Route>
             <Route path="*404" component={NotFound} />
           </Router>

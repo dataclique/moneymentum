@@ -1,4 +1,4 @@
-import { For, Show } from "solid-js"
+import { Show } from "solid-js"
 import { clsx } from "clsx"
 import { twMerge } from "tailwind-merge"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -8,51 +8,6 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
-
-interface FactorExposure {
-  name: string
-  value: string
-}
-
-interface FactorAttribution {
-  factor: string
-  contribution: string
-}
-
-interface ConcentrationMetric {
-  metric: string
-  value: string
-}
-
-const PLACEHOLDER = "--"
-
-const defaultExposures = (betaExposureLabel: string): FactorExposure[] => [
-  { name: betaExposureLabel, value: PLACEHOLDER },
-  { name: "Momentum", value: PLACEHOLDER },
-  { name: "Carry", value: PLACEHOLDER },
-  { name: "Volatility", value: PLACEHOLDER },
-]
-
-const defaultAttribution = (betaExposureLabel: string): FactorAttribution[] =>
-  [
-    { factor: betaExposureLabel, contribution: PLACEHOLDER },
-    { factor: "B to SPY", contribution: PLACEHOLDER },
-    { factor: "Momentum", contribution: PLACEHOLDER },
-    { factor: "Carry", contribution: PLACEHOLDER },
-    { factor: "Volatility", contribution: PLACEHOLDER },
-    { factor: "Idiosyncratic", contribution: PLACEHOLDER },
-  ].filter(
-    (attribution, index) =>
-      index === 0 || attribution.factor !== betaExposureLabel,
-  )
-
-const defaultConcentration: ConcentrationMetric[] = [
-  { metric: "Top Position", value: PLACEHOLDER },
-  { metric: "Top 3 Positions", value: PLACEHOLDER },
-  { metric: "Top 5 Positions", value: PLACEHOLDER },
-  { metric: "Herfindahl Index", value: PLACEHOLDER },
-  { metric: "Effective Positions", value: PLACEHOLDER },
-]
 
 interface FactorsPanelProps {
   beta: number | null
@@ -67,17 +22,9 @@ interface FactorsPanelProps {
     interval: string
     lookback: string
   }
-  exposures?: FactorExposure[]
-  attribution?: FactorAttribution[]
-  concentration?: ConcentrationMetric[]
 }
 
 export const FactorsPanel = (props: FactorsPanelProps) => {
-  const exposures = () =>
-    props.exposures ?? defaultExposures(props.betaMethodology.exposureLabel)
-  const attribution = () =>
-    props.attribution ?? defaultAttribution(props.betaMethodology.exposureLabel)
-  const concentration = () => props.concentration ?? defaultConcentration
   const betaHasError = () =>
     props.betaError !== null && props.betaError !== undefined
   const betaHasKnownAge = () => props.betaDataAgeHours !== null
@@ -153,52 +100,6 @@ export const FactorsPanel = (props: FactorsPanelProps) => {
               Beta data is {props.betaDataAgeHours}h old
             </div>
           </Show>
-          <For each={exposures()}>
-            {exposure => (
-              <div class="flex items-center justify-between">
-                <span class="text-muted-foreground truncate">
-                  {exposure.name}
-                </span>
-                <span class="font-mono">{exposure.value}</span>
-              </div>
-            )}
-          </For>
-        </div>
-
-        {/* Attribution */}
-        <div class="border-t border-border/50 pt-2">
-          <div class="text-[10px] text-muted-foreground font-medium mb-1.5">
-            Attribution
-          </div>
-          <For each={attribution()}>
-            {attribution => (
-              <div class="flex items-center justify-between mb-1">
-                <span class="text-muted-foreground truncate">
-                  {attribution.factor}
-                </span>
-                <span class={twMerge(clsx("w-14 text-right font-mono"))}>
-                  {attribution.contribution}
-                </span>
-              </div>
-            )}
-          </For>
-        </div>
-
-        {/* Concentration */}
-        <div class="border-t border-border/50 pt-2">
-          <div class="text-[10px] text-muted-foreground font-medium mb-1.5">
-            Concentration
-          </div>
-          <div class="space-y-1">
-            <For each={concentration()}>
-              {metric => (
-                <div class="flex items-center justify-between">
-                  <span class="text-muted-foreground">{metric.metric}</span>
-                  <span class="font-mono">{metric.value}</span>
-                </div>
-              )}
-            </For>
-          </div>
         </div>
       </div>
     </div>

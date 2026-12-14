@@ -55,6 +55,26 @@ describe("buildAllSymbolRows", () => {
     expect(ethRow?.fundingRateAnnualized).toBeCloseTo(-0.00002 * 24 * 365)
     expect(solRow?.beta).toBeNull()
   })
+
+  it("matches factor scores when archive ticker casing differs from ccxt base", () => {
+    const rows = buildAllSymbolRows(
+      ["KPEPE/USDC:USDC"],
+      [
+        {
+          ticker: "kPEPE",
+          beta: 0.4,
+          annualized_volatility: 0.9,
+          sharpe: 0.5,
+          sortino: 0.6,
+          cum_return: 0.2,
+          carry: 0.0002,
+        },
+      ],
+    )
+
+    expect(rows[0]?.beta).toBe(0.4)
+    expect(rows[0]?.sharpe).toBe(0.5)
+  })
 })
 
 describe("filterAllSymbolRows", () => {
@@ -100,8 +120,26 @@ describe("filterAllSymbolRows", () => {
 
 describe("allSymbolPortfolioState", () => {
   it("matches trash semantics for target, closing, and absent symbols", () => {
-    const targetPortfolio = { "BTC/USDC:USDC": { symbol: "BTC/USDC:USDC" } }
-    const deletedArchive = { "ETH/USDC:USDC": { symbol: "ETH/USDC:USDC" } }
+    const targetPortfolio = {
+      "BTC/USDC:USDC": {
+        kind: "perp" as const,
+        venue: "hyperliquid" as const,
+        symbol: "BTC/USDC:USDC",
+        side: "buy" as const,
+        leverage: 1,
+        notional: 100,
+      },
+    }
+    const deletedArchive = {
+      "ETH/USDC:USDC": {
+        kind: "perp" as const,
+        venue: "hyperliquid" as const,
+        symbol: "ETH/USDC:USDC",
+        side: "buy" as const,
+        leverage: 1,
+        notional: 100,
+      },
+    }
 
     expect(
       allSymbolPortfolioState("BTC/USDC:USDC", targetPortfolio, deletedArchive),
@@ -155,7 +193,9 @@ describe("dispatchAllSymbolClick", () => {
       {
         ETH: {
           symbol: "ETH",
-          side: "long",
+          kind: "perp",
+          venue: "hyperliquid",
+          side: "buy",
           leverage: 1,
           notional: 1,
         },
@@ -171,7 +211,9 @@ describe("dispatchAllSymbolClick", () => {
       {
         SOL: {
           symbol: "SOL",
-          side: "long",
+          kind: "perp",
+          venue: "hyperliquid",
+          side: "buy",
           leverage: 1,
           notional: 1,
         },

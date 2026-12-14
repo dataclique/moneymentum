@@ -1,3 +1,4 @@
+import { loadExposure } from "@/pages/Portfolio/exposure"
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
 import * as Effect from "effect/Effect"
 import { renderHook, waitFor } from "@solidjs/testing-library"
@@ -50,6 +51,8 @@ const mockMarketsResponse = {
 }
 
 // Mock the HyperliquidClient as a class; keep real fetchHyperliquidMarkets.
+vi.mock("@/pages/Portfolio/exposure", () => ({ loadExposure: vi.fn() }))
+
 vi.mock("@/services/hyperliquid-client", async importOriginal => {
   const actual =
     await importOriginal<typeof import("@/services/hyperliquid-client")>()
@@ -137,7 +140,7 @@ describe("useTrading hooks", () => {
     ) {
       const store = new Map<string, string>()
       globalAny.localStorage = {
-        getItem: key => (store.has(key) ? store.get(key)! : null),
+        getItem: key => store.get(key) ?? null,
         setItem: (key, value) => {
           store.set(key, value)
         },
@@ -151,7 +154,7 @@ describe("useTrading hooks", () => {
         get length() {
           return store.size
         },
-      } as unknown as Storage
+      }
     }
   }
 
@@ -270,25 +273,21 @@ describe("useTrading hooks", () => {
       expect(mockMethods.getCurrentPositions).not.toHaveBeenCalled()
     })
 
-    it("fetches positions and calculates percentages", async () => {
-      mockMethods.getCurrentPositions.mockResolvedValue([
-        {
-          symbol: "BTC/USDC:USDC",
-          side: "buy",
-          notional: 500,
-          entryPrice: 45000,
-          unrealizedPnl: 50,
-          leverage: 2,
-        },
-        {
-          symbol: "ETH/USDC:USDC",
-          side: "sell",
-          notional: 500,
-          entryPrice: 3000,
-          unrealizedPnl: -25,
-          leverage: 1,
-        },
-      ])
+    it("keeps builders in the book but calculates editable percentages from native rows", async () => {
+      const builder = { coin: "xyz:GOLD", dex: "xyz", usd: 250, leverage: 2 }
+      vi.mocked(loadExposure).mockReturnValue(
+        Effect.succeed({
+          rows: [
+            { coin: "BTC", dex: "", usd: 500, leverage: 2 },
+            { coin: "ETH", dex: "", usd: -500, leverage: 1 },
+            builder,
+          ],
+          builders: [builder],
+          long: 750,
+          short: 500,
+          equity: [Date.now(), "500"],
+        }),
+      )
 
       const { result } = renderHook(
         () => {
@@ -311,6 +310,8 @@ describe("useTrading hooks", () => {
         expect(result.positions.isSuccess).toBe(true)
       })
 
+      expect(result.positions.data?.book.rows).toContainEqual(builder)
+      expect(result.positions.data?.book.builders).toEqual([builder])
       expect(result.positions.data?.positions).toHaveLength(2)
       expect(result.positions.data?.totalNotional).toBe(1000)
       expect(result.positions.data?.positions[0].percentage).toBe(50)
@@ -418,6 +419,8 @@ describe("useTrading hooks", () => {
         actions: [
           {
             kind: "rebalance",
+            positionKind: "perp",
+            venue: "hyperliquid",
             symbol: "BTC/USDC:USDC",
             signedNotionalDelta: 120,
             leverage: 2,
@@ -433,6 +436,8 @@ describe("useTrading hooks", () => {
       expect(mockMethods.rebalancePositions).toHaveBeenCalledWith([
         {
           kind: "rebalance",
+          positionKind: "perp",
+          venue: "hyperliquid",
           symbol: "BTC/USDC:USDC",
           signedNotionalDelta: 120,
           leverage: 2,
@@ -470,6 +475,8 @@ describe("useTrading hooks", () => {
         actions: [
           {
             kind: "close",
+            positionKind: "perp",
+            venue: "hyperliquid",
             symbol: "BTC/USDC:USDC",
             side: "buy",
           },
@@ -483,6 +490,8 @@ describe("useTrading hooks", () => {
       expect(mockMethods.rebalancePositions).toHaveBeenCalledWith([
         {
           kind: "close",
+          positionKind: "perp",
+          venue: "hyperliquid",
           symbol: "BTC/USDC:USDC",
           side: "buy",
         },
@@ -492,13 +501,13 @@ describe("useTrading hooks", () => {
   })
 
   describe("useWalletSettings", () => {
-    it("returns null data when not connected", () => {
+    it("returns disconnected venues when not connected", () => {
       const { result } = renderHook(() => useWalletSettings(), {
         wrapper: createWrapper(),
       })
 
-      expect(result.data()).toBeNull()
       expect(result.isConnected()).toBe(false)
+      expect(result.data().venues.every(venue => !venue.connected)).toBe(true)
     })
 
     it("returns wallet settings when connected", async () => {
@@ -514,8 +523,12 @@ describe("useTrading hooks", () => {
 
       await waitUntilWalletConnected(() => result.isConnected())
 
-      expect(result.data()?.accountAddress).toBe("0xMyAccountAddress")
-      expect(result.data()?.isTestnet).toBe(true)
+      const hyperliquid = result
+        .data()
+        .venues.find(venue => venue.id === "hyperliquid")
+      expect(hyperliquid?.connected).toBe(true)
+      expect(hyperliquid?.address).toBe("0xMyAccountAddress")
+      expect(result.data().isTestnet).toBe(true)
     })
 
     it("returns mainnet when network is mainnet", async () => {
@@ -531,7 +544,7 @@ describe("useTrading hooks", () => {
 
       await waitUntilWalletConnected(() => result.isConnected())
 
-      expect(result.data()?.isTestnet).toBe(false)
+      expect(result.data().isTestnet).toBe(false)
     })
   })
 

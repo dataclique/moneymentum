@@ -4,9 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
-use crate::hyperliquid::{CandleIngester, FundingRateIngester, Hyperliquid, IngestBatchOutcome};
-use crate::market_metadata::RefreshError;
-
 use super::orchestration::LOST_RACE_REASON;
 use super::run::{
     IngestionRun, IngestionRunCommand, IngestionRunStatus, complete_run, fail_run,
@@ -15,6 +12,8 @@ use super::run::{
 use super::run_id::IngestionRunId;
 use super::services::IngestionServices;
 use super::work::IngestionWork;
+use crate::hyperliquid::{CandleIngester, FundingRateIngester, Hyperliquid, IngestBatchOutcome};
+use crate::market_metadata::{RefreshError, refresh_markets};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum IngestionJobError {
@@ -210,10 +209,12 @@ impl Job for IngestionJob {
         let candle_ingester = CandleIngester::new(
             Arc::clone(&services.hyperliquid),
             services.max_concurrent_requests,
+            services.history_mode,
         );
         let funding_ingester = FundingRateIngester::new(
             Arc::clone(&services.hyperliquid),
             services.max_concurrent_requests,
+            services.history_mode,
         );
 
         match ingest_work(self.work, &candle_ingester, &funding_ingester, services).await {
@@ -236,7 +237,7 @@ async fn ingest_work(
     funding_ingester: &FundingRateIngester<dyn Hyperliquid>,
     services: &IngestionServices,
 ) -> Result<(DateTime<Utc>, IngestBatchOutcome), RefreshError> {
-    let markets = crate::market_metadata::refresh_markets(
+    let (markets, discovery_failure) = refresh_markets(
         services.hyperliquid.as_ref(),
         &services.market_catalog,
         &services.market_catalog_projection,
@@ -257,6 +258,9 @@ async fn ingest_work(
         }
     };
 
+    if let Some(error) = discovery_failure {
+        return Err(error.into());
+    }
     Ok((Utc::now(), batch_outcome))
 }
 

@@ -81,6 +81,34 @@ jobs:
       - name: Clippy
         run: nix build -L --log-format raw .#moneymentum-clippy
 
+  application-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: nixbuild/nix-quick-install-action@2c9db80fb984ceb1bcaa77cdda3fdf8cfba92035 # v34
+        with:
+          nix_version: "2.31.2"
+          nix_conf: |
+            fallback = true
+            extra-substituters = https://nix-community.cachix.org
+            extra-trusted-public-keys = nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
+
+      - name: Build the application profile without activating it
+        run: |
+          nix flake check --impure --no-update-lock-file
+          nix build --no-update-lock-file -L .#deploy.nodes.application.profiles.release.path
+          nix build --no-update-lock-file --out-link deploy-cli .#deploy-rs
+          test -x result/bin/moneymentum
+          test -s result/frontend/index.html
+          test -s result/moneymentum.toml
+          test -x result/deploy-rs-activate
+
   frontend:
     runs-on: ubuntu-latest
     steps:

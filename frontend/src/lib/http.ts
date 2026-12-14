@@ -28,9 +28,10 @@ const request = (
   })
 
 const extractDetail = (body: unknown): string | undefined => {
-  if (typeof body === "object" && body !== null && "detail" in body) {
-    const raw = (body as Record<string, unknown>).detail
-    return typeof raw === "string" ? raw : undefined
+  if (typeof body === "object" && body !== null) {
+    const record = body as Record<string, unknown>
+    if (typeof record.detail === "string") return record.detail
+    if (typeof record.error === "string") return record.error
   }
   return undefined
 }
@@ -40,14 +41,25 @@ const ensureOk = (
 ): Effect.Effect<Response, HttpStatusError> =>
   response.ok
     ? Effect.succeed(response)
-    : Effect.promise(() =>
-        response.json().catch(() => undefined as unknown),
-      ).pipe(
-        Effect.flatMap(body =>
+    : Effect.promise(async () => {
+        const text = await response.text().catch(() => "")
+        if (text.length === 0) return undefined
+        try {
+          const parsed: unknown = JSON.parse(text)
+          const fromObject = extractDetail(parsed)
+          if (fromObject !== undefined) return fromObject
+          return typeof parsed === "string" && parsed.length > 0
+            ? parsed
+            : undefined
+        } catch {
+          return text
+        }
+      }).pipe(
+        Effect.flatMap(detail =>
           Effect.fail(
             new HttpStatusError({
               status: response.status,
-              detail: extractDetail(body),
+              detail,
             }),
           ),
         ),
@@ -63,7 +75,10 @@ export const fetchJson = <A>(
   url: string,
   init?: RequestInit,
 ): Effect.Effect<A, NetworkError | HttpStatusError | JsonParseError> =>
-  request(url, init).pipe(Effect.flatMap(ensureOk), Effect.flatMap(parseJson))
+  request(url, init).pipe(
+    Effect.flatMap(ensureOk),
+    Effect.flatMap(parseJson<A>),
+  )
 
 export const postJson = <A>(
   url: string,
@@ -82,9 +97,36 @@ export const postJson = <A>(
     catch: cause => new JsonSerializeError({ cause }),
   }).pipe(
     Effect.flatMap(serialized =>
-      fetchJson(url, {
+      fetchJson<A>(url, {
         ...init,
         method: "POST",
+        headers,
+        body: serialized,
+      }),
+    ),
+  )
+}
+
+export const putJson = <A>(
+  url: string,
+  body: unknown,
+  init?: RequestInit,
+): Effect.Effect<
+  A,
+  NetworkError | HttpStatusError | JsonParseError | JsonSerializeError
+> => {
+  const merged = new Headers(init?.headers)
+  merged.set("Content-Type", "application/json")
+  const headers = Object.fromEntries(merged.entries())
+
+  return Effect.try({
+    try: () => JSON.stringify(body),
+    catch: cause => new JsonSerializeError({ cause }),
+  }).pipe(
+    Effect.flatMap(serialized =>
+      fetchJson<A>(url, {
+        ...init,
+        method: "PUT",
         headers,
         body: serialized,
       }),

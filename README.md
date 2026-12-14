@@ -10,7 +10,7 @@ Moneymentum makes those exposures legible and adjustable.
 
 ## Status
 
-- **DataClique landing** at `/`: company site with product and ecosystem links.
+- **App entry** at `/` redirects to `/portfolio`.
 - **Frontend rebalancer** at `/portfolio` (working, used daily): weight-based
   positions, cross-account leverage, staged trade preview, execution against
   Hyperliquid perps.
@@ -30,13 +30,13 @@ See [ROADMAP.md](./ROADMAP.md) for what's next.
 
 ## Documentation
 
-| Doc                                  | Purpose                                            |
-| ------------------------------------ | -------------------------------------------------- |
-| [SPEC.md](./SPEC.md)                 | Product vision and target architecture             |
-| [ROADMAP.md](./ROADMAP.md)           | Themed stories ordered by priority                 |
-| [stories/](./stories/README.md)      | User and dev stories with acceptance tests         |
-| [CONTRIBUTING.md](./CONTRIBUTING.md) | Extreme Programming (XP) workflow for contributors |
-| [AGENTS.md](./AGENTS.md)             | Per-repo rules for AI coding agents                |
+| Doc                                                               | Purpose                                                      |
+| ----------------------------------------------------------------- | ------------------------------------------------------------ |
+| [SPEC.md](./SPEC.md)                                              | Product vision and target architecture                       |
+| [ROADMAP.md](./ROADMAP.md)                                        | Outcome epics ordered by priority                            |
+| [GitHub issues](https://github.com/dataclique/moneymentum/issues) | Requirements, acceptance criteria, and sub-issues            |
+| [CONTRIBUTING.md](./CONTRIBUTING.md)                              | Issue-based contributor workflow and completion requirements |
+| [AGENTS.md](./AGENTS.md)                                          | Per-repo rules for AI coding agents                          |
 
 ## Quick start
 
@@ -94,42 +94,31 @@ directly.
 
 ### Running AI coding agents
 
-Launch agents via `nix develop --impure` rather than relying on direnv to avoid
-shell-init quirks:
-
-```bash
-nix develop --impure -c claude
-```
-
-Agents must follow [AGENTS.md](./AGENTS.md). In particular, every `bun` /
-`cargo` / `sqlx` / `but` invocation from an agent shell must go through
-`nix develop --impure -c ...` -- do not run bare toolchain commands and fall
-back to Nix after they fail. Inside an already-active flake shell, bare
-toolchain commands are fine.
+Use any coding agent with direnv enabled in its command environment. Confirm
+that it inherits the repository's Nix toolchain before running checks; an
+integrated terminal and an agent's command runner may use different shells.
+Agents follow [AGENTS.md](./AGENTS.md). No Nix wrapper is needed to launch the
+agent itself.
 
 ## Application deployment
 
+A push to `master` or a manual `Deploy` dispatch on `master` requests a release
+through GitHub Actions. Review the commit and approve `shared-production` to
+build and activate the application over IAP. Both triggers use the same release
+profile, strict SSH host verification and rollback checks.
+
+The shared release targets `https://dataclique.tech/moneymentum/`. The HTTPS
+proxy must strip `/moneymentum/` before forwarding to the loopback server,
+including for API requests and assets. There is no public IP fallback. The
+standalone frontend build still targets `/`.
+
+The host owner imports `moneymentum.nixosModules.application` into the system
+configuration first. The module requires `/mnt/data`, reserves `/mnt/data/prod`
+for Moneymentum, and serves the frontend and `/api/` on `127.0.0.1:8080`. Keep
+the backend port 8000 behind the host firewall. Public ingress and TLS belong to
+the host owner. No data is copied from the existing deployment.
+
 Cloud provisioning belongs to [Infra](https://github.com/dataclique/infra). The
-legacy deployment reads `LEGACY_DEPLOY_HOST` from the operator environment or
-the same-named GitHub Actions secret. Set it to the existing legacy destination
-before merging. Keep the shared host separate. The workflow pins the host key
-from `keys.nix`, builds the frontend with Bun and cached dependencies, runs
-`nix run .#deployServer` for NixOS and backend services, then runs
-`nix run .#deployFrontend` to publish the static frontend files. The
-`post-deploy-smoke-test` job verifies the public frontend and `/api/health`.
-
-Pass `-i` to select another SSH identity. `nix run .#rekey` updates application
-secret recipients. Manual deployment uses the same split flow:
-
-```bash
-nix develop --impure .#frontend --command bash -c 'cd frontend && bun install --frozen-lockfile && bun run build'
-nix run .#deployServer
-nix run .#deployFrontend
-```
-
-Set `DEPLOY_FRONTEND_URL` and `DEPLOY_HEALTH_URL` repository variables when the
-public checks should use a domain or HTTPS instead of the raw droplet IP. Set
-`DEPLOY_SMOKE_HOST` when the post-deploy smoke test needs an explicit `Host`
-header, such as targeting a domain behind a load balancer; set
-`DEPLOY_SMOKE_INSECURE` to `true` only when those frontend and `/api/health`
-checks must skip TLS verification for self-signed certificates.
+application profile switches the API, production configuration and frontend
+together. Profile rollback does not undo database writes. Use `nix run .#rekey`
+to update application secret recipients.

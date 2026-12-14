@@ -5,20 +5,19 @@
 //! exits. Intended for local operator use from a terminal when the main server
 //! is not running.
 
-use std::str::FromStr;
-use std::sync::Arc;
-use std::time::Duration;
-
 use event_sorcery::{Projection, Store, StoreBuilder};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::Config;
-use crate::hyperliquid::HyperliquidClients;
+use crate::hyperliquid::{HistoryMode, HyperliquidClients};
 use crate::ingestion::{
     ActiveUnitsEnqueue, IngestionJobContext, IngestionOwnerLease, IngestionRun, IngestionRunId,
     IngestionRunStatus, IngestionServices, OwnerLeaseError, create_runs_for_active_units,
@@ -145,6 +144,7 @@ async fn bootstrap_local_ingest(config: &Config) -> Result<LocalIngestRuntime, L
     .await
     .map_err(local_ingest_err)?;
     let services = IngestionServices {
+        history_mode: HistoryMode::Backfill,
         hyperliquid: Arc::clone(&hyperliquid_clients.mainnet),
         data_dir: config.data_dir.clone(),
         max_concurrent_requests: config.max_concurrent_requests,

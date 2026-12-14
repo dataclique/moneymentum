@@ -3,22 +3,50 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  onCleanup,
   untrack,
 } from "solid-js"
 import Decimal from "decimal.js"
+import * as Effect from "effect/Effect"
+import * as Either from "effect/Either"
 import {
   useHyperliquidAccountSummary,
   useHyperliquidPositions,
   useHyperliquidLeverageLimits,
   useRebalanceHyperliquidPositions,
+  useRebalanceDerivePositions,
+  useDeriveBalance,
+  useDeriveAccountSnapshot,
+  useDeriveSessionCredentials,
   type OrderSide,
   type OrderResult,
 } from "@/hooks/useTrading"
 import {
-  buildApiPayload,
+  fetchDeriveTickers,
+  isDeriveCancelledOrderBatch,
+} from "@/services/derive/index"
+import {
+  captureStagedPortfolioOverlay,
+  deriveActionsToOrderRequests,
   diffPortfolios,
+  mergeExchangeTargetWithStagedOverlay,
+  mergePortfolioMaps,
+  portfolioMapFromDerivePositions,
   portfolioMapFromExchangePositions,
+  syncDeletedArchiveWithCurrent,
+  pendingOrderSymbols,
+  rebalanceErrorsBySymbol,
   targetAndArchiveAfterRebalance,
+  targetTotalAfterExchangeMerge,
+  isOptionPosition,
+  isPerpPosition,
+  MIN_USD,
+  type DeriveRebalanceAction,
+  type OptionPortfolioPosition,
+  type PerpPortfolioPosition,
+  type PortfolioInterface,
+  type PortfolioPositionKind,
+  type PortfolioVenue,
   type RebalanceAction,
 } from "./portfolioRebalancer"
 import { getErrorMessage, getExchangeErrorDetail } from "@/lib/error-message"
@@ -31,7 +59,23 @@ import {
 import { useWallet } from "@/hooks/useWallet"
 import { createStore, produce, reconcile } from "solid-js/store"
 
-export const MIN_USD = 11
+export {
+  isOptionPosition,
+  isPerpPosition,
+  MIN_USD,
+  type OptionPortfolioPosition,
+  type PerpPortfolioPosition,
+  type PortfolioInterface,
+  type PortfolioPositionKind,
+  type PortfolioVenue,
+}
+
+/**
+ * Target allocation band for submit + the under/over-100% alerts.
+ * Story 0x006: block outside ~99%..101%; UI uses a tight band around 100%.
+ */
+export const ALLOCATION_MIN_PERCENT = 99.95
+export const ALLOCATION_MAX_PERCENT = 100.01
 
 export const PRECISE_TOGGLE_STORAGE_KEY = "portfolio-precise-toggle"
 
@@ -73,24 +117,22 @@ export const writeManualWeightEntry = (isManualWeightEntry: boolean): void => {
   )
 }
 
-const MAX_CROSS_ACCOUNT_LEVERAGE = 5
 const DEFAULT_CROSS_ACCOUNT_LEVERAGE = 1
 const POSITION_CLOSE_EPSILON = 0.01
-
-export interface PortfolioInterface {
-  symbol: string
-  side: OrderSide
-  leverage: number
-  notional: number
-}
 
 export interface StagedTradeItem {
   underlying: string
   side: OrderSide
   notional: number
+  kind: PortfolioPositionKind
+  venue: PortfolioVenue
   previousWeight?: number
   newWeight?: number
   orderError?: string
+  /** Filled at Derive execution: live premium used for `amount = notional / price`. */
+  markPrice?: number
+  /** Filled at Derive execution: contract size sent to createOrder. */
+  amount?: number
 }
 
 const calcLeverage = (totalNotional: number, accountValue: number): number => {
@@ -99,11 +141,37 @@ const calcLeverage = (totalNotional: number, accountValue: number): number => {
     .div(accountValue)
     .toDecimalPlaces(4, Decimal.ROUND_HALF_UP)
     .toNumber()
-  return Math.min(MAX_CROSS_ACCOUNT_LEVERAGE, leverage)
+  return leverage
 }
 
+const omitVenueFromPortfolio = (
+  portfolio: Record<string, PortfolioInterface | undefined>,
+  venue: PortfolioVenue,
+): Record<string, PortfolioInterface | undefined> =>
+  Object.fromEntries(
+    Object.entries(portfolio).filter(([, position]) => {
+      if (position === undefined) {
+        return false
+      }
+      return position.venue !== venue
+    }),
+  )
+
+const portfolioNotionalSum = (
+  portfolio: Record<string, PortfolioInterface | undefined>,
+): number =>
+  Object.values(portfolio).reduce(
+    (sum, position) => sum + (position?.notional ?? 0),
+    0,
+  )
+
 export const usePortfolioState = () => {
-  const { isConnected } = useWallet()
+  const {
+    isConnected,
+    isHyperliquidConnected,
+    isDeriveConnected,
+    isDeriveLocked,
+  } = useWallet()
 
   const [isPrecise, setPreciseSignal] = createSignal(
     initialPreciseFromStorage(),
@@ -114,10 +182,48 @@ export const usePortfolioState = () => {
 
   // Exchange data queries
   const accountSummaryQuery = useHyperliquidAccountSummary()
+  const deriveBalanceQuery = useDeriveBalance()
+  const deriveAccountQuery = useDeriveAccountSnapshot()
+  const deriveSession = useDeriveSessionCredentials()
   const positionsQuery = useHyperliquidPositions()
+  const book = () =>
+    isHyperliquidConnected() ? positionsQuery.data?.book : undefined
+  const lockedNotional = createMemo(
+    () =>
+      book()?.builders.reduce((sum, row) => sum + Math.abs(row.usd), 0) ?? 0,
+  )
+  const equity = () => Number(book()?.equity?.[1])
+  const maxEquityAgeMs = 5 * 60_000
+  const [expired, setExpired] = createSignal(false)
+  const equityAge = () => Date.now() - Number(book()?.equity?.[0])
+  const staleEquity = () =>
+    !Number.isFinite(equityAge()) ||
+    equityAge() >= maxEquityAgeMs ||
+    equityAge() < -60_000
+  createEffect(() => {
+    setExpired(staleEquity())
+    if (staleEquity()) return
+    const timer = setTimeout(
+      () => setExpired(true),
+      maxEquityAgeMs - equityAge(),
+    )
+    onCleanup(() => {
+      clearTimeout(timer)
+    })
+  })
+  const sizingBlocked = () =>
+    isHyperliquidConnected() &&
+    (expired() ||
+      staleEquity() ||
+      positionsQuery.isError ||
+      positionsQuery.isPaused ||
+      !Number.isFinite(equity()) ||
+      equity() <= 0)
+
   const leverageLimitsQuery = useHyperliquidLeverageLimits()
   // Mutations
-  const rebalancePositionsMutation = useRebalanceHyperliquidPositions()
+  const rebalanceHyperliquidMutation = useRebalanceHyperliquidPositions()
+  const rebalanceDeriveMutation = useRebalanceDerivePositions()
 
   const [currentPortfolio, setCurrentPortfolio] = createStore<
     Record<string, PortfolioInterface | undefined>
@@ -151,6 +257,74 @@ export const usePortfolioState = () => {
   // Track previous connection state for disconnect cleanup
   let wasConnected = isConnected()
 
+  const selectedDerivePositions = createMemo(() => {
+    const snapshot = deriveAccountQuery.data
+    if (snapshot === undefined) {
+      return []
+    }
+    const selectedSubaccountId = deriveSession()?.subaccountId ?? null
+    if (selectedSubaccountId === null) {
+      return snapshot.subaccounts.flatMap(subaccount => subaccount.positions)
+    }
+    const selected = snapshot.subaccounts.find(
+      subaccount => subaccount.subaccountId === selectedSubaccountId,
+    )
+    return selected?.positions ?? []
+  })
+
+  const hasDeriveAccountSnapshotForSizing = (): boolean =>
+    !isDeriveConnected() ||
+    isDeriveLocked() ||
+    (deriveAccountQuery.data !== undefined && !deriveAccountQuery.isError)
+
+  const buildExchangePortfolioSnapshot = (): {
+    map: Record<string, PortfolioInterface | undefined>
+    totalNotional: number
+    venueKey: string
+  } | null => {
+    const hyperliquidWanted = isHyperliquidConnected()
+    const deriveWanted = isDeriveConnected() && !isDeriveLocked()
+
+    // Only block on the initial load for a venue (no data yet). A later error
+    // or a failed Derive refetch must not freeze HL portfolio updates.
+    if (hyperliquidWanted && positionsQuery.isLoading) {
+      return null
+    }
+    if (deriveWanted && deriveAccountQuery.isLoading) {
+      return null
+    }
+
+    const hyperliquidSnapshot =
+      hyperliquidWanted && positionsQuery.data !== undefined
+        ? portfolioMapFromExchangePositions(positionsQuery.data.positions)
+        : { map: {}, totalNotional: 0 }
+
+    const deriveSnapshot =
+      deriveWanted && deriveAccountQuery.data !== undefined
+        ? portfolioMapFromDerivePositions(selectedDerivePositions())
+        : { map: {}, totalNotional: 0 }
+
+    // Connected venues with no data yet (and not loading) still cannot seed.
+    if (
+      (hyperliquidWanted && positionsQuery.data === undefined) ||
+      (deriveWanted && deriveAccountQuery.data === undefined)
+    ) {
+      return null
+    }
+
+    const merged = mergePortfolioMaps(
+      hyperliquidSnapshot.map,
+      deriveSnapshot.map,
+    )
+    const selectedSubaccountId = deriveSession()?.subaccountId ?? "all"
+    const venueKey = [
+      hyperliquidWanted ? "hl" : "",
+      deriveWanted ? `derive:${selectedSubaccountId}` : "",
+    ].join("|")
+
+    return { ...merged, venueKey }
+  }
+
   const handleDisconnect = () => {
     batch(() => {
       setCurrentPortfolio(reconcile({}))
@@ -163,6 +337,40 @@ export const usePortfolioState = () => {
       setCurrentTotalNotional(0)
       setTargetTotalNotional(0)
       setPositionsLoadedFromExchange(false)
+    })
+  }
+
+  const handleDisconnectDerive = () => {
+    const nextCurrent = omitVenueFromPortfolio(
+      untrack(() => ({ ...currentPortfolio })),
+      "derive",
+    )
+    const nextTarget = omitVenueFromPortfolio(
+      untrack(() => ({ ...targetPortfolio })),
+      "derive",
+    )
+    const nextArchive = omitVenueFromPortfolio(
+      untrack(() => ({ ...deletedArchive })),
+      "derive",
+    )
+    const remainingSymbols = new Set([
+      ...Object.keys(nextCurrent),
+      ...Object.keys(nextTarget),
+      ...Object.keys(nextArchive),
+    ])
+    const nextErrors = Object.fromEntries(
+      Object.entries(untrack(() => ({ ...errorsBySymbol }))).filter(
+        ([symbol]) => remainingSymbols.has(symbol),
+      ),
+    )
+
+    batch(() => {
+      setCurrentPortfolio(reconcile(nextCurrent))
+      setTargetPortfolio(reconcile(nextTarget))
+      setDeletedArchive(reconcile(nextArchive))
+      setErrorsBySymbol(reconcile(nextErrors))
+      setCurrentTotalNotional(portfolioNotionalSum(nextCurrent))
+      setTargetTotalNotional(portfolioNotionalSum(nextTarget))
     })
   }
 
@@ -249,12 +457,14 @@ export const usePortfolioState = () => {
   const symbolsBelowMinimum = createMemo(() => {
     if (isClosingAllPositions()) return []
 
+    // HL perp minimum-notional gate only; Derive option rules come later.
     return Object.keys(targetPortfolio).filter(symbol => {
       const targetPosition = targetPortfolio[symbol]
+      if (!targetPosition || !isPerpPosition(targetPosition)) return false
+      if (targetPosition.venue !== "hyperliquid") return false
+      if (targetPosition.notional >= MIN_USD) return false
+
       const currentNotional = currentPortfolio[symbol]?.notional ?? 0
-
-      if (!targetPosition || targetPosition.notional >= MIN_USD) return false
-
       const unchanged =
         currentNotional < MIN_USD &&
         Math.abs(targetPosition.notional - currentNotional) < 0.01
@@ -268,7 +478,8 @@ export const usePortfolioState = () => {
 
     return Object.keys(targetPortfolio).filter(symbol => {
       const target = targetPortfolio[symbol]
-      if (!target) return false
+      if (!target || !isPerpPosition(target)) return false
+      if (target.venue !== "hyperliquid") return false
 
       const targetSignedNotional =
         target.side === "sell" ? -target.notional : target.notional
@@ -288,14 +499,14 @@ export const usePortfolioState = () => {
   // Keep displayed target leverage in sync with planned target notional.
   createEffect(() => {
     setTargetCrossAccountLeverage(
-      calcLeverage(targetTotalNotional(), accountValue()),
+      calcLeverage(targetTotalNotional() + lockedNotional(), accountValue()),
     )
   })
 
   // Keep displayed current leverage in sync with current notional on the exchange.
   createEffect(() => {
     setCurrentCrossAccountLeverage(
-      calcLeverage(currentTotalNotional(), accountValue()),
+      calcLeverage(currentTotalNotional() + lockedNotional(), accountValue()),
     )
   })
 
@@ -312,18 +523,20 @@ export const usePortfolioState = () => {
     handleDisconnect()
   })
 
-  // Derive accountValue from account summary
-  const accountValue = createMemo(
-    () => accountSummaryQuery.data?.accountValue ?? 0,
-  )
-
-  // Compute targetNotional = accountValue * targetCrossAccountLeverage (used for percentage calculations)
-  const targetNotional = createMemo(() =>
-    new Decimal(accountValue())
-      .mul(targetCrossAccountLeverage())
-      .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
-      .toNumber(),
-  )
+  // Combined equity for cross-account leverage sizing. HL + selected Derive
+  // subaccount; split per-venue sizing later if staged math diverges.
+  const accountValue = createMemo(() => {
+    const hyperliquidValue = isHyperliquidConnected()
+      ? Number.isFinite(equity())
+        ? equity()
+        : 0
+      : 0
+    const deriveValue =
+      isDeriveConnected() && !isDeriveLocked()
+        ? (deriveBalanceQuery.data?.accountValue ?? 0)
+        : 0
+    return hyperliquidValue + deriveValue
+  })
 
   const readonlyPortfolio = useReadonlyPortfolioState()
 
@@ -331,8 +544,52 @@ export const usePortfolioState = () => {
     portfolioMap: Record<string, PortfolioInterface | undefined>,
     totalNotional: number,
   ) => {
-    setCurrentPortfolio(reconcile(portfolioMap))
-    setCurrentTotalNotional(totalNotional)
+    const syncedArchive = syncDeletedArchiveWithCurrent(
+      untrack(() => ({ ...deletedArchive })),
+      portfolioMap,
+    )
+
+    batch(() => {
+      setCurrentPortfolio(reconcile(portfolioMap))
+      setCurrentTotalNotional(totalNotional)
+      setDeletedArchive(reconcile(syncedArchive))
+    })
+  }
+
+  // Clear accepted deltas against the last known positions. The next poll can
+  // then update those rows without replaying the submitted edits.
+  const settleWithoutRefresh = (orders: readonly OrderResult[]) => {
+    const failures = rebalanceErrorsBySymbol(orders)
+    const failedSymbols = new Set(Object.keys(failures))
+
+    // An open leg can still fill. Require explicit restaging even if its paired leg failed.
+    const pending = pendingOrderSymbols(orders)
+    const accepted = new Set(
+      orders
+        .map(order => order.symbol)
+        .filter(symbol => pending.has(symbol) || !failedSymbols.has(symbol)),
+    )
+    const outstanding = ([symbol]: [string, unknown]) => !accepted.has(symbol)
+
+    const nextTarget = Object.fromEntries([
+      ...Object.entries(targetPortfolio).filter(outstanding),
+      ...Object.entries(currentPortfolio).flatMap(([symbol, position]) =>
+        accepted.has(symbol) && position
+          ? [[symbol, { ...position }] as const]
+          : [],
+      ),
+    ])
+    const nextArchive = Object.fromEntries(
+      Object.entries(deletedArchive).filter(outstanding),
+    )
+
+    batch(() => {
+      setErrorsBySymbol(reconcile(failures))
+      if (accepted.size === 0) return
+      setTargetPortfolio(reconcile(nextTarget))
+      setTargetTotalNotional(portfolioNotionalSum(nextTarget))
+      setDeletedArchive(reconcile(nextArchive))
+    })
   }
 
   const finalizeRebalance = async (
@@ -345,18 +602,84 @@ export const usePortfolioState = () => {
     }
 
     try {
-      const [positionsRefetch] = await Promise.all([
-        positionsQuery.refetch(),
-        accountSummaryQuery.refetch(),
-      ])
+      const hyperliquidWanted = isHyperliquidConnected()
+      const deriveWanted = isDeriveConnected() && !isDeriveLocked()
 
-      const positionsData = positionsRefetch.data
-      if (!positionsData?.positions) {
+      // Prefer allSettled so a Derive refresh failure cannot skip HL settle.
+      const [positionsRefresh, , deriveAccountRefresh] =
+        await Promise.allSettled([
+          hyperliquidWanted
+            ? positionsQuery.refetch()
+            : Promise.resolve(undefined),
+          hyperliquidWanted
+            ? accountSummaryQuery.refetch()
+            : Promise.resolve(undefined),
+          deriveWanted
+            ? deriveAccountQuery.refetch()
+            : Promise.resolve(undefined),
+          deriveWanted
+            ? deriveBalanceQuery.refetch()
+            : Promise.resolve(undefined),
+        ])
+
+      if (positionsRefresh.status === "rejected") {
+        console.error(
+          "rebalance finalize: hyperliquid positions refresh failed",
+          positionsRefresh.reason,
+        )
+      }
+      if (deriveAccountRefresh.status === "rejected") {
+        console.error(
+          "rebalance finalize: derive account refresh failed",
+          deriveAccountRefresh.reason,
+        )
+      }
+
+      const hyperliquidPositions =
+        positionsRefresh.status === "fulfilled" &&
+        !positionsRefresh.value?.isError
+          ? positionsRefresh.value?.data?.positions
+          : undefined
+
+      if (hyperliquidWanted && hyperliquidPositions === undefined) {
+        settleWithoutRefresh(orders)
+        console.error(
+          "rebalance finalize: hyperliquid positions unavailable after refresh",
+        )
+        toast.error(
+          "Orders submitted, but portfolio refresh failed. Reload or wait a moment.",
+        )
         return
       }
 
-      const { map, totalNotional } = portfolioMapFromExchangePositions(
-        positionsData.positions,
+      const hyperliquidSnapshot =
+        hyperliquidPositions !== undefined
+          ? portfolioMapFromExchangePositions(hyperliquidPositions)
+          : { map: {}, totalNotional: 0 }
+
+      const retainedDeriveMap = deriveWanted
+        ? omitVenueFromPortfolio(
+            untrack(() => ({ ...currentPortfolio })),
+            "hyperliquid",
+          )
+        : {}
+      const deriveSnapshot =
+        deriveWanted && deriveAccountQuery.data === undefined
+          ? {
+              map: retainedDeriveMap,
+              totalNotional: portfolioNotionalSum(retainedDeriveMap),
+            }
+          : portfolioMapFromDerivePositions(
+              deriveWanted ? selectedDerivePositions() : [],
+            )
+      if (deriveWanted && !hasDeriveAccountSnapshotForSizing()) {
+        toast.error(
+          "Derive refresh failed. Last known positions retained; rebalancing is disabled until refresh succeeds.",
+        )
+      }
+      const exchangeSnapshot = mergePortfolioMaps(
+        hyperliquidSnapshot.map,
+        deriveSnapshot.map,
       )
 
       const {
@@ -366,7 +689,7 @@ export const usePortfolioState = () => {
       } = targetAndArchiveAfterRebalance(
         untrack(() => targetPortfolio),
         untrack(() => deletedArchive),
-        map,
+        exchangeSnapshot.map,
         actions,
         orders,
       )
@@ -377,16 +700,32 @@ export const usePortfolioState = () => {
       )
 
       batch(() => {
-        applyCurrentFromExchange(map, totalNotional)
+        applyCurrentFromExchange(
+          exchangeSnapshot.map,
+          exchangeSnapshot.totalNotional,
+        )
         setTargetPortfolio(reconcile(nextTarget))
         setTargetTotalNotional(nextTargetTotalNotional)
         setDeletedArchive(reconcile(nextDeletedArchive))
         setErrorsBySymbol(reconcile(nextErrors))
       })
 
-      if (orders.some(order => order.status === "timed_out")) {
+      if (pendingOrderSymbols(orders).size > 0) {
         console.warn(
-          "rebalance order watch timed out; portfolio refreshed from exchange",
+          "rebalance orders accepted on exchange; open orders left resting, staged cleared",
+        )
+      }
+
+      const failedOrders = orders.filter(
+        order =>
+          order.status !== "filled" &&
+          order.status !== "timed_out" &&
+          order.status !== "working",
+      )
+      if (failedOrders.length > 0) {
+        console.warn(
+          "rebalance finalize: non-filled orders kept staged target",
+          failedOrders,
         )
       }
     } finally {
@@ -394,37 +733,80 @@ export const usePortfolioState = () => {
     }
   }
 
-  // Wait for positionsQuery data and positive accountValue, then initialize from exchange positions
+  // Seed / refresh portfolio from connected exchange venues (HL + Derive).
   createEffect(() => {
-    if (positionsLoadedFromExchange()) {
-      return
-    }
-    const positionsData = positionsQuery.data
-    const isPositionsLoading = positionsQuery.isLoading
-    if (isPositionsLoading || !positionsData?.positions) {
-      return
-    }
-    // Wait for accountValue to be loaded so we can calculate correct percentages
-    if (accountValue() <= 0) {
+    // finalizeRebalance owns the post-trade snapshot; do not race it.
+    if (isRebalancingUi()) {
       return
     }
 
-    const { map, totalNotional } = portfolioMapFromExchangePositions(
-      positionsData.positions,
+    const exchangeSnapshot = buildExchangePortfolioSnapshot()
+    if (exchangeSnapshot === null) {
+      return
+    }
+
+    if (!positionsLoadedFromExchange()) {
+      if (accountValue() <= 0) {
+        return
+      }
+
+      applyCurrentFromExchange(
+        exchangeSnapshot.map,
+        exchangeSnapshot.totalNotional,
+      )
+      setTargetPortfolio(reconcile(structuredClone(exchangeSnapshot.map)))
+
+      const initialLeverage = calcLeverage(
+        exchangeSnapshot.totalNotional + lockedNotional(),
+        accountValue(),
+      )
+      setTargetTotalNotional(exchangeSnapshot.totalNotional)
+      setTargetCrossAccountLeverage(initialLeverage)
+      setCurrentCrossAccountLeverage(initialLeverage)
+      setPositionsLoadedFromExchange(true)
+      return
+    }
+
+    const beforeCurrent = untrack(() => ({ ...currentPortfolio }))
+    const beforeTarget = untrack(() => ({ ...targetPortfolio }))
+    const beforeArchive = untrack(() => ({ ...deletedArchive }))
+    const beforeTargetSum = Object.values(beforeTarget).reduce(
+      (sum, position) => sum + (position?.notional ?? 0),
+      0,
+    )
+    const beforeTargetTotal = untrack(targetTotalNotional)
+    const stagedOverlay = captureStagedPortfolioOverlay(
+      beforeCurrent,
+      beforeTarget,
+      beforeArchive,
     )
 
-    applyCurrentFromExchange(map, totalNotional)
+    // Always: current = exchange; target follows exchange except intentional
+    // staged overrides / closes; archive marks refresh with live current.
+    applyCurrentFromExchange(
+      exchangeSnapshot.map,
+      exchangeSnapshot.totalNotional,
+    )
 
-    // Create a FULLY independent copy for the target
-    setTargetPortfolio(reconcile(structuredClone(map)))
+    const mergedTarget = mergeExchangeTargetWithStagedOverlay(
+      exchangeSnapshot.map,
+      stagedOverlay,
+    )
+    const syncedArchive = syncDeletedArchiveWithCurrent(
+      stagedOverlay.deletedArchive,
+      exchangeSnapshot.map,
+    )
+    const nextTargetTotal = targetTotalAfterExchangeMerge(
+      beforeTargetSum,
+      beforeTargetTotal,
+      mergedTarget.totalNotional,
+    )
 
-    // Calculate leverage from the formula: leverage = totalNotional / accountValue
-    const initialLeverage = calcLeverage(totalNotional, accountValue())
-    setTargetTotalNotional(totalNotional)
-    setTargetCrossAccountLeverage(initialLeverage)
-    setCurrentCrossAccountLeverage(initialLeverage)
-
-    setPositionsLoadedFromExchange(true)
+    batch(() => {
+      setTargetPortfolio(reconcile(mergedTarget.map))
+      setTargetTotalNotional(nextTargetTotal)
+      setDeletedArchive(reconcile(syncedArchive))
+    })
   })
 
   const actions = createMemo(() =>
@@ -437,8 +819,8 @@ export const usePortfolioState = () => {
 
   //Get staged trades directly for actions we will perform
   const stagedTrades = createMemo<StagedTradeItem[]>(() => {
-    const totalCurrent = currentTotalNotional()
-    const totalTarget = targetTotalNotional()
+    const totalCurrent = currentTotalNotional() + lockedNotional()
+    const totalTarget = targetTotalNotional() + lockedNotional()
 
     return actions().map(action => {
       const symbol = action.symbol
@@ -476,8 +858,10 @@ export const usePortfolioState = () => {
 
       return {
         underlying: symbol,
-        side: delta > 0 ? "buy" : "sell",
+        side: (delta > 0 ? "buy" : "sell") as OrderSide,
         notional: Math.abs(delta),
+        kind: action.positionKind,
+        venue: action.venue,
         previousWeight: totalCurrent
           ? (currentPosition?.notional ?? 0) / totalCurrent
           : 0,
@@ -500,45 +884,120 @@ export const usePortfolioState = () => {
   })
 
   const hasPositionsBelowMinimum = () => symbolsBelowMinimum().length > 0
-  const targetAllocationPercent = createMemo(() => {
+  const editableAllocationPercent = createMemo(() => {
     const total = targetTotalNotional()
     if (total <= 0) return 0
     return (100 * effectiveTotalNotional()) / total
   })
 
+  const hasUnderAllocation = createMemo(() => {
+    if (isClosingAllPositions()) {
+      return false
+    }
+    return editableAllocationPercent() < ALLOCATION_MIN_PERCENT
+  })
+
   const hasTotalWeightExceeded = createMemo(() => {
-    return targetAllocationPercent() > 100.01
+    return editableAllocationPercent() > ALLOCATION_MAX_PERCENT
   })
 
   const hasSymbolsDeltaBelowMinimum = () =>
     symbolsDeltaBelowMinimum().length > 0
 
-  const handleAddToken = (symbol: string) => {
+  const handleAddToken = (
+    symbol: string,
+    kind: PortfolioPositionKind,
+    venue: PortfolioVenue,
+    options?: { side?: OrderSide; notional?: number },
+  ) => {
+    if (sizingBlocked()) return
     if (!isConnected()) return
-    if (symbol in targetPortfolio) return
+
+    if (kind === "perp") {
+      if (symbol in targetPortfolio) return
+      if (deletedArchive[symbol] !== undefined) return
+      if (venue !== "hyperliquid" || !isHyperliquidConnected()) {
+        return
+      }
+
+      batch(() => {
+        setTargetPortfolio(symbol, {
+          kind: "perp",
+          venue: "hyperliquid",
+          symbol,
+          side: "buy",
+          leverage: leverageLimitsMap()[symbol] || 1,
+          notional: MIN_USD,
+        })
+
+        setTargetTotalNotional(prev => prev + MIN_USD)
+      })
+      return
+    }
+
+    if (venue !== "derive") {
+      return
+    }
+
+    if (!isDeriveConnected()) {
+      return
+    }
+
+    const side = options?.side ?? "buy"
+    const notional = options?.notional ?? MIN_USD
+    if (!(notional >= MIN_USD)) {
+      return
+    }
+
+    const existing = targetPortfolio[symbol]
+    if (existing !== undefined) {
+      if (!isOptionPosition(existing)) {
+        return
+      }
+      batch(() => {
+        setTargetTotalNotional(prev => prev - existing.notional + notional)
+        setTargetPortfolio(symbol, {
+          kind: "option",
+          venue: "derive",
+          symbol,
+          side,
+          notional,
+          contracts: 0,
+          markPrice: 0,
+          entryPrice: 0,
+        })
+      })
+      return
+    }
+
     if (deletedArchive[symbol] !== undefined) return
 
     batch(() => {
       setTargetPortfolio(symbol, {
+        kind: "option",
+        venue: "derive",
         symbol,
-        side: "buy",
-        leverage: leverageLimitsMap()[symbol] || 1,
-        notional: MIN_USD,
+        side,
+        notional,
+        contracts: 0,
+        markPrice: 0,
+        entryPrice: 0,
       })
 
-      setTargetTotalNotional(prev => prev + MIN_USD)
+      setTargetTotalNotional(prev => prev + notional)
     })
   }
 
   const handleRemoveToken = (symbol: string) => {
+    if (sizingBlocked()) return
     const targetPosition = targetPortfolio[symbol]
     if (!targetPosition) return
 
-    const isPresentInCurrentPortfolio = !!currentPortfolio[symbol]
+    const currentPosition = currentPortfolio[symbol]
 
     batch(() => {
-      if (isPresentInCurrentPortfolio) {
-        setDeletedArchive(symbol, { ...targetPosition })
+      if (currentPosition !== undefined) {
+        setDeletedArchive(symbol, { ...currentPosition })
       }
 
       setTargetPortfolio(symbol, undefined)
@@ -550,9 +1009,12 @@ export const usePortfolioState = () => {
   }
 
   const handleUndoRemoveToken = (symbol: string) => {
+    if (sizingBlocked()) return
     const archivedPosition = deletedArchive[symbol]
     const currentPosition = currentPortfolio[symbol]
 
+    // Archive is kept in sync with live current on exchange refreshes, so undo
+    // restores an up-to-date close snapshot (fallback to current if needed).
     const positionToRestore = archivedPosition ?? currentPosition
 
     if (!positionToRestore) return
@@ -567,31 +1029,68 @@ export const usePortfolioState = () => {
   }
 
   const handleSideChange = (symbol: string, side: OrderSide) => {
+    if (sizingBlocked()) return
     clearRebalanceErrorForSymbol(symbol)
     setTargetPortfolio(symbol, "side", side)
   }
 
   const handleLeverageChange = (symbol: string, leverage: number) => {
+    if (sizingBlocked()) return
     clearRebalanceErrorForSymbol(symbol)
+    const target = targetPortfolio[symbol]
+    if (target === undefined || !isPerpPosition(target)) {
+      return
+    }
+
     const maxLeverage = leverageLimitsMap()[symbol] || 1
     const newLeverage = Math.max(1, Math.min(leverage, maxLeverage))
 
-    setTargetPortfolio(symbol, "leverage", newLeverage)
+    setTargetPortfolio(symbol, { ...target, leverage: newLeverage })
   }
 
   const handleNotionalChange = (symbol: string, newNotional: number) => {
+    if (sizingBlocked()) return
     clearRebalanceErrorForSymbol(symbol)
-    const oldNotional = targetPortfolio[symbol]?.notional ?? 0
-    const diff = newNotional - oldNotional
-
-    setTargetPortfolio(symbol, "notional", newNotional)
-
-    if (!deletedArchive[symbol]) {
-      setTargetTotalNotional(prev => prev + diff)
+    if (targetPortfolio[symbol] === undefined) {
+      return
     }
+
+    // Absolute total write (not `prev => prev + diff`) so an exchange-refresh
+    // effect cannot land between the row update and a deferred functional bump
+    // and double-count the same notional delta into targetTotalNotional.
+    batch(() => {
+      const oldNotional = targetPortfolio[symbol]?.notional ?? 0
+      const nextTotal = targetTotalNotional() - oldNotional + newNotional
+
+      setTargetPortfolio(symbol, "notional", newNotional)
+
+      if (!deletedArchive[symbol]) {
+        setTargetTotalNotional(nextTotal)
+      }
+    })
   }
 
-  const handleWeightChange = (changedSymbol: string, newPercentage: number) => {
+  const handleWeightChange = (
+    changedSymbol: string,
+    grossPercentage: number,
+  ) => {
+    const editable = targetTotalNotional()
+    if (sizingBlocked() || editable <= 0) return
+    const maximum = (100 * editable) / (editable + lockedNotional())
+    const displayedMaximum = new Decimal(maximum).toFixed(2)
+    const atDisplayedLimit =
+      grossPercentage > 0 && grossPercentage === Number(displayedMaximum)
+    if (
+      !Number.isFinite(grossPercentage) ||
+      grossPercentage < 0 ||
+      (grossPercentage > maximum && !atDisplayedLimit)
+    ) {
+      toast.error("Maximum editable weight is " + displayedMaximum + "%")
+      return
+    }
+    const newPercentage = atDisplayedLimit
+      ? 100
+      : (100 * grossPercentage) / maximum
     clearRebalanceErrorForSymbol(changedSymbol)
     if (!isManualWeightEntry()) {
       redistributeWeights(changedSymbol, newPercentage)
@@ -607,10 +1106,18 @@ export const usePortfolioState = () => {
     setTargetPortfolio(changedSymbol, "notional", newTargetNotional)
   }
 
-  // When leverage changes: totalNotional = leverage * accountValue
-  // Weights stay fixed, notionals are recalculated from weights and new total
+  // Reserve read-only gross before scaling editable positions proportionally.
   const handleCrossAccountLeverageChange = (newLeverage: number) => {
-    const newTotal = accountValue() * newLeverage
+    if (sizingBlocked()) return
+    const newTotal = accountValue() * newLeverage - lockedNotional()
+    if (
+      !Number.isFinite(newTotal) ||
+      newTotal < 0 ||
+      (newTotal === 0 && targetTotalNotional() > 0 && lockedNotional() > 0)
+    ) {
+      toast.error("Target leverage must leave room for editable positions")
+      return
+    }
     const oldTotal = targetTotalNotional()
 
     if (oldTotal === 0) {
@@ -651,43 +1158,177 @@ export const usePortfolioState = () => {
   }
 
   const handleRebalancePositions = () => {
-    if (isRebalancingUi() || rebalancePositionsMutation.isPending) {
+    if (sizingBlocked()) return
+    if (
+      isRebalancingUi() ||
+      rebalanceHyperliquidMutation.isPending ||
+      rebalanceDeriveMutation.isPending
+    ) {
       return
     }
 
-    const apiPayload = buildApiPayload(
+    if (!hasDeriveAccountSnapshotForSizing()) {
+      toast.error(
+        "Derive account data is unavailable. Refresh before rebalancing.",
+      )
+      return
+    }
+
+    const allActions = diffPortfolios(
       currentPortfolio,
       targetPortfolio,
       isPrecise(),
     )
+    const hyperliquidActions = allActions.filter(
+      action => action.venue === "hyperliquid",
+    )
+    const deriveActions = allActions.filter(
+      (action): action is DeriveRebalanceAction =>
+        action.venue === "derive" && action.kind !== "preciseRebalance",
+    )
+
+    if (hyperliquidActions.length === 0 && deriveActions.length === 0) {
+      return
+    }
+
+    if (deriveActions.length > 0) {
+      // Derive reductions are reduce-only. A single order cannot cross zero.
+      // Reject the entire plan before the Hyperliquid leg can execute.
+      for (const action of deriveActions) {
+        const current = currentPortfolio[action.symbol]
+        const target = targetPortfolio[action.symbol]
+        if (
+          action.kind === "rebalance" &&
+          current !== undefined &&
+          target !== undefined &&
+          current.side !== target.side
+        ) {
+          toast.error(
+            `Close ${action.symbol} on Derive and refresh before opening the opposite side.`,
+          )
+          return
+        }
+      }
+      const credentials = deriveSession()
+      if (credentials === null) {
+        toast.error("Unlock Derive before rebalancing Derive positions")
+        return
+      }
+      if (credentials.subaccountId === null) {
+        toast.error("Select a Derive subaccount before rebalancing")
+        return
+      }
+    }
+
+    const currentSnapshot = untrack(() => ({ ...currentPortfolio }))
 
     setIsRebalancingUi(true)
-    rebalancePositionsMutation.mutate(apiPayload, {
-      onSettled: (data, error) => {
-        if (error || !data) {
-          if (error) {
-            console.error("rebalance failed", getExchangeErrorDetail(error))
-            toast.error(getErrorMessage(error))
+
+    const mutationEffect = <Value>(run: () => Promise<Value>) =>
+      Effect.tryPromise({
+        try: run,
+        catch: (cause: unknown) => cause,
+      })
+
+    void Effect.runPromise(
+      Effect.gen(function* () {
+        const submittedOrders: OrderResult[] = []
+        const submittedActions: RebalanceAction[] = []
+        let failureMessage: string | undefined
+
+        if (hyperliquidActions.length > 0) {
+          const hyperliquidResult = yield* Effect.either(
+            mutationEffect(() =>
+              rebalanceHyperliquidMutation.mutateAsync({
+                actions: hyperliquidActions,
+              }),
+            ),
+          )
+          if (Either.isRight(hyperliquidResult)) {
+            submittedOrders.push(...hyperliquidResult.right)
+            submittedActions.push(...hyperliquidActions)
+          } else {
+            console.error(
+              "hyperliquid rebalance failed",
+              getExchangeErrorDetail(hyperliquidResult.left),
+            )
+            failureMessage = getErrorMessage(hyperliquidResult.left)
+          }
+        }
+
+        if (deriveActions.length > 0 && failureMessage === undefined) {
+          const credentials = deriveSession()
+          const symbols = [
+            ...new Set(deriveActions.map(action => action.symbol)),
+          ]
+          const deriveResult = yield* Effect.either(
+            Effect.gen(function* () {
+              const tickers = yield* fetchDeriveTickers(credentials, symbols)
+              const requests = yield* deriveActionsToOrderRequests(
+                deriveActions,
+                currentSnapshot,
+                tickers,
+              )
+              return yield* mutationEffect(() =>
+                rebalanceDeriveMutation.mutateAsync({
+                  requests,
+                }),
+              )
+            }),
+          )
+          if (Either.isRight(deriveResult)) {
+            const deriveOrders = isDeriveCancelledOrderBatch(deriveResult.right)
+              ? deriveResult.right.orders
+              : deriveResult.right
+            submittedOrders.push(...deriveOrders)
+            submittedActions.push(...deriveActions)
+          } else {
+            console.error(
+              "derive rebalance failed",
+              getExchangeErrorDetail(deriveResult.left),
+            )
+            failureMessage = getErrorMessage(deriveResult.left)
+          }
+        } else if (deriveActions.length > 0 && failureMessage !== undefined) {
+          toast.message(
+            `${String(deriveActions.length)} Derive action(s) skipped after Hyperliquid failure`,
+          )
+        }
+
+        if (submittedOrders.length === 0) {
+          if (failureMessage !== undefined) {
+            toast.error(failureMessage)
           }
           setIsRebalancingUi(false)
           return
         }
 
-        void finalizeRebalance(data, apiPayload.actions)
-      },
-    })
+        if (failureMessage !== undefined) {
+          toast.error(failureMessage)
+        }
+
+        // Continues the rebalance click-handler Effect after venue submissions.
+        // eslint-disable-next-line solid/reactivity
+        yield* mutationEffect(() =>
+          finalizeRebalance(submittedOrders, submittedActions),
+        )
+      }),
+    )
   }
 
   const canSubmit = () => {
+    if (sizingBlocked()) return false
     const isPortfolioValid =
       Object.keys(targetPortfolio).length + Object.keys(deletedArchive).length >
       0
 
     return (
       isPortfolioValid &&
+      hasDeriveAccountSnapshotForSizing() &&
       !hasPositionsBelowMinimum() &&
       (isPrecise() || !hasSymbolsDeltaBelowMinimum()) &&
-      !hasTotalWeightExceeded()
+      !hasTotalWeightExceeded() &&
+      !hasUnderAllocation()
     )
   }
 
@@ -708,6 +1349,29 @@ export const usePortfolioState = () => {
   }
 
   return {
+    get book() {
+      return book()
+    },
+    get lockedNotional() {
+      return lockedNotional()
+    },
+    get sizingBlocked() {
+      return sizingBlocked()
+    },
+    get snapshotWarning() {
+      if (positionsQuery.isLoading) return "Loading positions"
+      if (!book()) return "Portfolio unavailable"
+      if (positionsQuery.isError || positionsQuery.isPaused) {
+        return (
+          "Stale portfolio · last updated " +
+          new Date(positionsQuery.dataUpdatedAt).toLocaleTimeString()
+        )
+      }
+      if (expired() || staleEquity()) {
+        return "Perp equity timestamp invalid or older than 5 min"
+      }
+      return "Perp equity unavailable or nonpositive"
+    },
     get accountValue() {
       return accountValue()
     },
@@ -716,9 +1380,6 @@ export const usePortfolioState = () => {
     },
     get currentCrossAccountLeverage() {
       return currentCrossAccountLeverage()
-    },
-    get targetNotional() {
-      return targetNotional()
     },
     get currentTotalNotional() {
       return currentTotalNotional()
@@ -798,10 +1459,20 @@ export const usePortfolioState = () => {
 
     // Loading states
     get isBalanceLoading() {
-      return accountSummaryQuery.isLoading
+      return (
+        accountSummaryQuery.isLoading ||
+        (isDeriveConnected() &&
+          !isDeriveLocked() &&
+          deriveBalanceQuery.isLoading)
+      )
     },
     get isPositionsLoading() {
-      return positionsQuery.isLoading
+      return (
+        positionsQuery.isLoading ||
+        (isDeriveConnected() &&
+          !isDeriveLocked() &&
+          deriveAccountQuery.isLoading)
+      )
     },
     get isLeverageLimitsLoading() {
       return leverageLimitsQuery.isLoading
@@ -809,8 +1480,17 @@ export const usePortfolioState = () => {
     get hasTotalWeightExceeded() {
       return hasTotalWeightExceeded()
     },
+    get hasUnderAllocation() {
+      return hasUnderAllocation()
+    },
+    get isClosingAllPositions() {
+      return isClosingAllPositions()
+    },
     get targetAllocationPercent() {
-      return targetAllocationPercent()
+      const gross = targetTotalNotional() + lockedNotional()
+      return gross > 0
+        ? (100 * (effectiveTotalNotional() + lockedNotional())) / gross
+        : 0
     },
     // Actions
     handleAddToken,
@@ -827,6 +1507,7 @@ export const usePortfolioState = () => {
     removeReadonlyBtcAddress: readonlyPortfolio.removeAddress,
     setReadonlyBtcIncludeInBeta: readonlyPortfolio.setIncludeInBeta,
     handleDisconnect,
+    handleDisconnectDerive,
     resetPortfolioStateForNetworkChange,
   }
 }

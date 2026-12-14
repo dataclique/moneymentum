@@ -120,6 +120,11 @@ SSH identity (defaults to `~/.ssh/id_ed25519`).
 
 ### Shared host application release
 
+The shared release targets `https://dataclique.tech/moneymentum/`. The HTTPS
+proxy must strip `/moneymentum/` before forwarding to the loopback server,
+including for API requests and assets. There is no public IP fallback. The
+standalone frontend build still targets `/`.
+
 The host owner imports `moneymentum.nixosModules.application` into the system
 configuration first. The module requires `/mnt/data`, reserves `/mnt/data/prod`
 for Moneymentum, and serves the frontend and `/api/` on `127.0.0.1:8080`. Keep

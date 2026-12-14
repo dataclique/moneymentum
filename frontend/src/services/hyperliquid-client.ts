@@ -19,7 +19,10 @@ export {
 
 /** Same-origin Vite/nginx proxy. Direct api.hyperliquid*.xyz hits CORS from the browser. */
 export const hyperliquidInfoUrl = (network: NetworkMode): string =>
-  network === "testnet" ? "/hl-testnet/info" : "/hl/info"
+  `${hyperliquidProxy(network)}/info`
+
+const hyperliquidProxy = (network: NetworkMode): string =>
+  `${import.meta.env.BASE_URL}${network === "testnet" ? "hl-testnet" : "hl"}`
 
 const HYPERLIQUID_REQUEST_TIMEOUT_MS = 10_000
 const HYPERLIQUID_WATCH_ORDERS_TIMEOUT_MS = 10_000
@@ -163,7 +166,7 @@ const applyApiProxy = (
   exchange: HyperliquidExchange,
   networkMode: NetworkMode,
 ): void => {
-  const proxyBase = networkMode === "testnet" ? "/hl-testnet" : "/hl"
+  const proxyBase = hyperliquidProxy(networkMode)
   const existingApi = exchange.urls["api"]
   if (typeof existingApi === "object") {
     exchange.urls["api"] = {

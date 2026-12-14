@@ -55,7 +55,10 @@ export interface AnalysisDataParams {
 }
 
 const fetchDateRange = (timeframe: Timeframe, signal: AbortSignal) =>
-  fetchJson<DateRange>(`/api/date-range?timeframe=${timeframe}`, { signal })
+  fetchJson<DateRange>(
+    `${import.meta.env.BASE_URL}api/date-range?timeframe=${timeframe}`,
+    { signal },
+  )
 
 const fetchAnalysisData = (
   timeframe: Timeframe,
@@ -64,7 +67,7 @@ const fetchAnalysisData = (
   signal: AbortSignal,
 ) =>
   postJson<{ data: TradingData[]; message: string | null }>(
-    `/api/data?timeframe=${timeframe}`,
+    `${import.meta.env.BASE_URL}api/data?timeframe=${timeframe}`,
     {
       start_date: `${startDate}T00:00:00Z`,
       end_date: `${endDate}T23:59:59Z`,
@@ -83,7 +86,7 @@ const fetchTokenData = (
     ),
     Effect.flatMap(({ tickerValue }) =>
       fetchJson<{ data: TradingData[]; message?: string }>(
-        `/api/token/${encodeURIComponent(tickerValue)}?timeframe=${timeframe}`,
+        `${import.meta.env.BASE_URL}api/token/${encodeURIComponent(tickerValue)}?timeframe=${timeframe}`,
         { signal },
       ),
     ),
@@ -95,7 +98,7 @@ const fetchTokenData = (
   )
 
 const streamReload = (mode: string) =>
-  fetchStreamChecked("/api/reload_data/stream", {
+  fetchStreamChecked(`${import.meta.env.BASE_URL}api/reload_data/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ mode }),
@@ -129,12 +132,18 @@ const streamReload = (mode: string) =>
   )
 
 const fetchBudgetPreference = (signal: AbortSignal) =>
-  fetchJson<{ budget: number }>("/api/hyperliquid/budget-preference", {
-    signal,
-  })
+  fetchJson<{ budget: number }>(
+    `${import.meta.env.BASE_URL}api/hyperliquid/budget-preference`,
+    {
+      signal,
+    },
+  )
 
 const saveBudgetPreference = (payload: { budget: number }) =>
-  postJson("/api/hyperliquid/budget-preference", payload).pipe(Effect.asVoid)
+  postJson(
+    `${import.meta.env.BASE_URL}api/hyperliquid/budget-preference`,
+    payload,
+  ).pipe(Effect.asVoid)
 
 export const useDateRange = (timeframe: () => Timeframe) =>
   useQuery<DateRange>(() => ({
@@ -183,7 +192,10 @@ export const useReloadData = () => {
 
 export const useStopReload = () =>
   useMutation(() => ({
-    mutationFn: () => Effect.runPromise(postEmpty("/api/stop_reload")),
+    mutationFn: () =>
+      Effect.runPromise(
+        postEmpty(`${import.meta.env.BASE_URL}api/stop_reload`),
+      ),
   }))
 
 export const useBudgetPreference = () =>

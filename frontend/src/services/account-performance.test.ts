@@ -26,6 +26,18 @@ const cacheRequest = {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
+})
+
+it("requests performance under the mounted application path", async () => {
+  vi.stubEnv("BASE_URL", "/moneymentum/")
+  const fetch = vi.fn().mockResolvedValue(Response.json({}))
+  vi.stubGlobal("fetch", fetch)
+
+  await Effect.runPromise(fetchWalletPerformance(walletAddress))
+  expect(fetch.mock.calls[0]?.[0]).toBe(
+    `/moneymentum/api/performance/${walletAddress}`,
+  )
 })
 
 describe("performance cache failure contracts", () => {

@@ -330,14 +330,23 @@
             ;
 
           default = rustPkgs.package;
-          application = pkgs.runCommand "moneymentum-release" { } ''
-            mkdir -p "$out/bin"
-            ln -s ${rustPkgs.package}/bin/moneymentum "$out/bin/moneymentum"
-            ln -s ${frontendPkgs.package} "$out/frontend"
-            cp ${./config/moneymentum.toml} "$out/moneymentum.toml"
-            test -x "$out/bin/moneymentum"
-            test -s "$out/frontend/index.html"
-          '';
+          application =
+            let
+              mountedFrontend = frontendPkgs.package.overrideAttrs {
+                buildPhase = ''
+                  bun run build --base=/moneymentum/
+                '';
+              };
+            in
+            pkgs.runCommand "moneymentum-release" { } ''
+              mkdir -p "$out/bin"
+              ln -s ${rustPkgs.package}/bin/moneymentum "$out/bin/moneymentum"
+              ln -s ${mountedFrontend} "$out/frontend"
+              cp ${./config/moneymentum.toml} "$out/moneymentum.toml"
+              test -x "$out/bin/moneymentum"
+              test -s "$out/frontend/index.html"
+              grep -Fq 'src="/moneymentum/assets/' "$out/frontend/index.html"
+            '';
           moneymentum = rustPkgs.package;
           moneymentum-test = rustPkgs.test;
           moneymentum-clippy = rustPkgs.clippy;

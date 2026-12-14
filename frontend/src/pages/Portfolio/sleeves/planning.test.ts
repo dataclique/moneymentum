@@ -1,5 +1,5 @@
-import { it, expect } from "vitest"
-import { checkSplit, plan, touches, seriesFor } from "./planning"
+import { it, expect, vi } from "vitest"
+import { history, checkSplit, plan, touches, seriesFor } from "./planning"
 import { allocations, type Sleeve } from "./model"
 const s: Sleeve = {
   name: "Small",
@@ -73,4 +73,23 @@ it("can adjust shares without changing signed weights", () => {
   const result = checkSplit(draft, 400, [1000, 1000], "adjust")
   expect(result.legs).toEqual(draft.legs)
   expect(allocations(result, 400)).toEqual([20000, 10000, 10000])
+})
+
+it("reuses completed funding for the same window and bypasses it after ingestion", async () => {
+  sessionStorage.clear()
+  const funding = vi.fn(() => Response.json([["BTC", 1, 0.01]]))
+  vi.stubGlobal("fetch", async (url: string) =>
+    url.includes("/funding") ? funding() : new Response("{}"),
+  )
+  try {
+    await history(60)
+    expect((await history(60)).funding.get("BTC")?.get(1)).toBe(0.01)
+    expect(funding).toHaveBeenCalledTimes(1)
+    await history(60, "fresh")
+    await history(30)
+    expect(funding).toHaveBeenCalledTimes(3)
+  } finally {
+    vi.unstubAllGlobals()
+    sessionStorage.clear()
+  }
 })

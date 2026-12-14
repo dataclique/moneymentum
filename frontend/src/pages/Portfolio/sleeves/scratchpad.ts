@@ -56,6 +56,7 @@ export const createScratchpad = () => {
   }>()
   const keys: PortfolioKeyboardActions = {
     researchOnly: true,
+    onAddLeg: () => draft()?.add(""),
     isQuantActive: () => false,
     activatePanel: () => undefined,
     getAllSymbolSymbols: () => [],

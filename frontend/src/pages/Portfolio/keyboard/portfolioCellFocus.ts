@@ -6,7 +6,7 @@ export const STAGED_PANEL_ATTR = "data-staged-panel"
 export const STAGED_PIN_ATTR = "data-staged-pin"
 export const DERIVE_PIN_ATTR = "data-derive-pin"
 
-export type PortfolioCellKind = "weight" | "notional"
+export type PortfolioCellKind = "ticker" | "weight" | "notional"
 
 export const focusPortfolioCell = (
   symbol: string,

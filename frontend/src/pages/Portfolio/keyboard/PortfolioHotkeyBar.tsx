@@ -16,9 +16,14 @@ export const PortfolioHotkeyBar = (
   const hints = () => {
     const all = hotkeyHintsForPanel(props.focusedPanel)
     return props.researchOnly && props.focusedPanel === "portfolio"
-      ? all.filter(h =>
-          ["j/k", "w", "n", "t", "d", "Shift+[ ]"].includes(h.keys),
-        )
+      ? [
+          { keys: "l", description: "add leg" },
+          { keys: "a", description: "asset" },
+          { keys: "s", description: "side" },
+          ...all.filter(h =>
+            ["j/k", "w", "n", "d", "Shift+[ ]"].includes(h.keys),
+          ),
+        ]
       : all
   }
 

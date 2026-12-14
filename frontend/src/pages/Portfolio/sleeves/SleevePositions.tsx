@@ -1,3 +1,9 @@
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover"
+import { CircleQuestionMark } from "lucide-solid"
 import type { FactorScore } from "../hooks/useFactorScores"
 import type { PortfolioMetricColumnId } from "../components/PositionsPanel/portfolioMetricVisibility"
 import { signedFundingRateForPosition } from "../components/PositionsPanel/positionRowModel"
@@ -19,12 +25,32 @@ import { exposure, grossWeight, type Sleeve, type Leg } from "./model"
 
 const side = (l: Leg) =>
   l.weight < 0 || (l.weight === 0 && l.zeroSide === "sell") ? "sell" : "buy"
+const dailyVolatility = (
+  prices: Map<number, number> | undefined,
+  days: number,
+) => {
+  if (!prices) return null
+  const end = Math.floor(Date.now() / 86400000) - 1
+  const returns = Array.from({ length: days }, (_, i) => {
+    const close = prices.get(end - i),
+      previous = prices.get(end - i - 1)
+    return close && previous ? Math.log(close / previous) : NaN
+  }).filter(Number.isFinite)
+  if (returns.length < 2) return null
+  const mean = returns.reduce((a, b) => a + b, 0) / returns.length
+  return Math.sqrt(
+    (365 * returns.reduce((v, r) => v + (r - mean) ** 2, 0)) /
+      (returns.length - 1),
+  )
+}
 const rowKey = (index: number) => String(index)
 export const SleevePositions = (props: {
   research?: SleeveResearch
+  prices?: Map<string, Map<number, number>>
   sleeve: Sleeve
   preview?: Sleeve
   budget: number
+  continueTickers: () => void
   asset: (index: number) => JSX.Element
   edit: (index: number, patch: Partial<Leg>) => void
   remove: (index: number) => void
@@ -32,7 +58,7 @@ export const SleevePositions = (props: {
   warn: (message: string) => void
 }) => {
   const keyboard = tryUsePortfolioKeyboardContext()
-  const columns = () => props.research?.columns ?? []
+  const columns = () => (props.preview ? [] : (props.research?.columns ?? []))
   const rows = createMemo(() =>
     props.sleeve.legs.map((leg, i): PositionRowData => {
       const symbol = rowKey(i)
@@ -62,7 +88,12 @@ export const SleevePositions = (props: {
           props.research?.funding,
         ),
         beta: leg.market,
-        volatility: score?.annualized_volatility ?? null,
+        volatility:
+          score?.annualized_volatility ??
+          dailyVolatility(
+            props.prices?.get(leg.ticker.replace(":", "-").toUpperCase()),
+            Math.min(5000, props.sleeve.lookback ?? 60),
+          ),
         sharpe: score?.sharpe ?? null,
         sortino: score?.sortino ?? null,
         momentum: score?.cum_return ?? null,
@@ -88,25 +119,89 @@ export const SleevePositions = (props: {
   const factors = ["market", "rates"] as const
   const draft: PositionDraft = {
     asset: key => props.asset(Number(key)),
+    get layout() {
+      return (
+        <colgroup>
+          <col class="asset-column" />
+          <col class="side-column" />
+          <col class="weight-column" />
+          <Show when={props.preview}>
+            <col class="proposal-column" />
+          </Show>
+          <col class="usd-column" />
+          <col class="market-column" />
+          <col class="rates-column" />
+          <For each={columns()}>{() => <col class="metric-column" />}</For>
+          <col class="action-column" />
+        </colgroup>
+      )
+    },
+    get proposedHeading() {
+      return (
+        <Show when={props.preview}>
+          <th class="proposed">Proposed</th>
+        </Show>
+      )
+    },
+    proposed: key => (
+      <Show when={props.preview}>
+        {next => {
+          const weight = () =>
+            Math.abs(next().legs[Number(key)].weight).toFixed(2)
+          const changed = () =>
+            weight() !==
+            Math.abs(props.sleeve.legs[Number(key)].weight).toFixed(2)
+          return (
+            <td class="proposed" classList={{ changed: changed() }}>
+              {weight()}%
+            </td>
+          )
+        }}
+      </Show>
+    ),
     get headings() {
       return (
         <>
-          <Show when={props.preview}>
-            <th class="proposed">Proposed</th>
-          </Show>
-          <th>{props.sleeve.benchmark} β</th>
-          <th>2Y β</th>
+          <th class="factor" title={props.sleeve.benchmark + " beta"}>
+            <span class="factor-label">
+              {props.sleeve.benchmark.split(":").pop()} β
+              <Popover>
+                <PopoverTrigger
+                  class="beta-info"
+                  aria-label="How betas are calculated"
+                >
+                  <CircleQuestionMark size={12} />
+                </PopoverTrigger>
+                <PopoverContent class="text-xs leading-relaxed">
+                  <strong>Market and 2Y betas</strong>
+                  <p>
+                    Each beta measures sensitivity to {props.sleeve.benchmark}{" "}
+                    or para:2Y while holding the other factor constant.
+                  </p>
+                  <Show when={props.sleeve.sample}>
+                    {n => (
+                      <p>
+                        Used {n()} of {props.sleeve.lookback ?? 60} days with
+                        complete prices and funding for all legs and both
+                        benchmarks.
+                      </p>
+                    )}
+                  </Show>
+                </PopoverContent>
+              </Popover>
+            </span>
+          </th>
+          <th class="factor" title="para:2Y beta">
+            2Y β
+          </th>
         </>
       )
     },
     factors: key => (
       <>
-        <Show when={props.preview?.legs[Number(key)]}>
-          {leg => <td class="proposed">{Math.abs(leg().weight)}%</td>}
-        </Show>
         <For each={factors}>
           {factor => (
-            <td>
+            <td class="factor">
               {props.sleeve.legs[Number(key)]?.[factor]?.toFixed(4) ?? "—"}
             </td>
           )}
@@ -119,13 +214,15 @@ export const SleevePositions = (props: {
           <tr>
             <th>Gross</th>
             <td />
-            <td>{Number(grossWeight(props.sleeve).toFixed(2))}%</td>
-            <td>
-              ${((props.budget * grossWeight(props.sleeve)) / 100).toFixed(2)}
+            <td class="weight-total">
+              {grossWeight(props.sleeve).toFixed(2)}%
             </td>
             <Show when={props.preview}>
               {p => <td class="proposed">{grossWeight(p()).toFixed(2)}%</td>}
             </Show>
+            <td class="usd-total">
+              ${((props.budget * grossWeight(props.sleeve)) / 100).toFixed(2)}
+            </td>
             <For each={factors}>
               {k => <td>{exposure(props.sleeve, k)?.toFixed(4) ?? "—"}</td>}
             </For>
@@ -186,48 +283,38 @@ export const SleevePositions = (props: {
     if (!(input instanceof HTMLInputElement)) return
     const row = input.closest("tr")
     if (!row) return
-    const ticker =
-      input.role === "combobox" || input.getAttribute("role") === "combobox"
-    const weight = input.dataset.portfolioCell === "weight"
-    if (e.isComposing) return
-    if (e.key === "Enter" && input.dataset.portfolioCell === "notional") {
-      const adjacent = e.shiftKey
-        ? row.previousElementSibling
-        : row.nextElementSibling
-      const amount = adjacent?.querySelector<HTMLInputElement>(
-        'input[data-portfolio-cell="notional"]',
-      )
-      if (amount) {
-        e.preventDefault()
-        e.stopPropagation()
-        amount.focus()
-        amount.select()
-        return
-      }
-    }
-    if ((e.key === "Tab" || e.key === "Enter") && (ticker || weight)) {
-      const sibling = e.shiftKey
-        ? row.previousElementSibling
-        : row.nextElementSibling
-      const dest = (
-        ticker === e.shiftKey ? sibling : row
-      )?.querySelector<HTMLInputElement>(
-        ticker
-          ? 'input[data-portfolio-cell="weight"]'
-          : 'input[role="combobox"]',
-      )
-      if (dest) {
-        e.preventDefault()
-        e.stopPropagation()
-        dest.focus()
-        dest.select()
-      }
-    }
-    if (e.key === "Enter" || e.key === "Escape") {
+    if (e.isComposing || e.altKey || e.metaKey || e.ctrlKey) return
+    if (e.key === "Escape") {
       e.preventDefault()
       e.stopPropagation()
       input.blur()
+      return
     }
+    if (e.key !== "Tab" && e.key !== "Enter") return
+    const selector = 'input[role="combobox"], input[data-portfolio-cell]'
+    const cells = Array.from(row.querySelectorAll<HTMLInputElement>(selector))
+    const column = cells.indexOf(input)
+    if (column < 0) return
+    const step = e.shiftKey ? -1 : 1
+    const next = e.key === "Tab" ? cells[column + step] : undefined
+    const adjacent =
+      step < 0 ? row.previousElementSibling : row.nextElementSibling
+    const targetColumn =
+      e.key === "Enter" ? column : step < 0 ? cells.length - 1 : 0
+    const target =
+      next ??
+      adjacent?.querySelectorAll<HTMLInputElement>(selector)[targetColumn]
+    if (!target && e.key === "Tab") return
+    e.preventDefault()
+    e.stopPropagation()
+    if (!target) {
+      const append = column === 0 && step > 0 && input.value && !props.preview
+      input.blur()
+      if (append) props.continueTickers()
+      return
+    }
+    target.focus()
+    target.select()
   }
   return (
     <div

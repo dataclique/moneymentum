@@ -20,7 +20,7 @@ import {
   type Time,
 } from "lightweight-charts"
 import { useWallet } from "@/hooks/useWallet"
-import { getErrorMessage } from "@/lib/error-message"
+import { getErrorMessage, isTransientRequestError } from "@/lib/error-message"
 import { MetricSelector } from "../../Prototype/components/MetricSelector"
 import {
   fetchWalletPerformance,
@@ -144,6 +144,8 @@ export const PerformancePanel = () => {
         wantDerive,
       ] as const,
       enabled: wantHl || wantDerive,
+      retry: (_count, error) => isTransientRequestError(error),
+      retryDelay: attempt => Math.min(1000 * 2 ** attempt, 30000),
       queryFn: async ({ signal }: { signal: AbortSignal }) => {
         const series: VenuePerformanceSeries[] = []
         if (wantHl && hlAddress !== null) {
@@ -339,13 +341,15 @@ export const PerformancePanel = () => {
       percent: TimedValue[]
     }[] = []
 
-    for (const venue of venues) {
+    const visibleVenues = venues.filter(
+      venue => (mode === "percent" ? venue.percent : venue.dollars).length > 0,
+    )
+    for (const venue of visibleVenues.length > 1 ? visibleVenues : []) {
       const color =
         venue.venue === "hyperliquid"
           ? VENUE_COLORS.hyperliquid
           : VENUE_COLORS.derive
       const data = mode === "percent" ? venue.percent : venue.dollars
-      if (data.length === 0) continue
       const line = chart.addSeries(LineSeries, {
         color,
         lineWidth: 1,
@@ -704,7 +708,9 @@ export const PerformancePanel = () => {
               when={performanceQuery.isEnabled && performanceQuery.isLoading}
             >
               <div class="absolute inset-0 flex items-center justify-center text-[10px] text-muted-foreground border border-dashed border-border/50 rounded">
-                Loading equity…
+                {performanceQuery.failureCount
+                  ? "Reconnecting…"
+                  : "Loading equity…"}
               </div>
             </Show>
             <Show when={performanceQuery.error}>

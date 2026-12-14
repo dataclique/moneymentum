@@ -9,7 +9,13 @@ const metadata = S.Tuple(
       S.Struct({ name: S.String, isDelisted: S.optional(S.Boolean) }),
     ),
   }),
-  S.Array(S.Struct({ openInterest: S.String, markPx: S.String })),
+  S.Array(
+    S.Struct({
+      openInterest: S.String,
+      markPx: S.String,
+      funding: S.optional(S.String),
+    }),
+  ),
 )
 const info = async (body: object): Promise<unknown> => {
   const response = await fetch("/hl/info", {
@@ -31,11 +37,25 @@ const contracts = async (dex: string) => {
     return [
       {
         ticker: asset.name,
+        funding: Number(quote.funding),
         interest: Number(quote.openInterest) * Number(quote.markPx),
       },
     ]
   })
 }
+export const venueRates = async (dexes: string[]) => {
+  const results = await Promise.allSettled(dexes.map(contracts))
+  return Object.fromEntries(
+    results.flatMap(result =>
+      result.status === "fulfilled"
+        ? result.value
+            .filter(q => Number.isFinite(q.funding))
+            .map(q => [q.ticker, q.funding] as const)
+        : [],
+    ),
+  )
+}
+
 export const markets = async (token: string) => {
   const [dexes, pear] = await Promise.all([
     info({ type: "perpDexs" }),

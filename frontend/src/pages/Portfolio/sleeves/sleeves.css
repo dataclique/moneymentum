@@ -192,24 +192,9 @@
 }
 .sleeves .leg-grid input[role="combobox"] {
   width: 100%;
-  min-width: 87px;
+  min-width: 0;
   font-weight: 500;
   padding: 3px;
-}
-.sleeves .leg-grid input[aria-label$=" beta"] {
-  width: 58px;
-  text-align: right;
-  padding: 3px;
-}
-.sleeves .leg-grid tfoot :is(td, th),
-.sleeves .leg-grid thead th:not([class]) {
-  padding: 5px 8px;
-  text-align: right;
-  font-size: 11px;
-  white-space: nowrap;
-}
-.sleeves .leg-grid tfoot th {
-  text-align: left;
 }
 .sleeves .optimize {
   margin-left: auto;
@@ -272,12 +257,6 @@
   color: var(--muted-foreground);
 }
 
-.sleeves .proposed {
-  color: var(--primary);
-  background: var(--muted);
-  text-align: right;
-  font-weight: 600;
-}
 .sleeves .tuning label {
   display: grid;
   gap: 3px;
@@ -290,15 +269,228 @@
 .sleeves .tuning input[type="number"] {
   width: 66px;
 }
-.sleeves .weight-preview {
-  padding: 6px 0 10px;
+.sleeves .groupbar .sleeve-budget {
+  margin-left: 6px;
+  padding-left: 10px;
+  border-left: 1px solid color-mix(in srgb, var(--foreground) 15%, transparent);
+  gap: 2px;
+}
+.sleeves .groupbar :is(input, button):not(:hover, :focus-visible) {
+  background: transparent;
+  border-color: transparent;
+}
+.sleeves .groupbar input[type="number"],
+.sleeves .toolbar input {
+  font-family: var(--font-mono);
+  appearance: textfield;
+}
+.sleeves .groupbar .share input[type="number"] {
+  width: 60px;
+}
+.sleeves .groupbar .sleeve-budget input[type="number"] {
+  width: 72px;
+}
+.sleeves .leg-grid table {
+  width: 100%;
+  min-width: 100%;
+  table-layout: fixed;
+  border-spacing: 0;
+}
+.leg-grid .asset-column {
+  width: 96px;
+}
+.leg-grid .side-column {
+  width: 58px;
+}
+.leg-grid .weight-column {
+  width: 70px;
+}
+.leg-grid .proposal-column {
+  width: 74px;
+}
+.leg-grid .usd-column {
+  width: 76px;
+}
+.leg-grid .market-column {
+  width: 83px;
+}
+.leg-grid .rates-column {
+  width: 65px;
+}
+.leg-grid .metric-column {
+  width: 66px;
+}
+.leg-grid .action-column {
+  width: 36px;
+}
+.sleeves .leg-grid tr > :is(td, th) {
+  padding: 3px 6px;
+  white-space: nowrap;
+  text-align: right;
+  font-size: 11px;
+  vertical-align: middle;
+}
+.sleeves .leg-grid tr > :first-child {
+  text-align: left;
+  padding-left: 9px;
+  width: auto;
+  min-width: 0;
+}
+.sleeves .leg-grid thead th {
+  height: 26px;
+  color: var(--muted-foreground);
+  font-weight: 500;
+  font-size: 10px;
+  background: var(--muted);
+}
+.sleeves .leg-grid :is(thead, tbody) tr > :last-child {
+  position: static;
+  padding: 3px 4px;
+  border-left: none;
+}
+.sleeves .leg-grid :is(td, th).factor {
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.sleeves .leg-grid tbody td:not(:first-child),
+.sleeves .leg-grid tfoot td {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.sleeves .leg-grid td:nth-child(2) button {
+  font-family: var(--font-sans);
+}
+.sleeves .leg-grid [data-portfolio-cell="weight"] {
+  width: 47px;
+  padding-right: 1px;
+}
+.sleeves .leg-grid [data-portfolio-cell="notional"] {
+  width: 62px;
+  padding-right: 0;
+}
+.sleeves .leg-grid [data-portfolio-cell]:not(:hover, :focus) {
+  border-color: transparent;
+}
+.sleeves .leg-grid input[role="combobox"] {
+  min-width: 0;
+  text-overflow: ellipsis;
+  padding-inline: 0;
+}
+.sleeves .leg-grid tfoot tr {
   border-top: 1px solid var(--border);
+  background: var(--muted);
+}
+.sleeves .leg-grid tfoot :is(th, td) {
+  height: 28px;
+  font-weight: 600;
+}
+.sleeves .leg-grid tfoot td.usd-total {
+  padding-right: 6px;
+}
+.sleeves .leg-grid .proposed {
+  color: var(--muted-foreground);
+  font-weight: 400;
+  background: color-mix(in srgb, var(--foreground) 5%, transparent);
+  padding-inline: 8px;
+}
+.sleeves .leg-grid :is(.proposed.changed, th.proposed, tfoot .proposed) {
+  color: #036954;
+  background: color-mix(in srgb, #1c9673 13%, transparent);
+  font-weight: 600;
+}
+.dark .sleeves .leg-grid :is(.proposed.changed, th.proposed, tfoot .proposed) {
+  color: #7de4c8;
+}
+.sleeves .weight-preview {
+  background: var(--background);
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
 }
 .sleeves .weight-preview .strip {
-  margin: 0 0 4px;
+  margin: 0;
+  gap: 10px;
+}
+.sleeves .weight-preview .strip span {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.sleeves .weight-preview small {
+  color: var(--muted-foreground);
+  font-size: 11px;
+}
+.sleeves .weight-preview button {
+  padding: 3px 9px;
 }
 .sleeves .weight-preview button:first-of-type {
   margin-left: auto;
-  background: var(--primary);
-  color: var(--primary-foreground);
+  background: var(--foreground);
+  color: var(--background);
+}
+.sleeves .factor-label {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+}
+.sleeves .beta-info {
+  color: var(--muted-foreground);
+  padding: 0;
+  border: 0;
+}
+.sleeves .leg-grid tr td:last-child button {
+  color: var(--muted-foreground);
+}
+.sleeves .leg-grid tr td:last-child button:hover {
+  color: var(--destructive);
+}
+.sleeves .leg-grid tbody tr td:nth-child(2) {
+  padding-left: 6px;
+}
+.sleeves .leg-grid .factor-label {
+  font-size: 10px;
+}
+.sleeves .leg-grid thead th:nth-child(2) {
+  text-align: center;
+}
+.sleeves .leg-grid td:nth-child(2) > div {
+  justify-content: center;
+}
+.sleeves .leg-grid td:has([data-portfolio-cell="weight"]) > div {
+  gap: 2px;
+}
+.sleeves .leg-grid tr > :last-child {
+  background: inherit;
+}
+.sleeves .leg-grid :is(thead, tbody) tr > :first-child {
+  border-right: none;
+}
+.sleeves .leg-grid tbody tr[aria-selected="true"] > td:not(.proposed) {
+  background: var(--muted);
+}
+
+.sleeves .groupbar .fold[aria-expanded="false"] {
+  gap: 20px;
+}
+.sleeves .groupbar .share {
+  font-family: var(--font-mono);
+}
+.sleeves .groupbar .share input[type="number"] {
+  padding-inline: 0;
+  border-inline: 0;
+}
+.sleeves .groupbar :is(.action-space, button[aria-label="Sleeve actions"]) {
+  flex: 0 0 30px;
+}
+.sleeves .leg-grid th[data-shortcut]::after {
+  content: attr(data-shortcut);
+  font: 9px var(--font-mono);
+  margin-left: 4px;
+  color: var(--muted-foreground);
+  opacity: 0.7;
+  border: 1px solid var(--border);
+  padding: 0 2px;
+  border-radius: 3px;
+}
+.sleeves .leg-grid th:last-child {
+  text-align: center;
 }

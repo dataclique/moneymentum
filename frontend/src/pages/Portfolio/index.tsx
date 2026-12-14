@@ -857,10 +857,30 @@ const PortfolioPage = () => {
       <ShellFocusBridge />
       <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
         <header class="flex shrink-0 items-center justify-between border-b border-border bg-muted/30 px-3 py-1.5">
-          <div class="flex items-center gap-5">
+          <div class="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1">
             <span class="font-semibold">Moneymentum</span>
             <div class="h-4 border-l border-border" />
             <WalletHeader />
+            <Show when={mainAddress()}>
+              <div class="flex items-center gap-2 border-l border-border pl-4 text-xs whitespace-nowrap">
+                <span class="text-muted-foreground">Account equity</span>
+                <span
+                  class="font-mono font-medium"
+                  title={
+                    equity.data
+                      ? new Date(equity.data[0]).toLocaleString()
+                      : undefined
+                  }
+                >
+                  {equity.data
+                    ? Number(equity.data[1]).toLocaleString("en-US", {
+                        style: "currency",
+                        currency: "USD",
+                      })
+                    : "—"}
+                </span>
+              </div>
+            </Show>
           </div>
           <ModeToggle />
         </header>

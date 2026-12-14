@@ -116,22 +116,61 @@ export const touches = (
 }
 type History = Map<string, Map<number, number>>
 export class FundingUnavailable extends Error {}
-export const history = async (days: number) => {
-  const get = (path: string) =>
-    fetch("/api/candles/1d" + path + "?days=" + String(days), {
-      signal: AbortSignal.timeout(25000),
-      cache: "no-store",
-    })
-  const [response, carry] = await Promise.all([
-    get(""),
-    get("/funding").catch(() => {
-      throw new FundingUnavailable()
-    }),
-  ])
-  if (!carry.ok) throw new FundingUnavailable()
-  const funding: History = new Map()
-  const entries: unknown = await carry.json()
+const fundingKey = "moneymentum.daily-funding.v1"
+const recentFunding = (days: number) => {
+  try {
+    const raw = sessionStorage.getItem(fundingKey)
+    if (!raw) return
+    const { time, window, entries } = JSON.parse(raw) as {
+      time: number
+      window: number
+      entries: unknown
+    }
+    const now = Date.now()
+    if (
+      window === days &&
+      time <= now &&
+      now - time < 300000 &&
+      Math.floor(time / 86400000) === Math.floor(now / 86400000) &&
+      Array.isArray(entries)
+    ) {
+      return entries as unknown[]
+    }
+  } catch {
+    // Storage can be unavailable in private browsing.
+  }
+}
+const dailyResponse = (path: string, days: number) =>
+  fetch("/api/candles/1d" + path + "?days=" + String(days), {
+    signal: AbortSignal.timeout(25000),
+    cache: "no-store",
+  })
+const fundingRows = async (days: number) => {
+  const time = Date.now()
+  const response = await dailyResponse("/funding", days)
+  if (!response.ok) throw new FundingUnavailable()
+  const entries: unknown = await response.json()
   if (!Array.isArray(entries)) throw new FundingUnavailable()
+  if (entries.length && days <= 90) {
+    try {
+      sessionStorage.setItem(
+        fundingKey,
+        JSON.stringify({ time, window: days, entries }),
+      )
+    } catch {
+      // The in-memory result is still usable if the tab is out of space.
+    }
+  }
+  return entries as unknown[]
+}
+const dailyFunding = async (days: number, source: "cached" | "fresh") => {
+  const cached = source === "cached" ? recentFunding(days) : undefined
+  const entries =
+    cached ??
+    (await fundingRows(days).catch(() => {
+      throw new FundingUnavailable()
+    }))
+  const funding: History = new Map()
   for (const entry of entries) {
     if (!Array.isArray(entry)) continue
     const [ticker, day, rate] = entry as unknown[]
@@ -147,6 +186,10 @@ export const history = async (days: number) => {
     values.set(day, rate)
     funding.set(key, values)
   }
+  return funding
+}
+const dailyPrices = async (days: number) => {
+  const response = await dailyResponse("", days)
   if (!response.ok) throw Error("Daily candles unavailable.")
   const series: History = new Map()
   const today = Math.floor(Date.now() / 86400000)
@@ -171,7 +214,17 @@ export const history = async (days: number) => {
       series.set(key, prices)
     }
   }
-  return { prices: series, funding }
+  return series
+}
+export const history = async (
+  days: number,
+  source: "cached" | "fresh" = "cached",
+) => {
+  const [prices, funding] = await Promise.all([
+    dailyPrices(days),
+    dailyFunding(days, source),
+  ])
+  return { prices, funding }
 }
 export const seriesFor = (
   s: Sleeve,

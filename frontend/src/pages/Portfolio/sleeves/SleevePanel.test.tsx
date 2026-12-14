@@ -76,19 +76,37 @@ it("searches qualified tickers and commits the highest open interest match on En
     expect(options[0]).toHaveTextContent("xyz:GOLD")
     fireEvent.keyDown(input, { key: "Enter" })
     expect(input).toHaveValue("xyz:GOLD")
-    expect(screen.getByLabelText("Weight %")).toHaveFocus()
-    expect(screen.queryByRole("listbox")).toBeNull()
+    await Promise.resolve()
+    const continuation = screen.getAllByLabelText("Contract")[1]
+    expect(continuation).toHaveFocus()
+    fireEvent.input(continuation, { target: { value: "BTC" } })
+    fireEvent.keyDown(continuation, { key: "Enter" })
+    await Promise.resolve()
+    expect(continuation).toHaveValue("BTC")
+    const blank = screen.getAllByLabelText("Contract")[2]
+    expect(blank).toHaveFocus()
+    blank.blur()
+    expect(screen.getAllByLabelText("Contract")).toHaveLength(2)
+    fireEvent.click(screen.getAllByLabelText("Remove leg")[1])
     fireEvent.click(screen.getByText("+ Leg"))
     const second = screen.getAllByLabelText("Contract")[1]
+    input.focus()
+    fireEvent.keyDown(input, { key: "Enter" })
+    expect(second).toHaveFocus()
     input.focus()
     fireEvent.input(input, { target: { value: "flx:g" } })
     fireEvent.keyDown(input, { key: "Tab" })
     const weight = screen.getAllByLabelText("Weight %")[0]
     expect(weight).toHaveFocus()
+    const usd = screen.getAllByLabelText("Notional USD")[0]
     fireEvent.keyDown(weight, { key: "Tab" })
+    expect(usd).toHaveFocus()
+    fireEvent.keyDown(usd, { key: "Tab" })
     expect(second).toHaveFocus()
     expect(input).toHaveValue("flx:GOLD")
     fireEvent.keyDown(second, { key: "Tab", shiftKey: true })
+    expect(usd).toHaveFocus()
+    fireEvent.keyDown(usd, { key: "Tab", shiftKey: true })
     expect(weight).toHaveFocus()
     weight.blur()
     expect(second).toHaveValue("")
@@ -136,7 +154,7 @@ it("keeps the draft when replacement is cancelled in the dashboard", async () =>
   expect(screen.getByLabelText("Sleeve name")).toBeVisible()
 })
 
-it("sizes either side from USD and keeps navigation local to sleeve rows", () => {
+it("sizes either side from USD and keeps navigation local to sleeve rows", async () => {
   localStorage.clear()
   render(() => {
     const pad = createScratchpad()
@@ -153,8 +171,15 @@ it("sizes either side from USD and keeps navigation local to sleeve rows", () =>
   fireEvent.change(screen.getByLabelText("Allocation %"), {
     target: { value: "50" },
   })
+  fireEvent.keyDown(window, { key: "l" })
+  await Promise.resolve()
+  const ticker = screen.getByLabelText("Contract")
+  expect(ticker).toHaveFocus()
+  fireEvent.keyDown(ticker, { key: "l" })
+  expect(screen.getAllByLabelText("Contract")).toHaveLength(1)
   fireEvent.click(screen.getByText("+ Leg"))
-  fireEvent.click(screen.getByText("+ Leg"))
+  await Promise.resolve()
+  expect(screen.getAllByLabelText("Contract")[1]).toHaveFocus()
   const [first, second] = screen.getAllByRole("row").slice(1)
   fireEvent.click(screen.getAllByText("LONG")[0])
   const usd = screen.getAllByLabelText("Notional USD")[0]
@@ -168,10 +193,16 @@ it("sizes either side from USD and keeps navigation local to sleeve rows", () =>
   fireEvent.input(weight, { target: { value: "20" } })
   fireEvent.keyDown(weight, { key: "Enter" })
   expect(usd).toHaveValue(100)
-  expect(screen.getAllByLabelText("Contract")[1]).toHaveFocus()
-  fireEvent.keyDown(screen.getAllByLabelText("Contract")[1], { key: "Escape" })
+  const below = screen.getAllByLabelText("Weight %")[1]
+  expect(below).toHaveFocus()
+  fireEvent.keyDown(below, { key: "Enter", shiftKey: true })
+  expect(weight).toHaveFocus()
+  fireEvent.keyDown(weight, { key: "Escape" })
   fireEvent.click(first)
-  fireEvent.keyDown(first, { key: "t" })
+  fireEvent.keyDown(first, { key: "a" })
+  expect(ticker).toHaveFocus()
+  fireEvent.keyDown(ticker, { key: "Escape" })
+  fireEvent.keyDown(first, { key: "s" })
   expect(screen.queryByText("SHORT")).toBeNull()
   fireEvent.keyDown(first, { key: "j" })
   expect(second).toHaveAttribute("aria-selected", "true")
@@ -248,12 +279,16 @@ it("shows joint betas and optimizes 99.98% to 100% without a wallet", async () =
   vi.stubGlobal("fetch", candles)
   try {
     render(() => <SleevePanel />)
-    expect(await screen.findByText("4 matched days")).toBeVisible()
+    await screen.findByText("-0.4999")
+    expect(screen.queryByText(/matched days/)).toBeNull()
+    fireEvent.click(screen.getByLabelText("How betas are calculated"))
+    expect(await screen.findByText(/Used 4 of 60 days/)).toBeVisible()
+    fireEvent.keyDown(document, { key: "Escape" })
     expect(screen.getAllByText("1.0000")).toHaveLength(2)
     expect(screen.getByText("-0.4999")).toBeVisible()
     fireEvent.click(screen.getByText("Optimize"))
     fireEvent.click(await screen.findByText("Apply"))
-    expect(screen.getByText("100%")).toBeVisible()
+    expect(screen.getByText("100.00%")).toBeVisible()
     expect(screen.getByText("-0.5000")).toBeVisible()
     expect(candles).toHaveBeenCalledTimes(2)
   } finally {
@@ -263,6 +298,7 @@ it("shows joint betas and optimizes 99.98% to 100% without a wallet", async () =
 
 it("queues missing funding automatically and reports pending work", async () => {
   localStorage.clear()
+  sessionStorage.clear()
   const leg = { ticker: "BTC", weight: 100, market: null, rates: null }
   localStorage.setItem(
     "moneymentum.sleeves.v2.guest",
@@ -308,6 +344,28 @@ it("queues missing funding automatically and reports pending work", async () => 
       expect.objectContaining({ method: "POST" }),
     )
   } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it("restores the session automatically after a backend restart", async () => {
+  localStorage.clear()
+  const wallet = "test-wallet"
+  const key = "moneymentum.session." + wallet
+  sessionStorage.setItem(key, JSON.stringify({ wallet, token: "fixture" }))
+  const request = vi
+    .fn()
+    .mockResolvedValueOnce(new Response(null, { status: 500 }))
+    .mockResolvedValueOnce(Response.json({ wallet, revision: 2, book: null }))
+  vi.stubGlobal("fetch", request)
+  try {
+    render(() => <SleevePanel wallet={wallet} />)
+    expect(screen.getByText("Connecting…")).toBeVisible()
+    expect(screen.getByText("+ Sleeve")).toBeEnabled()
+    expect(await screen.findByText("Save", {}, { timeout: 3500 })).toBeVisible()
+    expect(request).toHaveBeenCalledTimes(2)
+  } finally {
+    sessionStorage.removeItem(key)
     vi.unstubAllGlobals()
   }
 })

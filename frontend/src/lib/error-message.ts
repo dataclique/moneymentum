@@ -132,6 +132,18 @@ const hasTag = (value: unknown): value is TaggedError =>
   "_tag" in value &&
   typeof (value as { _tag: unknown })._tag === "string"
 
+export const isTransientRequestError = (error: unknown): boolean => {
+  const failure = unwrapTaggedError(error)
+  if (!hasTag(failure)) return false
+  if (failure._tag === "NetworkError") return true
+  if (failure._tag !== "HttpStatusError" || failure.status === undefined) {
+    return false
+  }
+  return (
+    failure.status === 408 || failure.status === 429 || failure.status >= 500
+  )
+}
+
 const messageForTag = (error: TaggedError): string | null => {
   switch (error._tag) {
     case "NetworkError":

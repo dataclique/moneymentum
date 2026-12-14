@@ -38,8 +38,19 @@ import {
 } from "./portfolioMetricVisibility"
 import { tryUsePortfolioKeyboardContext } from "../../keyboard"
 
+const sleeveShortcuts = new Map([
+  ["asset", "a"],
+  ["side", "s"],
+  ["weight", "w"],
+  ["notional", "n"],
+  ["actions", "d"],
+])
+
 export interface PositionDraft {
   asset: (key: string) => JSX.Element
+  layout: JSX.Element
+  proposedHeading: JSX.Element
+  proposed: (key: string) => JSX.Element
   headings: JSX.Element
   factors: (key: string) => JSX.Element
   totals: JSX.Element
@@ -280,7 +291,7 @@ export const PositionsDataTable = (
   return (
     <div class={cn("w-full", local.class)}>
       <table class="min-w-full w-max table-fixed">
-        <Show when={!local.meta.draft}>
+        <Show when={!local.meta.draft} fallback={local.meta.draft?.layout}>
           <colgroup>
             <For each={tableColumnIds()}>
               {columnId => (
@@ -308,10 +319,17 @@ export const PositionsDataTable = (
 
                     return (
                       <>
+                        {columnId === "notional" &&
+                          local.meta.draft?.proposedHeading}
                         {columnId ===
                           (local.visibleMetricColumns[0] ?? "actions") &&
                           local.meta.draft?.headings}
                         <th
+                          data-shortcut={
+                            local.meta.draft
+                              ? sleeveShortcuts.get(columnId)
+                              : undefined
+                          }
                           colSpan={header.colSpan}
                           class={positionHeaderClass(columnId)}
                         >

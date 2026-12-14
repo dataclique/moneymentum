@@ -1,7 +1,11 @@
 import { describe, it, expect } from "vitest"
 import * as Effect from "effect/Effect"
 
-import { getErrorMessage, getExchangeErrorDetail } from "./error-message"
+import {
+  isTransientRequestError,
+  getErrorMessage,
+  getExchangeErrorDetail,
+} from "./error-message"
 import { HttpStatusError, NetworkError } from "./http"
 import { ApiMessageError, MissingTickerError } from "@/hooks/useApi"
 import { ExchangeRequestError } from "@/services/hyperliquid"
@@ -92,8 +96,19 @@ describe("getErrorMessage", () => {
     expect(getErrorMessage(failure)).toBe("Request failed with status 500.")
   })
 
+  it.each([408, 429, 500, 503, 400, 401, 403])(
+    "classifies HTTP %i for automatic recovery",
+    async status => {
+      const failure = await asFiberFailure(new HttpStatusError({ status }))
+      expect(isTransientRequestError(failure)).toBe(
+        [408, 429, 500, 503].includes(status),
+      )
+    },
+  )
+
   it("maps a NetworkError to a connection message", async () => {
     const failure = await asFiberFailure(new NetworkError({ cause: "offline" }))
+    expect(isTransientRequestError(failure)).toBe(true)
     expect(getErrorMessage(failure)).toContain("Network request failed")
   })
 

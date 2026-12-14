@@ -628,7 +628,9 @@ export const PositionsPanelRow = (props: {
               >
                 <td class={positionBodyCellClass("side")}>
                   <div class={positionBodyCellInnerClass}>
-                    <kbd class={rowHintClass()}>t</kbd>
+                    <Show when={!props.draft}>
+                      <kbd class={rowHintClass()}>t</kbd>
+                    </Show>
                     <button
                       type="button"
                       disabled={isClosing()}
@@ -662,7 +664,9 @@ export const PositionsPanelRow = (props: {
                         <span class="text-rose-500 text-[10px]">→ 0%</span>
                       }
                     >
-                      <kbd class={rowHintClass()}>w</kbd>
+                      <Show when={!props.draft}>
+                        <kbd class={rowHintClass()}>w</kbd>
+                      </Show>
                       <input
                         type="number"
                         {...positionCellInputProps}
@@ -698,10 +702,15 @@ export const PositionsPanelRow = (props: {
                     </Show>
                   </div>
                 </td>
+                {props.draft?.proposed(props.symbol)}
                 <td class={positionBodyCellClass("notional")}>
                   <div class={positionBodyCellInnerClass}>
-                    <kbd class={rowHintClass()}>n</kbd>
-                    <span class="text-muted-foreground text-[10px]">$</span>
+                    <Show when={!props.draft}>
+                      <kbd class={rowHintClass()}>n</kbd>
+                    </Show>
+                    <Show when={!props.draft}>
+                      <span class="text-muted-foreground text-[10px]">$</span>
+                    </Show>
                     <input
                       type="number"
                       {...positionCellInputProps}
@@ -735,34 +744,36 @@ export const PositionsPanelRow = (props: {
                       min={0}
                       class={cn("w-16", positionInputClass)}
                     />
-                    <TooltipProvider>
-                      <Tooltip>
-                        <TooltipTrigger
-                          class={cn(
-                            "inline-flex h-3 w-3 shrink-0 items-center justify-center align-middle",
-                            !showWarning() && "pointer-events-none opacity-0",
-                          )}
-                        >
-                          <CircleAlert class="h-3 w-3 text-amber-500" />
-                        </TooltipTrigger>
-                        <TooltipContent class="text-xs">
-                          <Show
-                            when={!props.isPrecise && isDeltaBelowMinimum()}
+                    <Show when={!props.draft || showWarning()}>
+                      <TooltipProvider>
+                        <Tooltip>
+                          <TooltipTrigger
+                            class={cn(
+                              "inline-flex h-3 w-3 shrink-0 items-center justify-center align-middle",
+                              !showWarning() && "pointer-events-none opacity-0",
+                            )}
                           >
-                            <p>
-                              Delta ${props.symbolDelta.toFixed(2)} is below $
-                              {MIN_USD} minimum.
-                            </p>
-                          </Show>
-                          <Show when={isBelowMinimum()}>
-                            <p>
-                              Position ${notional().toFixed(2)} below ${MIN_USD}{" "}
-                              minimum.
-                            </p>
-                          </Show>
-                        </TooltipContent>
-                      </Tooltip>
-                    </TooltipProvider>
+                            <CircleAlert class="h-3 w-3 text-amber-500" />
+                          </TooltipTrigger>
+                          <TooltipContent class="text-xs">
+                            <Show
+                              when={!props.isPrecise && isDeltaBelowMinimum()}
+                            >
+                              <p>
+                                Delta ${props.symbolDelta.toFixed(2)} is below $
+                                {MIN_USD} minimum.
+                              </p>
+                            </Show>
+                            <Show when={isBelowMinimum()}>
+                              <p>
+                                Position ${notional().toFixed(2)} below $
+                                {MIN_USD} minimum.
+                              </p>
+                            </Show>
+                          </TooltipContent>
+                        </Tooltip>
+                      </TooltipProvider>
+                    </Show>
                   </div>
                 </td>
                 {props.draft?.factors(props.symbol)}
@@ -777,7 +788,9 @@ export const PositionsPanelRow = (props: {
                   style={stickyCellStyle()}
                 >
                   <div class={positionBodyCellInnerClass}>
-                    <kbd class={rowHintClass()}>d</kbd>
+                    <Show when={!props.draft}>
+                      <kbd class={rowHintClass()}>d</kbd>
+                    </Show>
                     <Button
                       variant="ghost"
                       size="icon"
@@ -789,7 +802,8 @@ export const PositionsPanelRow = (props: {
                             ? `Undo remove ${props.position().symbol}`
                             : `Remove ${props.position().symbol}`
                       }
-                      onClick={() => {
+                      onClick={event => {
+                        event.stopPropagation()
                         if (isClosing()) {
                           props.onUndoRemove(props.position().symbol)
                         } else {

@@ -27,6 +27,7 @@ const accounts = S.Struct({
   ),
 })
 export type Catalog = ReadonlyArray<typeof instrument.Type>
+export class ServiceUnavailable extends Error {}
 export class SessionExpired extends Error {}
 export const post = async (
   path: string,
@@ -48,10 +49,8 @@ export const post = async (
     throw new SessionExpired("Wallet session expired. Sign in again.")
   }
   if (response.status >= 500 && path !== "pear") {
-    throw Error(
-      "Moneymentum server unavailable (" +
-        String(response.status) +
-        "). Retry once the backend is running.",
+    throw new ServiceUnavailable(
+      "Moneymentum server unavailable (" + String(response.status) + ").",
     )
   }
   if (response.status === 409 && path === "sync") {

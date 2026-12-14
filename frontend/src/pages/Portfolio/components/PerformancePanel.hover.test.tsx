@@ -128,6 +128,7 @@ describe("PerformancePanel crosshair values", () => {
       await waitFor(() => {
         expect(chartProbe.listeners).toHaveLength(1)
       })
+      expect(chartProbe.series).toHaveLength(2) // Total and drawdown only
       const totalSeries = chartProbe.series.find(
         (_series, index) => index === 0,
       )

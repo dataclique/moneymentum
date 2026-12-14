@@ -1,12 +1,10 @@
 import { LeverageControl } from "../components/PositionsPanel/LeverageControl"
-import { createMemo } from "solid-js"
 import { SleevePositions, type SleeveResearch } from "./SleevePositions"
 import type { PositionsTableMeta } from "../components/PositionsPanel/positions-data-table"
-import { createEffect, onCleanup } from "solid-js"
 import { createConfirmation } from "./confirmation"
+import { focusPortfolioCell } from "../keyboard"
 import { Ticker } from "./Ticker"
-import { markets } from "./markets"
-import { createResource } from "solid-js"
+import { markets, venueRates } from "./markets"
 import { ChevronRight, Ellipsis } from "lucide-solid"
 import {
   DropdownMenu,
@@ -21,7 +19,14 @@ import {
   callback,
   type Session,
 } from "./auth"
-import { SessionExpired, gateway, quotes, minimums, snapshot } from "./gateway"
+import {
+  ServiceUnavailable,
+  SessionExpired,
+  gateway,
+  quotes,
+  minimums,
+  snapshot,
+} from "./gateway"
 import {
   seriesFor,
   checkSplit,
@@ -31,12 +36,22 @@ import {
   touches,
   type Split,
 } from "./planning"
-import { untrack, onMount, createSignal, Index, Show, For } from "solid-js"
+import {
+  createMemo,
+  createEffect,
+  onCleanup,
+  createResource,
+  untrack,
+  onMount,
+  createSignal,
+  Index,
+  Show,
+  For,
+} from "solid-js"
 import * as S from "effect/Schema"
 import {
   book,
   optimize,
-  grossWeight,
   budgets,
   exposure,
   allocations,
@@ -230,6 +245,24 @@ export const SleevePanel = (props: {
   const [busy, setBusy] = createSignal(false)
   const [revision, setRevision] = createSignal<number>()
   const [expanded, expand] = createSignal(true)
+  const [rates] = createResource(
+    () => {
+      if (!props.research?.columns.includes("rate") || !expanded()) return false
+      if (selected() >= draft().sleeves.length) return false
+      const names = current()
+        .legs.filter(l => l.ticker)
+        .map(l => (l.ticker.includes(":") ? l.ticker.split(":")[0] : ""))
+      return names.length
+        ? [Math.floor(now() / 60000), ...new Set(names.sort())].join(",")
+        : false
+    },
+    key => venueRates(key.split(",").slice(1)),
+  )
+  const research = createMemo(() => {
+    const base = props.research
+    if (!base) return
+    return { ...base, funding: { ...base.funding, ...rates() } }
+  })
   const [settings, configure] = createSignal(false)
   const [preview, propose] = createSignal<Sleeve>()
   const split = (): Split => current().split ?? "fixed"
@@ -258,6 +291,11 @@ export const SleevePanel = (props: {
     choose("")
     setAccess("")
   }
+  const [restoring, setRestoring] = createSignal(false)
+  let disposed = false
+  onCleanup(() => {
+    disposed = true
+  })
   const login = async (
     session: Session,
     mode: "manual" | "restore" = "manual",
@@ -268,8 +306,10 @@ export const SleevePanel = (props: {
     choose("")
     setAccess("")
     setRevision(undefined)
+    const before = draft()
     const remote = await sync(session)
-    if (mode === "restore" && draft().sleeves.length) {
+    if (disposed) return
+    if (mode === "restore" && (draft().sleeves.length || draft() !== before)) {
       const saved = JSON.parse(sessionStorage.getItem(sessionKey) ?? "{}") as {
         revision?: number
       }
@@ -323,10 +363,34 @@ export const SleevePanel = (props: {
     } else if (wallet !== "guest") {
       const raw = sessionStorage.getItem(sessionKey)
       if (raw) {
-        void run(async () => {
-          const restored = S.decodeUnknownSync(S.parseJson(sessionSchema))(raw)
-          await untrack(() => login(restored, "restore"))
+        let timer: ReturnType<typeof setTimeout> | undefined
+        onCleanup(() => {
+          clearTimeout(timer)
         })
+        const restoreSession = async (delay: number): Promise<void> => {
+          try {
+            const session = S.decodeUnknownSync(S.parseJson(sessionSchema))(raw)
+            await login(session, "restore")
+          } catch (error) {
+            if (disposed) return
+            if (
+              error instanceof ServiceUnavailable ||
+              error instanceof TypeError ||
+              (error instanceof DOMException && error.name === "TimeoutError")
+            ) {
+              timer = setTimeout(
+                () => void restoreSession(Math.min(delay * 2, 30000)),
+                delay,
+              )
+              return
+            }
+            if (error instanceof SessionExpired) logout()
+            notify(problem(error))
+          }
+          setRestoring(false)
+        }
+        setRestoring(true)
+        void restoreSession(1000)
       }
     }
   })
@@ -417,7 +481,10 @@ export const SleevePanel = (props: {
       notify("Saved " + name + " to Pear.")
     }
   }
-  const [data, { refetch: reload }] = createResource(
+  const [data, { refetch: reload }] = createResource<
+    Awaited<ReturnType<typeof historyData>>,
+    string
+  >(
     () =>
       draft().sleeves.some(s => s.legs.some(l => l.ticker))
         ? String(Math.floor(now() / 86400000)) +
@@ -429,7 +496,8 @@ export const SleevePanel = (props: {
             ),
           )
         : false,
-    key => historyData(Number(key.split("-")[1])),
+    (key, { refetching }) =>
+      historyData(Number(key.split("-")[1]), refetching ? "fresh" : "cached"),
   )
   const [progress, setProgress] = createSignal("")
   const coverage = createMemo(() => {
@@ -561,9 +629,7 @@ export const SleevePanel = (props: {
         user() && total() ? (await inspect(s)).minima : s.legs.map(() => 1000)
       const target = optimize(s, total(), "fractional", minima)
       propose({ ...target, anchor: 0 })
-      describe([
-        "Funding-adjusted daily returns. Pear requires whole percentages.",
-      ])
+      describe([])
       return
     }
     if (mode === "optimize" && (!user() || !total())) {
@@ -626,7 +692,21 @@ export const SleevePanel = (props: {
     })
   }
 
+  // A continuation row belongs to the editor until a ticker is committed.
+  const [continuation, setContinuation] = createSignal<Sleeve>()
+  const editingSleeve = () => {
+    const sleeve = measured()
+    if (continuation() !== current()) return sleeve
+    const blank = { ticker: "", weight: 0, market: null, rates: null }
+    return { ...sleeve, legs: [...sleeve.legs, blank] }
+  }
+  const continueTickers = () => {
+    const index = current().legs.length
+    setContinuation(current())
+    queueMicrotask(() => focusPortfolioCell(String(index), "ticker"))
+  }
   const add = (ticker: string) => {
+    const index = draft().sleeves.length ? current().legs.length : 0
     const item = {
       ticker: ticker.split("/")[0],
       weight: 0,
@@ -637,6 +717,9 @@ export const SleevePanel = (props: {
     else {
       expand(true)
       change({ legs: [...current().legs, item], anchor: 0 })
+    }
+    if (!ticker) {
+      queueMicrotask(() => focusPortfolioCell(String(index), "ticker"))
     }
   }
   // Keep the dashboard count and symbol picker scoped to this draft.
@@ -691,10 +774,11 @@ export const SleevePanel = (props: {
               fallback={
                 <button
                   class="quiet"
+                  disabled={restoring()}
                   title="Sign in with wallet"
                   onClick={() => void run(authenticate)}
                 >
-                  Sign in
+                  {restoring() ? "Connecting…" : "Sign in"}
                 </button>
               }
             >
@@ -828,7 +912,7 @@ export const SleevePanel = (props: {
                     when={selected() === i && expanded()}
                     fallback={
                       <span class="share">
-                        {Number(s().allocation.toFixed(2))}%
+                        <span>{Number(s().allocation.toFixed(2))}</span>%
                       </span>
                     }
                   >
@@ -869,7 +953,10 @@ export const SleevePanel = (props: {
                       }}
                     />
                   </label>
-                  <Show when={selected() === i && expanded()}>
+                  <Show
+                    when={selected() === i && expanded()}
+                    fallback={<span class="action-space" />}
+                  >
                     <DropdownMenu placement="bottom-end">
                       <DropdownMenuTrigger aria-label="Sleeve actions">
                         <Ellipsis size={16} />
@@ -911,10 +998,63 @@ export const SleevePanel = (props: {
                   </Show>
                 </div>
                 <Show when={selected() === i && expanded()}>
+                  <Show when={preview()} keyed>
+                    {p => (
+                      <div class="weight-preview">
+                        <div class="strip">
+                          <strong>Preview</strong>
+                          <span>
+                            {p.benchmark.split(":").pop()} β{" "}
+                            {beta(exposure(p, "market"))}
+                          </span>
+                          <span>2Y β {beta(exposure(p, "rates"))}</span>
+                          <For each={p.anchor ? allocations(p, total()) : []}>
+                            {(size, i) => (
+                              <div>
+                                {i() === 0 ? "Chase" : "Add " + String(i())} ·{" "}
+                                {usd(size / 100)} ·{" "}
+                                {portions(p)[i()].toFixed(2)}%{" "}
+                                {i() > 0
+                                  ? " · −" +
+                                    p.adds[i() - 1].dip.toFixed(3) +
+                                    "% at " +
+                                    (
+                                      p.anchor *
+                                      (1 - p.adds[i() - 1].dip / 100)
+                                    ).toPrecision(7)
+                                  : ""}
+                              </div>
+                            )}
+                          </For>
+                          <button
+                            onClick={() => {
+                              change(p)
+                              configure(false)
+                            }}
+                          >
+                            Apply
+                          </button>{" "}
+                          <button
+                            onClick={() => {
+                              propose(undefined)
+                              configure(false)
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                        <Show when={details().length}>
+                          <small>{details().join(" · ")}</small>
+                        </Show>
+                      </div>
+                    )}
+                  </Show>
                   <Show when={s().legs.length}>
                     <SleevePositions
-                      research={props.research}
-                      sleeve={measured()}
+                      research={research()}
+                      prices={data.error ? undefined : data()?.prices}
+                      sleeve={editingSleeve()}
+                      continueTickers={continueTickers}
                       preview={preview()}
                       budget={total()}
                       register={props.register}
@@ -928,12 +1068,22 @@ export const SleevePanel = (props: {
                       }}
                       asset={index => (
                         <Ticker
+                          row={index}
+                          dismiss={() => {
+                            if (index === s().legs.length) {
+                              setContinuation(undefined)
+                            }
+                          }}
                           label="Contract"
                           catalog={catalogSearch}
                           load={loadMarkets}
                           value={s().legs[index]?.ticker ?? ""}
                           commit={ticker => {
-                            leg(index, { ticker, market: null, rates: null })
+                            if (index === s().legs.length) {
+                              add(ticker)
+                            } else {
+                              leg(index, { ticker, market: null, rates: null })
+                            }
                           }}
                         />
                       )}
@@ -941,35 +1091,27 @@ export const SleevePanel = (props: {
                   </Show>
                   <div class="strip">
                     <button
+                      aria-keyshortcuts="l"
+                      title="Add leg (L)"
                       onClick={() => {
-                        change({
-                          legs: [
-                            ...current().legs,
-                            {
-                              ticker: "",
-                              weight: 0,
-                              market: null,
-                              rates: null,
-                            },
-                          ],
-                          anchor: 0,
-                        })
+                        add("")
                       }}
                     >
                       + Leg
                     </button>
                     <Show when={s().legs.length}>
-                      <small role="status">
-                        {data.loading
-                          ? "Loading daily returns…"
-                          : progress() ||
-                            (fit()?.message ??
-                              (fit()?.count
-                                ? String(fit()?.count) + " matched days"
-                                : ""))}
-                      </small>
+                      <Show
+                        when={
+                          data.loading
+                            ? "Loading daily returns…"
+                            : progress() || fit()?.message
+                        }
+                      >
+                        {status => <small role="status">{status()}</small>}
+                      </Show>
                       <button
                         class="optimize"
+                        hidden={!!preview()}
                         aria-expanded={settings()}
                         onClick={() => {
                           propose(undefined)
@@ -986,7 +1128,7 @@ export const SleevePanel = (props: {
                         Optimize
                       </button>
                       <button
-                        hidden={!account()}
+                        hidden={!account() || !!preview()}
                         disabled={!account()}
                         onClick={() => {
                           select(i)
@@ -1061,53 +1203,6 @@ export const SleevePanel = (props: {
                           Preview weights
                         </button>
                       </div>
-                    </Show>
-                    <Show when={preview()} keyed>
-                      {p => (
-                        <div class="weight-preview">
-                          <div class="strip">
-                            <strong>{grossWeight(p).toFixed(2)}%</strong>
-                            <span>
-                              {p.benchmark} β {beta(exposure(p, "market"))}
-                            </span>
-                            <span>2Y β {beta(exposure(p, "rates"))}</span>
-                            <For each={p.anchor ? allocations(p, total()) : []}>
-                              {(size, i) => (
-                                <div>
-                                  {i() === 0 ? "Chase" : "Add " + String(i())} ·{" "}
-                                  {usd(size / 100)} ·{" "}
-                                  {portions(p)[i()].toFixed(2)}%{" "}
-                                  {i() > 0
-                                    ? " · −" +
-                                      p.adds[i() - 1].dip.toFixed(3) +
-                                      "% at " +
-                                      (
-                                        p.anchor *
-                                        (1 - p.adds[i() - 1].dip / 100)
-                                      ).toPrecision(7)
-                                    : ""}
-                                </div>
-                              )}
-                            </For>
-                            <button
-                              onClick={() => {
-                                change(p)
-                                configure(false)
-                              }}
-                            >
-                              Apply
-                            </button>{" "}
-                            <button
-                              onClick={() => {
-                                propose(undefined)
-                              }}
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                          <small>{details().join(" · ")}</small>
-                        </div>
-                      )}
                     </Show>
                     <details class="entry">
                       <summary>
@@ -1257,15 +1352,6 @@ export const SleevePanel = (props: {
           </Index>
         </fieldset>
       </section>
-      <div class="flex items-center justify-between px-3 py-1 text-xs text-muted-foreground">
-        <span>
-          {equity()
-            ? "Account equity " + usd(equity())
-            : props.equity?.[1] && Number(props.equity[1]) === 0
-              ? "Account equity $0.00"
-              : "Waiting for account equity…"}
-        </span>
-      </div>
       <LeverageControl
         sizingBlocked={!equity() || busy()}
         targetCrossAccountLeverage={leverage()}

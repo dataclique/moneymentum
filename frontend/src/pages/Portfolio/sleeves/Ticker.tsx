@@ -18,6 +18,8 @@ const dollars = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 1,
 })
 export const Ticker = (props: {
+  dismiss?: () => void
+  row?: number
   label: string
   value: string
   catalog: Resource<Awaited<ReturnType<typeof markets>>>
@@ -74,6 +76,8 @@ export const Ticker = (props: {
     <>
       <input
         ref={input}
+        data-portfolio-cell={props.row === undefined ? undefined : "ticker"}
+        data-portfolio-symbol={props.row}
         role="combobox"
         aria-label={props.label}
         placeholder="Ticker"
@@ -101,8 +105,10 @@ export const Ticker = (props: {
           )
           if (exact) choose(exact)
           else close()
+          props.dismiss?.()
         }}
         on:keydown={e => {
+          if (e.isComposing) return
           if (e.key === "Tab") {
             if (
               query()?.trim() &&
@@ -120,7 +126,15 @@ export const Ticker = (props: {
           if (e.key === "Enter") {
             e.preventDefault()
             const item = options()[active()]
+            if (!query()?.trim()) {
+              if (!props.value) {
+                e.stopPropagation()
+                input.blur()
+              }
+              return
+            }
             if (active() < options().length) choose(item)
+            else if (query() !== props.value) e.stopPropagation()
             return
           }
           if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return

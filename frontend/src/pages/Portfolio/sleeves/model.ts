@@ -1,0 +1,191 @@
+import * as S from "effect/Schema"
+const number = S.Finite
+const leg = S.Struct({
+  ticker: S.String,
+  weight: number,
+  market: S.NullOr(number),
+  rates: S.NullOr(number),
+})
+export const sleeve = S.Struct({
+  name: S.String,
+  allocation: number,
+  benchmark: S.String,
+  legs: S.Array(leg),
+  adds: S.Array(S.Struct({ share: number, dip: number })),
+  anchor: number,
+})
+export const book = S.Struct({ gross: number, sleeves: S.Array(sleeve) })
+export type Book = typeof book.Type
+export type Sleeve = typeof sleeve.Type
+export type Leg = typeof leg.Type
+export type Sizing = "whole" | "fractional"
+
+export const sum = (xs: readonly number[]) => xs.reduce((a, b) => a + b, 0)
+export const grossWeight = (s: Sleeve) =>
+  sum(s.legs.map(l => Math.abs(l.weight)))
+export const exposure = (s: Sleeve, factor: "market" | "rates") =>
+  s.legs.some(l => l[factor] === null)
+    ? null
+    : sum(s.legs.map(l => l.weight * (l[factor] ?? 0))) / 100
+export const portions = (s: Sleeve) => {
+  const adds = s.adds.map(a => a.share)
+  return [100 - sum(adds), ...adds]
+}
+const validate = (s: Sleeve) => {
+  const keys = s.legs.map(l => l.ticker.trim().toUpperCase())
+  if (
+    keys.length < 2 ||
+    keys.length > 20 ||
+    new Set(keys).size !== keys.length ||
+    keys.includes("") ||
+    s.legs.some(l => !Number.isFinite(l.weight) || !l.weight)
+  ) {
+    throw Error("Use 2–20 unique instruments with nonzero signed weights.")
+  }
+  if (!s.name.trim()) throw Error("Name the sleeve.")
+}
+export const allocations = (s: Sleeve, gross: number) => {
+  const budget = Math.round(gross * 100)
+  const adds = s.adds.map(a => Math.round((budget * a.share) / 100))
+  const sizes = [budget - sum(adds), ...adds]
+  if (
+    !Number.isSafeInteger(budget) ||
+    sizes.some(x => !Number.isSafeInteger(x) || x <= 0) ||
+    s.adds.some(a => !(a.dip > 0 && a.dip < 100)) ||
+    new Set(s.adds.map(a => a.dip)).size !== adds.length
+  ) {
+    throw Error("Use positive sizes and distinct dips between 0% and 100%.")
+  }
+  return sizes
+}
+// Preserve the total exactly, including after conversion to cents.
+const apportion = (shares: number[], total: number) => {
+  const exact = shares.map(x => (x * total) / sum(shares))
+  const floors = exact.map(Math.floor)
+  const priority = exact
+    .map((x, i) => ({ i, rest: x - floors[i] }))
+    .sort((a, b) => b.rest - a.rest)
+  const extra = new Set(priority.slice(0, total - sum(floors)).map(x => x.i))
+  return floors.map((x, i) => x + Number(extra.has(i)))
+}
+export const optimize = (s: Sleeve, gross: number, mode: Sizing): Sleeve => {
+  validate(s)
+  if (s.legs.some(l => l.market === null || l.rates === null)) {
+    throw Error("Enter both betas for every leg.")
+  }
+  const units = mode === "whole" ? 100 : 10000
+  const floor = Math.ceil((1000 * units) / Math.min(...allocations(s, gross)))
+  const free = units - floor * s.legs.length
+  if (free < 0) throw Error("Smallest order cannot cover $10 per leg.")
+  const base = s.legs.map(l => Math.abs(l.weight) / grossWeight(s))
+  const initial = apportion(base, free).map(x => x + floor)
+  const signed = (w: number[]) => ({
+    ...s,
+    legs: s.legs.map((l, i) => ({
+      ...l,
+      weight: (Math.sign(l.weight) * w[i] * 100) / units,
+    })),
+  })
+  const score = (w: number[]) => {
+    const draft = signed(w)
+    const drift = sum(w.map((x, i) => (x / units - base[i]) ** 2))
+    return (
+      (exposure(draft, "market") ?? 0) ** 2 +
+      (exposure(draft, "rates") ?? 0) ** 2 +
+      0.01 * drift
+    )
+  }
+  // Discrete pair exchanges preserve gross and sign. Refine to one grid unit.
+  const improve = (start: number[], step: number) => {
+    let current = start
+    for (let pass = 0; pass < 100; pass++) {
+      let best = current,
+        loss = score(current)
+      for (const [i, size] of current.entries()) {
+        if (size - step < floor) continue
+        for (const j of current.keys()) {
+          if (i === j) continue
+          const next = current.map(
+            (v, k) => v + step * (Number(k === j) - Number(k === i)),
+          )
+          const candidate = score(next)
+          if (candidate < loss - 1e-14) {
+            best = next
+            loss = candidate
+          }
+        }
+      }
+      if (best === current) break
+      current = best
+    }
+    return current
+  }
+  return signed(
+    (mode === "whole" ? [1] : [100, 10, 1]).reduce(improve, initial),
+  )
+}
+export const weighted = (s: Sleeve, ids: ReadonlyMap<string, string>) => {
+  validate(s)
+  if (Math.abs(grossWeight(s) - 100) > 1e-8) {
+    throw Error("Absolute weights must total 100%.")
+  }
+  const legs = s.legs.map(({ ticker, weight }) => {
+    const symbol = ids.get(ticker)
+    if (!symbol) throw Error("Unavailable on Pear: " + ticker)
+    return {
+      symbol,
+      side: weight > 0 ? "BUY" : "SELL",
+      weight: Math.abs(weight) / 100,
+    }
+  })
+  if (new Set(legs.map(l => l.symbol)).size !== legs.length) {
+    throw Error("Duplicate instrument.")
+  }
+  return legs
+}
+export const orders = (
+  s: Sleeve,
+  gross: number,
+  ids: ReadonlyMap<string, string>,
+) => {
+  const basket = weighted(s, ids)
+  const sizes = allocations(s, gross)
+  const size = (cents: number) => {
+    const amounts = apportion(
+      basket.map(l => l.weight),
+      cents,
+    )
+    return basket.map(({ symbol, side }, i) => {
+      if (amounts[i] < 1000) {
+        throw Error("Below $10 per leg: " + s.legs[i].ticker)
+      }
+      return {
+        symbol,
+        side,
+        mode: "USD",
+        amount: (amounts[i] / 100).toFixed(2),
+      }
+    })
+  }
+  const chase = {
+    type: "CHASE_LIMIT",
+    deadlineSec: 60,
+    onDeadline: "CANCEL",
+    legs: size(sizes[0]),
+  }
+  const adds = s.adds.map((a, i) => ({
+    type: "MARKET",
+    intent: "ADJUST",
+    condition: {
+      type: "weighted_ratio",
+      data: {
+        priceSource: "mid",
+        track: "TROUGH",
+        threshold: s.anchor * (1 - a.dip / 100),
+        basket,
+      },
+    },
+    payload: { type: "MARKET", legs: size(sizes[i + 1]) },
+  }))
+  return { chase, adds }
+}

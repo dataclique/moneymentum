@@ -88,7 +88,7 @@
           bun2nix = bun2nix.packages.${system}.default;
         };
 
-        infraPkgs = import ./infra {
+        deploymentTools = import ./deployment-tools.nix {
           inherit
             pkgs
             ragenix
@@ -97,7 +97,7 @@
         };
 
         deployPkgs = (import ./deploy.nix { inherit deploy-rs self; }).wrappers {
-          inherit pkgs infraPkgs;
+          inherit pkgs deploymentTools;
           localSystem = system;
         };
 
@@ -275,7 +275,7 @@
 
         packages = {
           inherit gitbutler-cli;
-          inherit (infraPkgs) rekey;
+          inherit (deploymentTools) rekey;
           inherit (deployPkgs)
             deployNixos
             deployService
@@ -298,7 +298,7 @@
               pkgs.git
             ];
             text = ''
-              ${infraPkgs.resolveIp}
+              ${deploymentTools.resolveIp}
               echo "$host_ip"
             '';
           };

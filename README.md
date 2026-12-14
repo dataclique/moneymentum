@@ -107,7 +107,7 @@ Agents must follow [AGENTS.md](./AGENTS.md). In particular, every `bun` /
 back to Nix after they fail. Inside an already-active flake shell, bare
 toolchain commands are fine.
 
-## Infrastructure
+## Application deployment
 
 Cloud provisioning belongs to [Infra](https://github.com/dataclique/infra). The
 legacy deployment reads `LEGACY_DEPLOY_HOST` from the operator environment or
@@ -118,7 +118,8 @@ from `keys.nix`, builds the frontend with Bun and cached dependencies, runs
 `nix run .#deployFrontend` to publish the static frontend files. The
 `post-deploy-smoke-test` job verifies the public frontend and `/api/health`.
 
-Manual deployment uses the same split flow:
+Pass `-i` to select another SSH identity. `nix run .#rekey` updates application
+secret recipients. Manual deployment uses the same split flow:
 
 ```bash
 nix develop --impure .#frontend --command bash -c 'cd frontend && bun install --frozen-lockfile && bun run build'

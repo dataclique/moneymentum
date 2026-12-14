@@ -62,7 +62,7 @@ in
   wrappers =
     {
       pkgs,
-      infraPkgs,
+      deploymentTools,
       localSystem,
     }:
     let
@@ -74,7 +74,7 @@ in
       ];
 
       resolvePreamble = ''
-        ${infraPkgs.resolveIp}
+        ${deploymentTools.resolveIp}
 
         if [ -z "$host_ip" ]; then
           echo "ERROR: host_ip not resolved -- check LEGACY_DEPLOY_HOST" >&2

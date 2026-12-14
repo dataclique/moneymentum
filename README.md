@@ -10,7 +10,7 @@ Moneymentum makes those exposures legible and adjustable.
 
 ## Status
 
-- **Sleeves** under the portfolio panel menu supports local weekly drafts. See
+- **+ Sleeve** in Portfolio creates target baskets with wallet sync. See
   [Portfolio sleeves](#portfolio-sleeves).
 - **App entry** at `/` redirects to `/portfolio`.
 - **Frontend rebalancer** at `/portfolio` (working, used daily): weight-based

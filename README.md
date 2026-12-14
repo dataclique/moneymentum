@@ -118,6 +118,27 @@ nix run .#tfEditVars
 Infrastructure commands use age-encrypted state. The `-i` flag selects a custom
 SSH identity (defaults to `~/.ssh/id_ed25519`).
 
+### Shared host application release
+
+The host owner imports `moneymentum.nixosModules.application` into the system
+configuration first. The module requires `/mnt/data`, reserves `/mnt/data/prod`
+for Moneymentum, and serves the frontend and `/api/` on `127.0.0.1:8080`. Keep
+the backend port 8000 behind the host firewall. Public ingress and TLS belong to
+the host owner. No data is copied from the existing deployment.
+
+After verifying the destination and its SSH host key, operators with an
+x86_64-linux builder can release the production application independently:
+
+```sh
+deploy --hostname HOST .#application
+```
+
+Replace `HOST` with the verified target. This switches only the `release`
+profile (API, production config and static frontend), restarts the API and
+checks the local proxy. Profile rollback does not undo SQLite writes.
+
+### Existing DigitalOcean deployment
+
 `master` deploys automatically through the `Deploy` GitHub Actions workflow. The
 workflow pins the SSH host key from `keys.nix`, resolves the host IP from
 encrypted Terraform state, builds the frontend with Bun and cached dependencies,

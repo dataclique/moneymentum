@@ -1,6 +1,6 @@
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
 
     git-hooks.url = "github:cachix/git-hooks.nix";
@@ -29,7 +29,7 @@
     deploy-rs.url = "github:serokell/deploy-rs";
     deploy-rs.inputs.nixpkgs.follows = "nixpkgs";
 
-    bun2nix.url = "github:nix-community/bun2nix?tag=2.0.7";
+    bun2nix.url = "github:nix-community/bun2nix/2.1.2";
     bun2nix.inputs.nixpkgs.follows = "nixpkgs";
 
     # The fund Solana program. Its toolchain pins versions this monorepo
@@ -58,6 +58,8 @@
       ...
     }@inputs:
     {
+      nixosModules.application = ./application.nix;
+
       nixosConfigurations.moneymentum = nixpkgs.lib.nixosSystem {
         system = "x86_64-linux";
 
@@ -122,6 +124,23 @@
             -D clippy::all
         '';
 
+        # Keep the frontend formatter identical across CI and operator nixpkgs revisions.
+        prettier = pkgs.stdenvNoCC.mkDerivation {
+          pname = "prettier";
+          version = "3.8.3";
+          src = pkgs.fetchurl {
+            url = "https://registry.npmjs.org/prettier/-/prettier-3.8.3.tgz";
+            hash = "sha512-7igPTM53cGHMW8xWuVTydi2KO233VFiTNyF5hLJqpilHfmn8C8gPf+PS7dUT64YcXFbiMGZxS9pCSxL/Dxm/Jw==";
+          };
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          installPhase = ''
+            mkdir -p "$out/lib/prettier"
+            cp -r . "$out/lib/prettier/"
+            makeWrapper ${pkgs.nodejs}/bin/node "$out/bin/prettier" \
+              --add-flags "$out/lib/prettier/bin/prettier.cjs"
+          '';
+        };
+
         hooks = {
           # Nix
           nil.enable = true;
@@ -129,6 +148,7 @@
 
           # TypeScript
           prettier.enable = true;
+          prettier.package = prettier;
           prettier.excludes = [ "\\.md$" ];
           eslint = {
             enable = true;
@@ -278,6 +298,9 @@
         devShells.frontend = frontendShell;
 
         checks = {
+          application = pkgs.writeText "application-contract" (
+            import ./application-test.nix { inherit self nixpkgs; }
+          );
           git-hooks = git-hooks.lib.${system}.run {
             hooks = hooksForChecks;
             src = self;
@@ -285,6 +308,7 @@
         };
 
         packages = {
+          deploy-rs = deploy-rs.packages.${system}.deploy-rs;
           inherit gitbutler-cli;
           inherit (infraPkgs)
             tfInit
@@ -306,6 +330,14 @@
             ;
 
           default = rustPkgs.package;
+          application = pkgs.runCommand "moneymentum-release" { } ''
+            mkdir -p "$out/bin"
+            ln -s ${rustPkgs.package}/bin/moneymentum "$out/bin/moneymentum"
+            ln -s ${frontendPkgs.package} "$out/frontend"
+            cp ${./config/moneymentum.toml} "$out/moneymentum.toml"
+            test -x "$out/bin/moneymentum"
+            test -s "$out/frontend/index.html"
+          '';
           moneymentum = rustPkgs.package;
           moneymentum-test = rustPkgs.test;
           moneymentum-clippy = rustPkgs.clippy;

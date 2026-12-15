@@ -116,9 +116,8 @@ nix --impure develop -c sqlx migrate run                   # Applies pending mig
 
 All write operations go through the GitButler CLI (`but`) -- never `git add`,
 `git commit`, `git push`, `git checkout`, `git rebase`, or other git writes.
-Read-only git inspection (`git status`, `git log`, `git diff`) is fine. See
-[ai/skills/gitbutler/SKILL.md](./ai/skills/gitbutler/SKILL.md) for the full
-command reference and workflow.
+Read-only git inspection (`git status`, `git log`, `git diff`) is fine. Use
+`but help` for the command reference.
 
 ---
 

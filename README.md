@@ -103,10 +103,12 @@ through GitHub Actions. Review the commit and approve `shared-production` to
 build and activate the application over IAP. Both triggers use the same release
 profile, strict SSH host verification and rollback checks.
 
-The workflow checks that the active profile resolves to the exact build before
-probing the local service. If initial activation fails and the host is
-reachable, it stops the service and unlinks the failed profile only if it still
-points to that build. Upgrades use deploy-rs rollback. After activation, the
+The workflow refuses activation if generation links exist without an active
+profile or the latest generation is not active. This keeps the current release
+as the rollback target for upgrades. After deployment it checks the exact build
+before probing the local service. If initial activation fails and the host is
+reachable, it stops the service and removes both the profile and its first
+generation only if they still identify that build. After activation, the
 workflow checks the public health response, mounted script URL and served
 JavaScript against the build. A public probe failure fails the job without
 reverting an otherwise healthy local release.

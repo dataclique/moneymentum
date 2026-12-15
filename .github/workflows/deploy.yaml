@@ -91,7 +91,22 @@ jobs:
             systemctl cat moneymentum.service >/dev/null
             mountpoint -q /mnt/data
             profile=/nix/var/nix/profiles/moneymentum
-            if test -L "$profile"; then readlink -e "$profile"; else test ! -e "$profile"; fi')
+            # Only the active generation may be the next rollback candidate.
+            latest=0
+            for link in "$profile"-[0-9]*-link; do
+              if ! test -L "$link"; then test ! -e "$link"; continue; fi
+              number=${link#"$profile"-}
+              number=${number%-link}
+              if test "$number" -gt "$latest"; then latest=$number; fi
+            done
+            if test -L "$profile"; then
+              test "$latest" -gt 0
+              test "$(readlink "$profile")" = "moneymentum-$latest-link"
+              readlink -e "$profile"
+            elif test -e "$profile" || test "$latest" -ne 0; then
+              echo "Unexpected application profile or orphaned generations; refusing activation." >&2
+              exit 1
+            fi')
 
           # deploy-rs cannot roll back generation one. Never remove a different release.
           rollback_first_release() {
@@ -99,9 +114,14 @@ jobs:
               ssh shared-app 'set -e
                 read -r expected
                 profile=/nix/var/nix/profiles/moneymentum
-                if test -L "$profile" && test "$(readlink -e "$profile")" = "$expected"; then
+                generation=$profile-1-link
+                if test "$(readlink "$profile")" = moneymentum-1-link &&
+                   test -L "$generation" && test "$(readlink -e "$generation")" = "$expected"; then
                   systemctl stop moneymentum.service
+                  test "$(readlink "$profile")" = moneymentum-1-link
+                  test "$(readlink -e "$generation")" = "$expected"
                   unlink "$profile"
+                  unlink "$generation"
                 fi' <<< "$expected"
             fi
           }

@@ -245,7 +245,8 @@ remaining weights proportionally and compares current and staged BTC beta, 95%
 VaR, effective position count and top-three concentration until staging clears.
 
 The risk panel distinguishes one-day historical VaR and CVaR at 95% and 99% from
-simulated returns. Correlations use aligned daily returns over 90 days. The
+simulated returns. Show all four risk estimates as dollar losses based on
+current portfolio NAV. Correlations use aligned daily returns over 90 days. The
 one-year simulation displays labeled return ranges from at least 1,000 paths.
 Linear stress estimates show dollar impact and percentage of NAV for a 20% BTC
 decline, a 10% S&P 500 decline and a third scenario subject to approval. Missing
@@ -254,7 +255,9 @@ sensitivities must not appear as zero impact.
 Spot and perpetual positions are labeled separately but contribute to combined
 NAV, weights and beta. A rebalance shows the required legs for both markets,
 routes each to its own venue and reports outcomes separately, including partial
-failure. Spot holdings do not imply spot discovery in the perpetual screener.
+failure. Reject a target before submitting any leg if it requires selling more
+of a spot asset than the user holds. Spot holdings do not imply spot discovery
+in the perpetual screener.
 
 Staged changes immediately show risk, exposure, and trade feedback. If
 projections fail or become stale, the interface marks them unavailable and

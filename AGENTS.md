@@ -158,6 +158,9 @@ Keep the GitButler stack-navigation footer current on every stacked PR. Run
 `nix run .#pr-stack-footer` after operations that reshape the stack; a no-op
 push does not refresh it.
 
+When a child PR merges into a non-default branch, verify that its changes reach
+the default branch before explicitly closing its issue if still open.
+
 ### Documentation stays in lockstep with the code
 
 Every PR must leave the documentation in a true state. Before handing off work

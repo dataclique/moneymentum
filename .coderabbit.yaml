@@ -27,11 +27,10 @@ reviews:
       instructions: >-
         Focus on the contents of the docs and not on cosmetic things like markdown formatting. We
         use markdown files for various docs including but not limited to the north star system
-        specification, SPEC.md, the plan for how to get there, ROADMAP.md, guidelines for AI
+        specification, SPEC.md, guidelines for AI
         contributors, AGENTS.md, project overview and instructions for human contributors,
         README.md. Think about the target audience of a document when deciding what comment to
         leave. For specifications and designs, suggest potential product, architectural, and UI/UX
-        improvements. For plans, suggest changes that would make things more parallelizable and
-        deliverable-focused. For instructions, suggest better rules and guidelines and point out
+        improvements. For instructions, suggest better rules and guidelines and point out
         missing instructions. In all cases, flag needless bloat, prefer clear concise writing, and
         consider the structure of the document and order of the sections

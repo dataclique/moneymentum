@@ -1,12 +1,9 @@
 # ADR 0002: venue integrations as per-venue crates behind a shared trait
 
-- Status: Accepted -- implementing in the PR #158 worktree per the maintainer;
-  reviewed via the resulting PR rather than a separate ADR sign-off
+- Status: Accepted
 - Date: 2026-06-28
-- Tracking issue: TBD (to be filed)
-- Relates to: PR #158 (originally added `src/derive.rs`, now
-  `crates/derive/src/lib.rs`), ADR 0001 (event-sorcery; cites the SPEC's
-  dual-abstraction principle -- abstract both data sources and execution venues)
+- Relates to: ADR 0001 (event-sorcery; cites the SPEC's dual-abstraction
+  principle -- abstract both data sources and execution venues)
 
 ## Context
 
@@ -20,12 +17,12 @@ integrations live at very different levels of maturity:
   `FundingRateIngester<H>`), and a `MockHyperliquid` already used in tests
   (currently behind `#[cfg(test)]`).
 - `crates/derive/src/lib.rs` (2052 lines; extracted from the `src/derive.rs`
-  monolith in PR #158) is still a **monolith**: it mixes wire DTOs,
-  `DeriveConfig`, in-memory state (`OptionsCatalogue`, `DeriveState`), Axum CORS
-  middleware, the websocket hub (`run_websocket_hub`, subscribe/unsubscribe
-  batching), parsing helpers, options-domain math (`build_greeks`), **and** the
-  Axum HTTP routes/SSE stream. There is no client trait, no mock seam, and
-  financial values flow as raw `f64`.
+  monolith) is still a **monolith**: it mixes wire DTOs, `DeriveConfig`,
+  in-memory state (`OptionsCatalogue`, `DeriveState`), Axum CORS middleware, the
+  websocket hub (`run_websocket_hub`, subscribe/unsubscribe batching), parsing
+  helpers, options-domain math (`build_greeks`), **and** the Axum HTTP
+  routes/SSE stream. There is no client trait, no mock seam, and financial
+  values flow as raw `f64`.
 
 The maintainer wants: hyperliquid integration as its own crate, derive
 integration as its own crate, a trait interface for both, and Cargo feature
@@ -118,9 +115,6 @@ appears.
 
 ## Decisions taken (maintainer, 2026-06-28)
 
-- **Scope/sequencing:** implement directly in the **PR #158 worktree** (on top
-  of PR 158's code) and open a PR for review -- not a separate post-approval
-  stack.
 - **Review mechanism:** the maintainer reviews the resulting PR rather than
   gating on this ADR. The design choices below are the default I proceed with;
   they are open to change in PR review.

@@ -17,15 +17,6 @@
 
     crane.url = "github:ipetkov/crane";
 
-    ragenix.url = "github:yaxitech/ragenix";
-    ragenix.inputs.nixpkgs.follows = "nixpkgs";
-
-    disko.url = "github:nix-community/disko";
-    disko.inputs.nixpkgs.follows = "nixpkgs";
-
-    nixos-anywhere.url = "github:nix-community/nixos-anywhere";
-    nixos-anywhere.inputs.nixpkgs.follows = "nixpkgs";
-
     deploy-rs.url = "github:serokell/deploy-rs";
     deploy-rs.inputs.nixpkgs.follows = "nixpkgs";
 
@@ -49,9 +40,6 @@
       devenv,
       rust-overlay,
       crane,
-      ragenix,
-      disko,
-      nixos-anywhere,
       deploy-rs,
       bun2nix,
       fund,
@@ -60,17 +48,7 @@
     {
       nixosModules.application = ./application.nix;
 
-      nixosConfigurations.moneymentum = nixpkgs.lib.nixosSystem {
-        system = "x86_64-linux";
-
-        modules = [
-          disko.nixosModules.disko
-          ragenix.nixosModules.default
-          ./os.nix
-        ];
-      };
-
-      deploy = (import ./deploy.nix { inherit deploy-rs self; }).config;
+      deploy = import ./deploy.nix { inherit deploy-rs self; };
     }
     // flake-utils.lib.eachDefaultSystem (
       system:
@@ -78,12 +56,7 @@
         pkgs = import nixpkgs {
           inherit system;
           overlays = [ rust-overlay.overlays.default ];
-          config.allowUnfreePredicate =
-            pkg:
-            builtins.elem (pkgs.lib.getName pkg) [
-              "terraform"
-              "gitbutler-cli"
-            ];
+          config.allowUnfreePredicate = pkg: builtins.elem (pkgs.lib.getName pkg) [ "gitbutler-cli" ];
         };
 
         rustToolchain = pkgs.rust-bin.stable.latest.default;
@@ -97,20 +70,6 @@
 
         frontendPkgs = pkgs.callPackage ./frontend {
           bun2nix = bun2nix.packages.${system}.default;
-        };
-
-        infraPkgs = import ./infra {
-          inherit
-            pkgs
-            ragenix
-            nixos-anywhere
-            system
-            ;
-        };
-
-        deployPkgs = (import ./deploy.nix { inherit deploy-rs self; }).wrappers {
-          inherit pkgs infraPkgs;
-          localSystem = system;
         };
 
         cargoClippyHook = pkgs.writeShellScript "moneymentum-cargo-clippy" ''
@@ -242,14 +201,8 @@
                 ++ [
                   git
                   gitbutler-cli
-                  ragenix.packages.${system}.default
+                  ragenix
                   sqlx-cli
-                  doctl
-                  infraPkgs.remote
-                  deployPkgs.deployNixos
-                  deployPkgs.deployService
-                  deployPkgs.deployServer
-                  deployPkgs.deployFrontend
                 ];
 
               languages = {
@@ -310,24 +263,22 @@
         packages = {
           deploy-rs = deploy-rs.packages.${system}.deploy-rs;
           inherit gitbutler-cli;
-          inherit (infraPkgs)
-            tfInit
-            tfPlan
-            tfApply
-            tfImport
-            tfEditVars
-            tfCreateVars
-            tfRekey
-            rekey
-            bootstrap
-            remote
-            ;
-          inherit (deployPkgs)
-            deployNixos
-            deployService
-            deployServer
-            deployFrontend
-            ;
+
+          rekey = pkgs.writeShellApplication {
+            name = "rekey";
+            runtimeInputs = [
+              pkgs.rage
+              pkgs.ragenix
+            ];
+            text = ''
+              identity=~/.ssh/id_ed25519
+              if [ "''${1:-}" = "-i" ]; then
+                identity="$2"
+                shift 2
+              fi
+              ragenix --rules ./config/secrets.nix -i "$identity" -r
+            '';
+          };
 
           default = rustPkgs.package;
           application =
@@ -354,17 +305,6 @@
           frontend-lint = frontendPkgs.lint;
           frontend-test = frontendPkgs.test;
 
-          resolveIp = pkgs.writeShellApplication {
-            name = "resolve-ip";
-            runtimeInputs = [
-              pkgs.rage
-              pkgs.jq
-            ];
-            text = ''
-              ${infraPkgs.resolveIp}
-              echo "$host_ip"
-            '';
-          };
         };
       }
     );

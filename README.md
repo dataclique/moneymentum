@@ -26,17 +26,13 @@ Moneymentum makes those exposures legible and adjustable.
 - **Vault program** (planned): Anchor program on Solana for non-custodial
   managed deposits with two-phase withdrawal.
 
-See [ROADMAP.md](./ROADMAP.md) for what's next.
-
 ## Documentation
 
-| Doc                                                               | Purpose                                                      |
-| ----------------------------------------------------------------- | ------------------------------------------------------------ |
-| [SPEC.md](./SPEC.md)                                              | Product vision and target architecture                       |
-| [ROADMAP.md](./ROADMAP.md)                                        | Outcome epics ordered by priority                            |
-| [GitHub issues](https://github.com/dataclique/moneymentum/issues) | Requirements, acceptance criteria, and sub-issues            |
-| [CONTRIBUTING.md](./CONTRIBUTING.md)                              | Issue-based contributor workflow and completion requirements |
-| [AGENTS.md](./AGENTS.md)                                          | Per-repo rules for AI coding agents                          |
+| Doc                                  | Purpose                                                      |
+| ------------------------------------ | ------------------------------------------------------------ |
+| [SPEC.md](./SPEC.md)                 | Product vision and target architecture                       |
+| [CONTRIBUTING.md](./CONTRIBUTING.md) | Issue-based contributor workflow and completion requirements |
+| [AGENTS.md](./AGENTS.md)             | Per-repo rules for AI coding agents                          |
 
 ## Quick start
 
@@ -100,25 +96,22 @@ integrated terminal and an agent's command runner may use different shells.
 Agents follow [AGENTS.md](./AGENTS.md). No Nix wrapper is needed to launch the
 agent itself.
 
-## Infrastructure
+## Application deployment
 
-Terraform provisions the server, then NixOS is bootstrapped onto it.
+A push to `master` or a manual `Deploy` dispatch on `master` requests a release
+through GitHub Actions. Review the commit and approve `shared-production` to
+build and activate the application over IAP. Both triggers use the same release
+profile, strict SSH host verification and rollback checks.
 
-```bash
-nix run .#tfCreateVars   # create + encrypt terraform vars
-nix run .#tfInit
-nix run .#tfPlan
-nix run .#tfApply
-nix run .#bootstrap      # bootstrap NixOS
-
-nix run .#remote         # SSH
-nix run .#tfEditVars
-```
-
-Infrastructure commands use age-encrypted state. The `-i` flag selects a custom
-SSH identity (defaults to `~/.ssh/id_ed25519`).
-
-### Shared host application release
+The workflow refuses activation if generation links exist without an active
+profile or the latest generation is not active. This keeps the current release
+as the rollback target for upgrades. After deployment it checks the exact build
+before probing the local service. If initial activation fails and the host is
+reachable, it stops the service and removes both the profile and its first
+generation only if they still identify that build. After activation, the
+workflow checks the public health response, mounted script URL and served
+JavaScript against the build. A public probe failure fails the job without
+reverting an otherwise healthy local release.
 
 The shared release targets `https://dataclique.tech/moneymentum/`. The HTTPS
 proxy must strip `/moneymentum/` before forwarding to the loopback server,
@@ -131,40 +124,7 @@ for Moneymentum, and serves the frontend and `/api/` on `127.0.0.1:8080`. Keep
 the backend port 8000 behind the host firewall. Public ingress and TLS belong to
 the host owner. No data is copied from the existing deployment.
 
-After verifying the destination and its SSH host key, operators with an
-x86_64-linux builder can release the production application independently:
-
-```sh
-deploy --hostname HOST .#application
-```
-
-Replace `HOST` with the verified target. This switches only the `release`
-profile (API, production config and static frontend), restarts the API and
-checks the local proxy. Profile rollback does not undo SQLite writes.
-
-### Existing DigitalOcean deployment
-
-`master` deploys automatically through the `Deploy` GitHub Actions workflow. The
-workflow pins the SSH host key from `keys.nix`, resolves the host IP from
-encrypted Terraform state, builds the frontend with Bun and cached dependencies,
-runs `nix run .#deployServer` for NixOS and backend services, then runs
-`nix run .#deployFrontend` to publish the static frontend files. The
-`post-deploy-smoke-test` job verifies the public frontend and `/api/health`.
-
-Manual deployment uses the same split flow:
-
-```bash
-nix develop --impure .#frontend --command bash -c 'cd frontend && bun install --frozen-lockfile && bun run build'
-nix run .#deployServer
-nix run .#deployFrontend
-```
-
-Set `DEPLOY_FRONTEND_URL` and `DEPLOY_HEALTH_URL` repository variables when the
-public checks should use a domain or HTTPS instead of the raw droplet IP. Set
-`DEPLOY_SMOKE_HOST` when the post-deploy smoke test needs an explicit `Host`
-header, such as targeting a domain behind a load balancer; set
-`DEPLOY_SMOKE_INSECURE` to `true` only when those frontend and `/api/health`
-checks must skip TLS verification for self-signed certificates.
-
-There is no standalone destroy command. To remove or reprovision resources, edit
-`infra/main.tf`, inspect `nix run .#tfPlan`, then apply the reviewed plan.
+The host operator manages cloud provisioning. The application profile switches
+the API, production configuration and frontend together. Profile rollback does
+not undo database writes. Use `nix run .#rekey` to update application secret
+recipients.

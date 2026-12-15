@@ -2,26 +2,20 @@
 
 - Status: Approved
 - Date: 2026-06-18
-- Tracking issue: [#184](https://github.com/data-cartel/moneymentum/issues/184)
-  (refactor: switch event sourcing from cqrs-es to event-sorcery)
-- Supersedes the stale story `0x023.switch-event-sourcing-wrapper`
 
 ## Context
 
-The backend has **no event sourcing today**. It once modeled ingestion as a
-cqrs-es singleton aggregate, but issue
-[#339](https://github.com/data-cartel/moneymentum/issues/339) deliberately
-deleted all `cqrs-es`/`sqlite-es` usage and replaced it with a plain
-`ingestion_runs` ledger -- specifically because the singleton aggregate got
-stuck reporting `Running` forever after a crash, forcing unsafe database resets.
+At the time of this decision, the backend no longer used event sourcing. The
+switch away from a singleton ingestion aggregate removed all
+`cqrs-es`/`sqlite-es` usage and replaced it with a plain `ingestion_runs` ledger
+-- specifically because the singleton aggregate got stuck reporting `Running`
+forever after a crash, forcing unsafe database resets.
 
 Consequences of that history that shape this decision:
 
 - The `events`, `snapshots`, and `ingestion_view` migrations are **orphaned** --
   no code writes them and the tables are empty. The orphaned `snapshots` table
   is even missing the `snapshot_version` column the current schema needs.
-- Issue #184's story assumed an `Ingestion` aggregate "plus any others" still
-  exist. They do not. The story is stale.
 - Persisted state today: `ingestion_runs` (raw sqlx), the apalis `Jobs` table
   (apalis-sql 0.7), and file-based parquet/CSV (`markets.csv` holds the
   operator-edited `disable` flag; Open-High-Low-Close-Volume (OHLCV) and funding
@@ -84,12 +78,12 @@ choices:
    Historic performance rebuilds deterministically by folding the retained
    `TargetRevised`, `RebalanceSettled`, and `NavComputed` streams.
 
-5. **Ingestion is re-event-sourced without the #339 regression.** Per-run
-   identity (never a singleton), a monotone terminal state machine, the "one
-   running" invariant enforced by a **same-transaction DB UNIQUE constraint** on
-   the command path (not a racy projection read), and an **unconditional bounded
-   startup reconciler** that abandons every still-running stream _before_
-   `/ingest` is accepted.
+5. **Ingestion is re-event-sourced without stuck runs.** Per-run identity (never
+   a singleton), a monotone terminal state machine, the "one running" invariant
+   enforced by a **same-transaction DB UNIQUE constraint** on the command path
+   (not a racy projection read), and an **unconditional bounded startup
+   reconciler** that abandons every still-running stream _before_ `/ingest` is
+   accepted.
 
 6. **The semver-major dependency upgrade lands first, as a dependency-only
    change**, before any aggregate, so the first domain PR is reviewable for
@@ -214,7 +208,8 @@ startup reconciler fails any orphaned run); the migration creates the 1.0-rc
 
 **Migration reconciliation** (forward-only; all affected tables are empty):
 
-1. `DROP TABLE IF EXISTS ingestion_view` (dead since #339).
+1. `DROP TABLE IF EXISTS ingestion_view` (unused after the switch to the
+   ingestion ledger).
 2. Reconcile the event store to event-sorcery's canonical schema -- `events`
    already matches; recreate `snapshots` with the missing
    `snapshot_version BIGINT NOT NULL DEFAULT 0`. Net effect equals
@@ -239,9 +234,9 @@ tables.
   worker; isolating it as a dependency-only first epic keeps later PRs
   reviewable, but the whole foundation blocks on it landing green.
 - Money in event payloads (positions, NAV, fills) is a decimal-encoded type from
-  the first event version, because events are permanent and issue #220 mandates
-  moving off `f64`. Deferring would make the decimal switch a historical-event
-  rewrite.
+  the first event version, because events are permanent and `f64` cannot
+  represent decimal amounts exactly. Deferring would make the decimal switch a
+  historical-event rewrite.
 - The `Option` instrument variant is excluded from the permanent event model
   until an options venue is real.
 - Composite keys (`MarketId`, `(PortfolioId, VenueRef)`) get an explicit,
@@ -251,8 +246,7 @@ tables.
 - The "one running ingestion" invariant stays as strong as today (409 Conflict)
   via a same-transaction DB UNIQUE constraint; the startup reconciler is an
   unconditional bounded pass that completes before `/ingest` is accepted, so a
-  crash-and-fast-restart cannot wedge a run -- structurally precluding the #339
-  regression.
+  crash-and-fast-restart cannot wedge a run -- preventing stuck runs.
 - `NavSnapshot` is `Retain` (not compacted) because reactors and `rebuild_all`
   replay events, not snapshots; historic performance can always be rebuilt.
 - Server-side venue position reads are **net-new** work (positions arrive in the
@@ -273,9 +267,9 @@ tables.
   justification is false (`tradable_from_frame` is consumed only inside
   `refresh_markets`).
 - **IngestionRun as the first beachhead.** It is the single highest-risk
-  aggregate (the #339 history) and forces the hardest correctness design when we
-  are currently least familiar with the framework. It lands after Portfolio on a
-  proven foundation.
+  aggregate (a stuck run can block all subsequent ingestion) and forces the
+  hardest correctness design when we are currently least familiar with the
+  framework. It lands after Portfolio on a proven foundation.
 - **Concurrency guards via reading an eventually-consistent projection.**
   Unsound -- pure handlers cannot read projections and the view lags the stream,
   so two concurrent commands can both pass. Strictly weaker than the DB UNIQUE
@@ -289,71 +283,26 @@ tables.
   one `Jobs` table -- impossible (TEXT vs BLOB job column; two sqlx majors
   cannot share a pool).
 
-## Delivery plan (epics, in priority order)
+## Integration constraints
 
-Epic-based, not numbered phases. The first epic is literally the next thing to
-build. Each epic ships as a stack of small PRs, each tracked by a problem-only
-GitHub issue and a ROADMAP.md checkbox.
-
-1. **Event-store foundation: sqlx/apalis upgrade + migration reconciliation**
-   (no dependencies). Dependency-only change, verified green: add event-sorcery
-   via git+tag; bump sqlx to 0.9 and apalis to 1.0-rc / apalis-sqlite; fix the
-   flagged call sites; rewrite the `IngestionJob` enqueue + worker `Monitor` to
-   the 1.0-rc API; the three forward-only migrations; existing ingestion/route
-   tests green on one resolved sqlx/apalis.
-2. **Portfolio centerpiece: persisted target as an immutable revision stream**
-   (depends on 1). `PortfolioId`, `InstrumentRef` (no `Option`), `Leverage`,
-   decimal `SignedWeight`; `EventSourced for Portfolio`; `portfolio_view` with
-   generated columns; `/portfolio` create/revise-target/get reading through
-   `Projection`; `TestHarness` + `replay` tests with `logs_contain_at`.
-3. **Ingestion lifecycle re-event-sourced without the #339 regression** (depends
-   on 1). Per-run `IngestionRun`, monotone terminal state machine,
-   same-transaction DB UNIQUE "one running" guard, unconditional startup
-   reconciler; port the existing ledger tests + an e2e mid-run-crash test.
-4. **Event-sourced market universe: enablement vs catalog** (depends on 3).
-   `MarketEnablement` + `MarketCatalog`; ingestion refresh adapter diffs
-   listed/delisted; tradable set derived by joining the two projections.
-5. **Positions and NAV: server-side cross-venue valuation** (depends on 2, 4).
-   `VenuePositions` + `NavSnapshot`; net-new Hyperliquid position-read adapter +
-   polling jobs; `/portfolio/exposure` onto the persisted path with coexistence.
-6. **Historic performance and rebalance execution** (depends on 5).
-   `performance_history` read model; `RebalanceExecution` audit aggregate with
-   venue-routed legs.
-7. **Performance predictions and model scoring** (depends on 6).
-   `PerformancePrediction`; scoring loop against realized performance.
-
-## Open questions for review
-
-1. **Scope of this first effort.** Approve epic 1 (the upgrade) + epic 2
-   (Portfolio beachhead) as the initial deliverable, with epics 3-7 sequenced as
-   above? Or a different first slice?
-2. **markets.csv timing.** Keep the file-based disable flag working until epic
-   4, or migrate it sooner?
-3. **`cqrs-es` direct dep.** Acceptable to keep everything behind
-   event-sorcery's re-exports and add `cqrs-es = "0.5.0"` only if a type leaks?
-4. **apalis-sqlite `Jobs` DDL.** The exact 1.0-rc.8 table schema (full column
-   list/indexes) must be copied from apalis-sqlite / event-sorcery's reference,
-   not guessed -- I will pin it down before writing the migration.
-5. **One house portfolio vs multi-account now.** `PortfolioId(Uuid)` supports
-   many portfolios; the beachhead ships a single "house" portfolio. Confirm that
-   is the right initial surface (vs binding identity to a Solana pubkey now).
+The portfolio and ingestion aggregates share one event store and compatible sqlx
+and apalis versions. Portfolio revisions and the tradable market universe supply
+cross-venue valuation. Retained NAV snapshots support historical performance and
+prediction scoring. Rebalance audit records distinguish venue-routed legs.
 
 ## Amendment (2026-07-01): ingestion job enqueue is atomic with the Started event
 
-- Issue: [#404](https://github.com/dataclique/moneymentum/issues/404) (ingestion
-  run creation and job enqueue are not atomic, orphaning Running runs)
-
-The ingestion re-event-sourcing (epic 3) shipped `IngestionRun` with
-`type Jobs =
-Nil` and enqueued the ingestion job from the `/ingest` handler with
-a separate `SqliteStorage::push`, run _after_ `create_run` committed the
-`Started` event. That is not atomic: a crash or a push failure in the window
-between the committed `Started` event and the enqueue leaves a run stuck
-`Running` with no job behind it. Because the recovery reconciler only sweeps at
-startup, the "one running" slot then stays wedged until the next restart --
-exactly the class of failure the #339 history warned against. It also
-contradicted this ADR's own principle that "side effects go through durable
-apalis `Job`s enqueued in the same transaction as the events."
+The original ingestion implementation used `IngestionRun` with `type Jobs =
+Nil`
+and enqueued the ingestion job from the `/ingest` handler with a separate
+`SqliteStorage::push`, run _after_ `create_run` committed the `Started` event.
+That is not atomic: a crash or a push failure in the window between the
+committed `Started` event and the enqueue leaves a run stuck `Running` with no
+job behind it. Because the recovery reconciler only sweeps at startup, the "one
+running" slot then stays wedged until the next restart -- the same failure mode
+as the original singleton aggregate. It also contradicted this ADR's own
+principle that "side effects go through durable apalis `Job`s enqueued in the
+same transaction as the events."
 
 The correction aligns the implementation with that principle: `IngestionRun`
 declares `type Jobs = jobs![IngestionJob]` and enqueues the job from

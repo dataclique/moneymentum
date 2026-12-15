@@ -4,6 +4,8 @@
 *~
 .DS_Store
 *.log
+*.tfstate
+*.tfstate.*
 .env
 /data/
 /node_modules

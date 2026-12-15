@@ -157,10 +157,8 @@ steps, refreshing IDs from `but status` between them.
 - Set good titles/descriptions with `gh pr edit <number> --body-file <file>` --
   write the body with the Write tool, never a shell heredoc.
 - **Every PR closes a tracked issue.** The PR body must include
-  `Closes #<issue>` pointing at a problem-only GitHub issue, and that issue must
-  be a checklist item in the relevant ROADMAP.md section linking the issue and
-  the PR. Create the issue and roadmap entry before (or immediately after)
-  `but pr new` -- a PR without them is untracked work.
+  `Closes #<issue>` pointing at the product issue. Keep delivery tracking in
+  GitHub.
 
 ## Updating From Main
 

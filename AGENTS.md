@@ -3,7 +3,7 @@
 ## Project Direction
 
 This project is an institutional-grade quant toolkit. See [SPEC.md](./SPEC.md)
-for the vision and [ROADMAP.md](./ROADMAP.md) for the path.
+for the product and architecture contracts.
 
 ### Agent expectations
 
@@ -14,11 +14,9 @@ over deployment or external systems; no particular AI harness is required.
 
 AI coding agents working in this repo are expected to:
 
-- Read [ROADMAP.md](./ROADMAP.md) and the relevant
-  [GitHub issue](https://github.com/dataclique/moneymentum/issues), including
-  its parent and sub-issues, before changing code. The issue's acceptance
-  criteria are the contract. Do not create Markdown story files or a duplicate
-  backlog.
+- Read the assigned GitHub issue, including its parent and sub-issues, before
+  changing code. The issue's acceptance criteria are the contract. Do not create
+  Markdown story files or a duplicate backlog.
 - Follow [CONTRIBUTING.md](./CONTRIBUTING.md): types-first, failing test,
   implementation, review.
 - Honor the rules in this document for code style, testing, and quality gates.
@@ -32,8 +30,7 @@ AI coding agents working in this repo are expected to:
 - Don't substitute approaches, libraries, or tools without checking in. Scope is
   whatever was asked, not whatever you'd prefer.
 
-For status -- what works today vs. what's planned -- see
-[README.md](./README.md) and [ROADMAP.md](./ROADMAP.md).
+See [README.md](./README.md) for current capabilities.
 
 **Key architectural decisions:**
 
@@ -150,13 +147,11 @@ mechanism. No prefixes like `feat:` or `fix:`.
 before drafting or updating a PR and verify the published description against it
 before requesting review.
 
-### Every PR is tracked by an issue and the roadmap
+### Track delivery in GitHub
 
-Every PR `Closes` a problem-only GitHub issue, and that issue is a checklist
-item in the relevant [ROADMAP.md](./ROADMAP.md) section linking the issue and
-the PR. Keep the roadmap in lockstep: the entry and its tick land on the feature
-PR itself, so the roadmap always matches what merged. The `pr-tracking` skill
-makes a whole stack conform.
+Each PR closes its product issue. GitHub owns scope, assignments and delivery
+status. Maintainers set priority in GitHub. Keep issue and PR references in
+GitHub, not in source, specifications or decision records.
 
 ### Every stacked PR carries the GitButler stack footer
 
@@ -167,8 +162,8 @@ push does not refresh it.
 ### Documentation stays in lockstep with the code
 
 Every PR must leave the documentation in a true state. Before handing off work
--- requesting review, marking a task done, declaring a story complete -- audit
-the docs that touch what you changed and update anything that has gone stale.
+-- requesting review, marking a task done, closing an issue -- audit the docs
+that touch what you changed and update anything that has gone stale.
 
 Concrete audit checklist:
 
@@ -176,10 +171,8 @@ Concrete audit checklist:
   of components, doc index)?
 - [SPEC.md](./SPEC.md): does it describe the intended system without delivery
   status, incident history, or obsolete scope?
-- [ROADMAP.md](./ROADMAP.md): are completed items marked completed, are new
-  themes/stories listed, are stale ones removed?
-- [GitHub issues](https://github.com/dataclique/moneymentum/issues): are the
-  acceptance criteria, parent/sub-issue links, and completion evidence current?
+- GitHub issues: are the acceptance criteria, parent/sub-issue links, and
+  completion evidence current?
 - [CONTRIBUTING.md](./CONTRIBUTING.md) and `AGENTS.md`: did a rule change in
   practice? If so, the rule changes here first.
 - Per-file CLAUDE.md / AGENTS.md (e.g. `frontend/CLAUDE.md`): same audit at the

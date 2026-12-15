@@ -26,17 +26,13 @@ Moneymentum makes those exposures legible and adjustable.
 - **Vault program** (planned): Anchor program on Solana for non-custodial
   managed deposits with two-phase withdrawal.
 
-See [ROADMAP.md](./ROADMAP.md) for what's next.
-
 ## Documentation
 
-| Doc                                                               | Purpose                                                      |
-| ----------------------------------------------------------------- | ------------------------------------------------------------ |
-| [SPEC.md](./SPEC.md)                                              | Product vision and target architecture                       |
-| [ROADMAP.md](./ROADMAP.md)                                        | Outcome epics ordered by priority                            |
-| [GitHub issues](https://github.com/dataclique/moneymentum/issues) | Requirements, acceptance criteria, and sub-issues            |
-| [CONTRIBUTING.md](./CONTRIBUTING.md)                              | Issue-based contributor workflow and completion requirements |
-| [AGENTS.md](./AGENTS.md)                                          | Per-repo rules for AI coding agents                          |
+| Doc                                  | Purpose                                                      |
+| ------------------------------------ | ------------------------------------------------------------ |
+| [SPEC.md](./SPEC.md)                 | Product vision and target architecture                       |
+| [CONTRIBUTING.md](./CONTRIBUTING.md) | Issue-based contributor workflow and completion requirements |
+| [AGENTS.md](./AGENTS.md)             | Per-repo rules for AI coding agents                          |
 
 ## Quick start
 

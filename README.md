@@ -203,8 +203,8 @@ action before confirming. Global settings beside the theme control apply to
 future chases. By default the chase threshold is 0.10% with a two-second
 cooldown. After two minutes the remainder fills at market subject to slippage.
 Opening or increasing a basket checks isolated leverage against a 3× default
-cap. Review any reductions before confirming. They apply to the account's
-market and can persist even if the chase fails. Cross margin is unchanged.
+cap. Review any reductions before confirming. They apply to the account's market
+and can persist even if the chase fails. Cross margin is unchanged.
 
 Keep the page open for execution tracking. Returning to the same account resumes
 tracking from this browser. After a complete open or scale, Moneymentum requests

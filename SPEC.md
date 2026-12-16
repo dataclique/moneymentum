@@ -2,9 +2,7 @@
 
 Moneymentum is a discretionary portfolio research and execution tool. It
 combines historical portfolio performance, factor-based construction, risk
-analysis, and staged execution. [ROADMAP.md](./ROADMAP.md) orders delivery;
-[GitHub issues](https://github.com/dataclique/moneymentum/issues) hold
-requirements and acceptance criteria.
+analysis, and staged execution.
 
 Portfolio construction starts with desired exposures and outcomes. The system
 selects cost-effective options, contracts, or combinations that can express
@@ -140,12 +138,8 @@ Platform fees come from the manager's collected fees, not an additional charge
 on investor capital. Zero management and performance rates for personal use
 therefore also produce zero platform fees from those charges.
 
-The authoritative delivery contracts are
-[deposits](https://github.com/dataclique/moneymentum/issues/327),
-[withdrawals](https://github.com/dataclique/moneymentum/issues/328), and
-[fee transparency](https://github.com/dataclique/moneymentum/issues/336). Before
-vault money movement ships, they must agree on one versioned accounting contract
-with matching on-chain and client test vectors for:
+Deposits, withdrawals and fee reporting must agree on one versioned accounting
+contract with matching on-chain and client test vectors for:
 
 - **Valuation and deposits:** the NAV snapshot and cash-flow cutoff,
   liabilities, pending withdrawals, share supply, initial share price, and
@@ -175,15 +169,12 @@ with matching on-chain and client test vectors for:
   collected fees, with rates and accrual state read from the same on-chain
   source by clients.
 
-These are release gates, not a finalized fee algorithm. In particular,
-[fee math #127](https://github.com/dataclique/moneymentum/issues/127) describes
-share dilution while
-[withdrawals #328](https://github.com/dataclique/moneymentum/issues/328)
-describes per-user settlement using a vault accrual timestamp. That accounting
-choice, valuation timing, day-count convention, rounding, and high-water-mark
-adjustment rules require an explicit design decision and shared test vectors
-before implementation. Neither a client nor the vault may supply implicit
-financial-policy defaults to fill those gaps.
+These are release gates, not a finalized fee algorithm. Share dilution and
+per-user settlement using a vault accrual timestamp are distinct alternatives.
+That accounting choice, valuation timing, day-count convention, rounding, and
+high-water-mark adjustment rules require an explicit design decision and shared
+test vectors before implementation. Neither a client nor the vault may supply
+implicit financial-policy defaults to fill those gaps.
 
 ## Contracts and integrations
 
@@ -232,21 +223,45 @@ order requires a fresh account/position check and user-approved residual plan;
 confirmed fills are never replayed. If the venue cannot resolve uncertainty,
 show an explicit blocker rather than infer failure or success.
 
-The completion and recovery requirements remain tracked in
-[#92](https://github.com/dataclique/moneymentum/issues/92) and
-[#159](https://github.com/dataclique/moneymentum/issues/159).
-
 ## Frontend
 
 The dashboard is a monitoring and control surface. It is keyboard-first,
 mouse-friendly, and supports vim and Bloomberg-style shortcuts. Every action is
-also clickable.
+also clickable. Keyboard navigation covers panel focus, instrument selection,
+weight editing, leverage adjustment and submission through the same confirmation
+flow as pointer input.
+
+The factors panel updates BTC and SPY beta as weights change. Benchmark returns
+require daily candles from an approved source. Loading, unavailable data and a
+numeric zero are distinct states. Concentration uses current absolute weights:
+show the largest position and top-three and top-five sums as percentages. For
+weights normalized to unit gross exposure, the Herfindahl-Hirschman index is the
+sum of squared weights and the effective position count is its reciprocal.
+
+The screener sorts by BTC beta, annualized 30-day volatility and funding. A
+proposed weight previews the trade side, size, notional and changes in beta and
+volatility. Cancellation preserves the portfolio. Staging redistributes the
+remaining weights proportionally and compares current and staged BTC beta, 95%
+VaR, effective position count and top-three concentration until staging clears.
+
+The risk panel distinguishes one-day historical VaR and CVaR at 95% and 99% from
+simulated returns. Show all four risk estimates as dollar losses based on
+current portfolio NAV. Correlations use aligned daily returns over 90 days. The
+one-year simulation displays labeled return ranges from at least 1,000 paths.
+Linear stress estimates show dollar impact and percentage of NAV for a 20% BTC
+decline, a 10% S&P 500 decline and a third scenario subject to approval. Missing
+sensitivities must not appear as zero impact.
+
+Spot and perpetual positions are labeled separately but contribute to combined
+NAV, weights and beta. A rebalance shows the required legs for both markets,
+routes each to its own venue and reports outcomes separately, including partial
+failure. Reject a target before submitting any leg if it requires selling more
+of a spot asset than the user holds. Spot holdings do not imply spot discovery
+in the perpetual screener.
 
 Staged changes immediately show risk, exposure, and trade feedback. If
 projections fail or become stale, the interface marks them unavailable and
-requires explicit acknowledgement of degraded metrics before submission, as
-defined in
-[the staged simulation contract](https://github.com/dataclique/moneymentum/issues/333).
+requires explicit acknowledgement of degraded metrics before submission.
 
 ## Future directions
 
@@ -265,7 +280,3 @@ Execution requires an explicit user decision after staging and reviewing the
 simulation or acknowledging its unavailable state. Signing policy, allowlist,
 calldata, credential, and venue-contract checks remain mandatory. Withdrawal
 authority stays separate from trade execution authority.
-
-The specification describes target contracts and behavior. Delivery order,
-progress, incidents, and unresolved work belong in the roadmap and linked GitHub
-issues.

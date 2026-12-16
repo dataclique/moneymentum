@@ -1,6 +1,6 @@
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
 
     git-hooks.url = "github:cachix/git-hooks.nix";
@@ -17,19 +17,10 @@
 
     crane.url = "github:ipetkov/crane";
 
-    ragenix.url = "github:yaxitech/ragenix";
-    ragenix.inputs.nixpkgs.follows = "nixpkgs";
-
-    disko.url = "github:nix-community/disko";
-    disko.inputs.nixpkgs.follows = "nixpkgs";
-
-    nixos-anywhere.url = "github:nix-community/nixos-anywhere";
-    nixos-anywhere.inputs.nixpkgs.follows = "nixpkgs";
-
     deploy-rs.url = "github:serokell/deploy-rs";
     deploy-rs.inputs.nixpkgs.follows = "nixpkgs";
 
-    bun2nix.url = "github:nix-community/bun2nix?tag=2.0.7";
+    bun2nix.url = "github:nix-community/bun2nix/2.1.2";
     bun2nix.inputs.nixpkgs.follows = "nixpkgs";
 
     # The fund Solana program. Its toolchain pins versions this monorepo
@@ -49,26 +40,15 @@
       devenv,
       rust-overlay,
       crane,
-      ragenix,
-      disko,
-      nixos-anywhere,
       deploy-rs,
       bun2nix,
       fund,
       ...
     }@inputs:
     {
-      nixosConfigurations.moneymentum = nixpkgs.lib.nixosSystem {
-        system = "x86_64-linux";
+      nixosModules.application = ./application.nix;
 
-        modules = [
-          disko.nixosModules.disko
-          ragenix.nixosModules.default
-          ./os.nix
-        ];
-      };
-
-      deploy = (import ./deploy.nix { inherit deploy-rs self; }).config;
+      deploy = import ./deploy.nix { inherit deploy-rs self; };
     }
     // flake-utils.lib.eachDefaultSystem (
       system:
@@ -76,12 +56,7 @@
         pkgs = import nixpkgs {
           inherit system;
           overlays = [ rust-overlay.overlays.default ];
-          config.allowUnfreePredicate =
-            pkg:
-            builtins.elem (pkgs.lib.getName pkg) [
-              "terraform"
-              "gitbutler-cli"
-            ];
+          config.allowUnfreePredicate = pkg: builtins.elem (pkgs.lib.getName pkg) [ "gitbutler-cli" ];
         };
 
         rustToolchain = pkgs.rust-bin.stable.latest.default;
@@ -97,20 +72,6 @@
           bun2nix = bun2nix.packages.${system}.default;
         };
 
-        infraPkgs = import ./infra {
-          inherit
-            pkgs
-            ragenix
-            nixos-anywhere
-            system
-            ;
-        };
-
-        deployPkgs = (import ./deploy.nix { inherit deploy-rs self; }).wrappers {
-          inherit pkgs infraPkgs;
-          localSystem = system;
-        };
-
         cargoClippyHook = pkgs.writeShellScript "moneymentum-cargo-clippy" ''
           set -euo pipefail
           export RUSTFLAGS="-D warnings"
@@ -122,6 +83,23 @@
             -D clippy::all
         '';
 
+        # Keep the frontend formatter identical across CI and operator nixpkgs revisions.
+        prettier = pkgs.stdenvNoCC.mkDerivation {
+          pname = "prettier";
+          version = "3.8.3";
+          src = pkgs.fetchurl {
+            url = "https://registry.npmjs.org/prettier/-/prettier-3.8.3.tgz";
+            hash = "sha512-7igPTM53cGHMW8xWuVTydi2KO233VFiTNyF5hLJqpilHfmn8C8gPf+PS7dUT64YcXFbiMGZxS9pCSxL/Dxm/Jw==";
+          };
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          installPhase = ''
+            mkdir -p "$out/lib/prettier"
+            cp -r . "$out/lib/prettier/"
+            makeWrapper ${pkgs.nodejs}/bin/node "$out/bin/prettier" \
+              --add-flags "$out/lib/prettier/bin/prettier.cjs"
+          '';
+        };
+
         hooks = {
           # Nix
           nil.enable = true;
@@ -129,6 +107,7 @@
 
           # TypeScript
           prettier.enable = true;
+          prettier.package = prettier;
           prettier.excludes = [ "\\.md$" ];
           eslint = {
             enable = true;
@@ -222,14 +201,8 @@
                 ++ [
                   git
                   gitbutler-cli
-                  ragenix.packages.${system}.default
+                  ragenix
                   sqlx-cli
-                  doctl
-                  infraPkgs.remote
-                  deployPkgs.deployNixos
-                  deployPkgs.deployService
-                  deployPkgs.deployServer
-                  deployPkgs.deployFrontend
                 ];
 
               languages = {
@@ -278,6 +251,9 @@
         devShells.frontend = frontendShell;
 
         checks = {
+          application = pkgs.writeText "application-contract" (
+            import ./application-test.nix { inherit self nixpkgs; }
+          );
           git-hooks = git-hooks.lib.${system}.run {
             hooks = hooksForChecks;
             src = self;
@@ -285,27 +261,43 @@
         };
 
         packages = {
+          deploy-rs = deploy-rs.packages.${system}.deploy-rs;
           inherit gitbutler-cli;
-          inherit (infraPkgs)
-            tfInit
-            tfPlan
-            tfApply
-            tfImport
-            tfEditVars
-            tfCreateVars
-            tfRekey
-            rekey
-            bootstrap
-            remote
-            ;
-          inherit (deployPkgs)
-            deployNixos
-            deployService
-            deployServer
-            deployFrontend
-            ;
+
+          rekey = pkgs.writeShellApplication {
+            name = "rekey";
+            runtimeInputs = [
+              pkgs.rage
+              pkgs.ragenix
+            ];
+            text = ''
+              identity=~/.ssh/id_ed25519
+              if [ "''${1:-}" = "-i" ]; then
+                identity="$2"
+                shift 2
+              fi
+              ragenix --rules ./config/secrets.nix -i "$identity" -r
+            '';
+          };
 
           default = rustPkgs.package;
+          application =
+            let
+              mountedFrontend = frontendPkgs.package.overrideAttrs {
+                buildPhase = ''
+                  bun run build --base=/moneymentum/
+                '';
+              };
+            in
+            pkgs.runCommand "moneymentum-release" { } ''
+              mkdir -p "$out/bin"
+              ln -s ${rustPkgs.package}/bin/moneymentum "$out/bin/moneymentum"
+              ln -s ${mountedFrontend} "$out/frontend"
+              cp ${./config/moneymentum.toml} "$out/moneymentum.toml"
+              test -x "$out/bin/moneymentum"
+              test -s "$out/frontend/index.html"
+              grep -Fq 'src="/moneymentum/assets/' "$out/frontend/index.html"
+            '';
           moneymentum = rustPkgs.package;
           moneymentum-test = rustPkgs.test;
           moneymentum-clippy = rustPkgs.clippy;
@@ -313,17 +305,6 @@
           frontend-lint = frontendPkgs.lint;
           frontend-test = frontendPkgs.test;
 
-          resolveIp = pkgs.writeShellApplication {
-            name = "resolve-ip";
-            runtimeInputs = [
-              pkgs.rage
-              pkgs.jq
-            ];
-            text = ''
-              ${infraPkgs.resolveIp}
-              echo "$host_ip"
-            '';
-          };
         };
       }
     );

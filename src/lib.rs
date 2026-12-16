@@ -10,8 +10,9 @@ mod ingestion;
 mod local_ingest;
 mod market_catalog;
 mod market_enablement;
-mod market_files;
+
 mod market_metadata;
+mod persistence;
 mod portfolio;
 mod quant;
 mod readonly_portfolio;
@@ -22,6 +23,7 @@ mod venue;
 
 pub use local_ingest::{LocalIngestError, run_local_ingest};
 
+use crate::persistence::{Projection, Store};
 use apalis::prelude::{Monitor, WorkerBuilder};
 use axum::Json;
 use axum::Router;
@@ -31,15 +33,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use derive::DeriveNetwork;
 use event_sorcery::{
-    AggregateError, CircuitBreakerConfig, FAIL_STOP_RECOVERY_TIMEOUT, JobBackend, LifecycleError,
-    Monitor as EventSorceryMonitor, Projection, SendError, Store, StoreBuilder,
-    build_supervised_worker,
+    AggregateError, Clock, JobInput, JobRuntime, JobWorkerConfig, LifecycleError, SendError,
+    StoreBuilder, build_supervised_worker,
 };
+use postgr_es::PostgresBackend;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde::Deserialize;
-use sqlx::SqlitePool;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+use sqlx::PgPool;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -48,6 +50,7 @@ use std::sync::atomic::AtomicU32;
 use thiserror::Error;
 use tracing::{debug, error, info};
 use tracing_subscriber::EnvFilter;
+use url::Url;
 
 use crate::derive_markets::DeriveMarketsClients;
 use crate::hyperliquid::{HistoryMode, Hyperliquid, HyperliquidClients, HyperliquidNetwork};
@@ -92,7 +95,6 @@ impl LogLevel {
 #[derive(Debug, Deserialize)]
 pub struct Config {
     port: u16,
-    data_dir: PathBuf,
     database_url: String,
     hyperliquid_base_url: Option<url::Url>,
     hyperliquid_testnet_base_url: Option<url::Url>,
@@ -110,8 +112,11 @@ impl Config {
     /// Returns [`ConfigError::Io`] if the file cannot be read or
     /// [`ConfigError::Toml`] if the contents are not valid TOML.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
-        let content = std::fs::read_to_string(path.as_ref())?;
-        Ok(toml::from_str(&content)?)
+        let path = path.as_ref();
+        let content = std::fs::read_to_string(path)?;
+        let mut config: Self = toml::from_str(&content)?;
+        config.database_url = resolve_database_url(path, config.database_url)?;
+        Ok(config)
     }
 
     /// The TCP port the HTTP server should bind to.
@@ -125,8 +130,37 @@ impl Config {
     }
 }
 
+// SQLx treats relative socket paths as DNS names.
+fn resolve_database_url(config: &Path, raw: String) -> Result<String, ConfigError> {
+    let url = Url::parse(&raw)?;
+    let Some((_, host)) = url.query_pairs().find(|(key, value)| {
+        key == "host" && (value.starts_with("./") || value.starts_with("../"))
+    }) else {
+        return Ok(raw);
+    };
+    let path = config.with_file_name(host.as_ref());
+    let socket = path
+        .canonicalize()
+        .map_err(|source| ConfigError::SocketDirectory { path, source })?;
+    let mut resolved = url.clone();
+    resolved
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(url.query_pairs().filter(|(key, _)| key != "host"))
+        .append_pair("host", &socket.to_string_lossy());
+    Ok(resolved.into())
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("invalid database URL")]
+    DatabaseUrl(#[from] url::ParseError),
+    #[error("PostgreSQL socket directory {path:?} unavailable. Start PostgreSQL with devenv up.")]
+    SocketDirectory {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -137,7 +171,7 @@ pub enum ConfigError {
 
 pub(crate) struct AppState {
     config: Config,
-    database_pool: SqlitePool,
+    database_pool: PgPool,
     hyperliquid_clients: HyperliquidClients,
     derive_markets_clients: DeriveMarketsClients,
     portfolio_store: Arc<Store<Portfolio>>,
@@ -227,7 +261,7 @@ async fn daily_funding(
     Query(window): Query<CandleWindow>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, StatusCode> {
-    funding::daily_totals(&state.config.data_dir, window.days.unwrap_or(60))
+    funding::daily_totals(&state.database_pool, window.days.unwrap_or(60))
         .await
         .map(|rows| Json(rows).into_response())
         .map_err(|err| {
@@ -252,7 +286,7 @@ async fn get_candles(
         let status = refresh_daily(Query(RefreshQuery::default()), State(state)).await?;
         return Ok(status.into_response());
     }
-    candle::read_candles_json(&state.config.data_dir, timeframe, window.days)
+    candle::read_candles_json(&state.database_pool, timeframe, window.days)
         .await
         .map_err(|err| {
             error!(error = %err, "failed to read candles");
@@ -268,7 +302,7 @@ async fn get_factors(
 ) -> Result<Response, StatusCode> {
     let timeframe =
         Timeframe::from_interval_string(&timeframe).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    match factors::compute_factors_json(&state.config.data_dir, timeframe).await {
+    match factors::compute_factors_json(&state.database_pool, timeframe).await {
         Ok(json) => Ok(raw_json(json)),
         Err(factors::ReturnsError::NoData { .. }) => Err(StatusCode::NOT_FOUND),
         Err(err) => {
@@ -285,7 +319,7 @@ async fn post_screener(
 ) -> Result<Response, StatusCode> {
     let timeframe =
         Timeframe::from_interval_string(&timeframe).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    match screener::screen(&state.config.data_dir, timeframe, &body).await {
+    match screener::screen(&state.database_pool, timeframe, &body).await {
         Ok(json) => Ok(raw_json(json)),
         Err(screener::ScreenerError::Factors(factors::ReturnsError::NoData { .. })) => {
             Err(StatusCode::NOT_FOUND)
@@ -450,7 +484,7 @@ async fn post_beta(
         sorted_weights
     };
 
-    match factors::compute_portfolio_beta_report(&state.config.data_dir, &weights, &body.benchmark)
+    match factors::compute_portfolio_beta_report(&state.database_pool, &weights, &body.benchmark)
         .await
     {
         Ok(report) => Ok(Json(BetaResponse {
@@ -840,7 +874,6 @@ struct HyperliquidMarketsQuery {
 /// trading client consumes. Fetched live from the exchange on every request:
 /// the asset indexes in the response route orders, so they must always match
 /// the exchange's current universe rather than a cached observation.
-/// Also rewrites `data/market_hyperliquid(_testnet).csv` as an inspection cache.
 async fn get_hyperliquid_markets(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HyperliquidMarketsQuery>,
@@ -855,8 +888,6 @@ async fn get_hyperliquid_markets(
             error!(error = %err, ?network, "failed to fetch hyperliquid markets");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-
-    market_files::persist_hyperliquid_markets(&state.config.data_dir, network, &metadata).await;
 
     debug!(
         markets = metadata.len(),
@@ -875,8 +906,7 @@ struct DeriveMarketsQuery {
 }
 
 /// Serves the Derive option + perp universe for the integration test page.
-/// Fetched live from `public/get_all_instruments` and cached under
-/// `data/market_derive(_testnet).csv`. No max_leverage -- not applicable.
+/// Fetched live from `public/get_all_instruments`.
 async fn get_derive_markets(
     State(state): State<Arc<AppState>>,
     Query(query): Query<DeriveMarketsQuery>,
@@ -891,8 +921,6 @@ async fn get_derive_markets(
             error!(error = %err, ?network, "failed to fetch derive markets");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-
-    market_files::persist_derive_markets(&state.config.data_dir, network, &instruments).await;
 
     debug!(
         markets = instruments.len(),
@@ -928,53 +956,15 @@ fn classify_enablement_error(error: &SendError<MarketEnablement>, operation: &st
     api_error(status, message)
 }
 
-/// Spawns the supervised apalis worker that drains queued ingestion jobs.
-///
-/// The worker reads the `Jobs` table through its own sqlx-0.8 `apalis_pool`
-/// (matched to the queue by [`JobBackend`], which polls the `IngestionJob::KIND`
-/// queue the enqueue side writes) and drives each run's lifecycle through the
-/// sqlx-0.9 event store bundled in the [`IngestionJobContext`]. It carries the
-/// library's shared retry/backoff/circuit-breaker policy: retries are exhausted
-/// before a terminal failure trips the breaker and stops the worker for a human
-/// to inspect.
-///
-/// Returns the task handle so callers that must not hang (the local ingest CLI)
-/// can detect an unexpected worker exit.
+/// Keep the worker handle so the CLI detects unexpected monitor exits.
 pub(crate) fn spawn_ingestion_worker(
-    apalis_pool: apalis_sqlite::SqlitePool,
+    runtime: JobRuntime<PostgresBackend>,
     context: Arc<IngestionJobContext>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let failure_notify = Arc::new(tokio::sync::Notify::new());
-        let monitor = EventSorceryMonitor::new().register(move |worker_index| {
-            let backend = JobBackend::<IngestionJob>::new(&apalis_pool);
-            let fail_stop =
-                CircuitBreakerConfig::default().with_recovery_timeout(FAIL_STOP_RECOVERY_TIMEOUT);
-
-            // Under `test-support`, event-sorcery's `work` handler routes
-            // through a `FailureInjector` pulled from worker data, so it must be
-            // registered for jobs to run; production builds omit it entirely.
-            #[cfg(not(feature = "test-support"))]
-            let worker = build_supervised_worker!(
-                ::<IngestionJob>,
-                worker_index,
-                backend,
-                Arc::clone(&context),
-                fail_stop,
-                Arc::clone(&failure_notify),
-            );
-            #[cfg(feature = "test-support")]
-            let worker = build_supervised_worker!(
-                ::<IngestionJob>,
-                worker_index,
-                backend,
-                Arc::clone(&context),
-                fail_stop,
-                Arc::clone(&failure_notify),
-                event_sorcery::FailureInjector::new(),
-            );
-
-            worker
+        let origin = Arc::clone(&context.run_store);
+        let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::system(), {
+            IngestionJob => JobInput::<IngestionJob>::new(context, origin),
         });
         if let Err(err) = monitor.run().await {
             error!(error = %err, "ingestion monitor crashed");
@@ -998,7 +988,7 @@ fn spawn_ingestion_schedulers(
             let worker_name = format!("ingestion-scheduler-{}", work.schedule_key());
             monitor = monitor.register(move |_worker_index| {
                 WorkerBuilder::new(worker_name.clone())
-                    .backend(apalis_cron::CronStream::new(schedule.clone()))
+                    .backend(apalis_cron::CronScheduler::new(schedule.clone()))
                     .data(Arc::clone(&ingestion_store))
                     .data(Arc::clone(&ingestion_projection))
                     .data(Arc::clone(&consecutive_failures))
@@ -1028,35 +1018,26 @@ pub async fn app(config: Config) -> Result<Router, Box<dyn std::error::Error + S
 
     let ingestion_schedules = default_ingestion_schedules()?;
 
-    let database_options = SqliteConnectOptions::from_str(&config.database_url)?
-        .journal_mode(SqliteJournalMode::Wal)
-        .busy_timeout(std::time::Duration::from_secs(5));
-    let pool = SqlitePool::connect_with(database_options).await?;
-    debug!("database connected");
-
-    // We own the apalis `Jobs`/`Workers` tables as consumer migrations rather
-    // than calling apalis-sqlite's own migrator, which would compete with ours
-    // over the shared `_sqlx_migrations` table. `ignore_missing` tolerates the
-    // apalis-sql 0.7 migration records left in databases provisioned before the
-    // upgrade, so those rows do not fail the migrator.
-    let mut migrations = sqlx::migrate!("./migrations");
-    migrations.set_ignore_missing(true).run(&pool).await?;
-    debug!(count = migrations.iter().count(), "migrations applied");
+    let pool = PgPool::connect(&config.database_url).await?;
+    persistence::migrate(&pool).await?;
 
     // One Store + Projection per event-sourced aggregate, built once here and
     // shared via router state. `build()` reconciles the schema registry (clearing
     // stale snapshots on a SCHEMA_VERSION bump) and auto-wires the projection.
     let (portfolio_store, portfolio_projection) =
-        StoreBuilder::<Portfolio>::new(pool.clone()).build().await?;
-    let (ingestion_store, ingestion_projection) = StoreBuilder::<IngestionRun>::new(pool.clone())
-        .build()
-        .await?;
+        StoreBuilder::<Portfolio, _>::with_backend(PostgresBackend { pool: pool.clone() })
+            .build()
+            .await?;
+    let (ingestion_store, ingestion_projection) =
+        StoreBuilder::<IngestionRun, _>::with_backend(PostgresBackend { pool: pool.clone() })
+            .build()
+            .await?;
     let (market_catalog, market_catalog_projection) =
-        StoreBuilder::<MarketCatalog>::new(pool.clone())
+        StoreBuilder::<MarketCatalog, _>::with_backend(PostgresBackend { pool: pool.clone() })
             .build()
             .await?;
     let (market_enablement, market_enablement_projection) =
-        StoreBuilder::<MarketEnablement>::new(pool.clone())
+        StoreBuilder::<MarketEnablement, _>::with_backend(PostgresBackend { pool: pool.clone() })
             .build()
             .await?;
     debug!("event-sourced stores ready");
@@ -1071,19 +1052,12 @@ pub async fn app(config: Config) -> Result<Router, Box<dyn std::error::Error + S
     // the one-running slot can never stay wedged across a restart (issue #339).
     ingestion::recover_abandoned_runs(&ingestion_store, &ingestion_projection).await?;
 
-    // apalis-sqlite is built against sqlx 0.8, so its storage needs its own
-    // pool distinct from the sqlx 0.9 `pool` the event store and ledger use.
-    // Both address the same SQLite file; WAL is already enabled on it by the
-    // pool above, and `busy_timeout` lets the two writers wait out the single
-    // writer lock instead of failing with "database is locked".
-    let apalis_options = apalis_sqlite::SqliteConnectOptions::from_str(&config.database_url)?
-        .busy_timeout(std::time::Duration::from_secs(5));
-    let apalis_pool = apalis_sqlite::SqlitePool::connect_with(apalis_options).await?;
-    debug!("apalis storage pool connected");
+    let runtime = JobRuntime::build(PostgresBackend { pool: pool.clone() }).await?;
 
     let hyperliquid_clients = HyperliquidClients::from_config(
         config.hyperliquid_base_url.as_ref(),
         config.hyperliquid_testnet_base_url.as_ref(),
+        config.max_concurrent_requests,
         config.max_retries,
     )
     .await?;
@@ -1097,9 +1071,10 @@ pub async fn app(config: Config) -> Result<Router, Box<dyn std::error::Error + S
     )?;
     let hyperliquid: Arc<dyn Hyperliquid> = Arc::clone(&hyperliquid_clients.mainnet);
     let services = IngestionServices {
+        candles: crate::candle::CandleStore::new(pool.clone()).await?,
         history_mode: HistoryMode::Incremental,
         hyperliquid,
-        data_dir: config.data_dir.clone(),
+        funding: crate::funding::FundingStore::new(pool.clone()).await?,
         max_concurrent_requests: config.max_concurrent_requests,
         market_catalog: Arc::clone(&market_catalog),
         market_catalog_projection: Arc::clone(&market_catalog_projection),
@@ -1111,7 +1086,7 @@ pub async fn app(config: Config) -> Result<Router, Box<dyn std::error::Error + S
         services,
     });
 
-    spawn_ingestion_worker(apalis_pool.clone(), ingestion_context);
+    spawn_ingestion_worker(runtime, ingestion_context);
     debug!("ingestion worker started");
 
     spawn_ingestion_schedulers(
@@ -1228,25 +1203,16 @@ fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// The event store and the apalis worker each open their own pool against
-/// `database_url` (sqlx 0.9 and sqlx 0.8 respectively, which cannot share a
-/// pool). An in-memory SQLite URL gives each pool a *private* database, so the
-/// worker never sees the migrated tables -- the queue silently breaks. Only a
-/// file-backed database keeps the two pools pointed at the same data.
 #[derive(Debug, thiserror::Error)]
-#[error(
-    "in-memory SQLite database_url is unsupported: the event store and the apalis worker open separate pools, and an in-memory URL gives each its own private database; use a file-backed database_url"
-)]
-pub(crate) struct InMemoryDatabaseUnsupported;
+#[error("database_url must specify PostgreSQL")]
+pub(crate) struct InvalidDatabaseUrl;
 
-pub(crate) fn ensure_shared_database(
-    database_url: &str,
-) -> Result<(), InMemoryDatabaseUnsupported> {
-    let normalized = database_url.to_ascii_lowercase();
-    if normalized.contains(":memory:") || normalized.contains("mode=memory") {
-        return Err(InMemoryDatabaseUnsupported);
+pub(crate) fn ensure_shared_database(url: &str) -> Result<(), InvalidDatabaseUrl> {
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        Ok(())
+    } else {
+        Err(InvalidDatabaseUrl)
     }
-    Ok(())
 }
 
 /// Asserts that a log line at the given level contains all snippets.
@@ -1274,12 +1240,12 @@ pub(crate) fn logs_contain_at(level: tracing::Level, snippets: &[&str]) -> bool 
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
 
     use axum::body::Body;
     use axum::http::Request;
     use chrono::{TimeZone, Utc};
     use proptest::prelude::*;
+    use sqlx::postgres::PgConnectOptions;
     use tempfile::TempDir;
     use tower::ServiceExt;
     use tracing_test::traced_test;
@@ -1294,11 +1260,11 @@ mod tests {
         market_catalog: Arc<Store<MarketCatalog>>,
     }
 
-    /// Builds the full production router backed by a temp-dir SQLite database, so
+    /// Builds the full production router backed by an isolated PostgreSQL schema, so
     /// tests exercise the real route wiring and shared state, not a hand-rolled
     /// subset.
     async fn test_harness(data_dir: &std::path::Path) -> TestHarness {
-        let hyperliquid_clients = HyperliquidClients::from_config(None, None, 5)
+        let hyperliquid_clients = HyperliquidClients::from_config(None, None, 1, 5)
             .await
             .unwrap();
         let derive_markets_clients = DeriveMarketsClients::from_config(None, None, 5).unwrap();
@@ -1308,14 +1274,13 @@ mod tests {
     /// Same harness with injected venue market clients, so markets-endpoint
     /// tests stub the exchange instead of reaching the real deployments.
     async fn test_harness_with_markets(
-        data_dir: &std::path::Path,
+        _data_dir: &std::path::Path,
         hyperliquid_clients: HyperliquidClients,
         derive_markets_clients: DeriveMarketsClients,
     ) -> TestHarness {
         let config = Config {
             port: 0,
-            data_dir: data_dir.to_path_buf(),
-            database_url: format!("sqlite://{}?mode=rwc", data_dir.join("test.db").display()),
+            database_url: persistence::test_url().await,
             hyperliquid_base_url: None,
             hyperliquid_testnet_base_url: None,
             log_level: LogLevel::Info,
@@ -1324,34 +1289,29 @@ mod tests {
             derive: None,
         };
 
-        let database_options = SqliteConnectOptions::from_str(&config.database_url)
-            .unwrap()
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(std::time::Duration::from_secs(5));
-        let pool = SqlitePool::connect_with(database_options).await.unwrap();
-        sqlx::migrate!("./migrations")
-            .set_ignore_missing(true)
-            .run(&pool)
-            .await
-            .unwrap();
+        let pool = PgPool::connect(&config.database_url).await.unwrap();
+        persistence::migrate(&pool).await.unwrap();
 
-        let (portfolio_store, portfolio_projection) = StoreBuilder::<Portfolio>::new(pool.clone())
-            .build()
-            .await
-            .unwrap();
+        let (portfolio_store, portfolio_projection) =
+            StoreBuilder::<Portfolio, _>::with_backend(PostgresBackend { pool: pool.clone() })
+                .build()
+                .await
+                .unwrap();
         let (market_catalog, market_catalog_projection) =
-            StoreBuilder::<MarketCatalog>::new(pool.clone())
+            StoreBuilder::<MarketCatalog, _>::with_backend(PostgresBackend { pool: pool.clone() })
                 .build()
                 .await
                 .unwrap();
         let (market_enablement, market_enablement_projection) =
-            StoreBuilder::<MarketEnablement>::new(pool.clone())
-                .build()
-                .await
-                .unwrap();
+            StoreBuilder::<MarketEnablement, _>::with_backend(PostgresBackend {
+                pool: pool.clone(),
+            })
+            .build()
+            .await
+            .unwrap();
 
         let (ingestion_store, ingestion_projection) =
-            StoreBuilder::<IngestionRun>::new(pool.clone())
+            StoreBuilder::<IngestionRun, _>::with_backend(PostgresBackend { pool: pool.clone() })
                 .build()
                 .await
                 .unwrap();
@@ -1780,7 +1740,6 @@ mod tests {
         fn port_round_trips_through_toml(port in 1u16..=65535u16) {
             let toml = format!(r#"
                 port = {port}
-                data_dir = "data"
                 database_url = "sqlite::memory:"
                 log_level = "info"
                 max_concurrent_requests = 3
@@ -1797,7 +1756,19 @@ mod tests {
         let config: Config = toml::from_str(content).unwrap();
 
         assert_eq!(config.port, 8000);
-        assert_eq!(config.data_dir, PathBuf::from("data"));
+    }
+
+    #[test]
+    fn local_database_socket_is_relative_to_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join(".devenv/run/postgres");
+        std::fs::create_dir_all(&socket).unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, include_str!("../example.toml")).unwrap();
+        let config = Config::load(&path).unwrap();
+        let options = config.database_url.parse::<PgConnectOptions>().unwrap();
+        assert_eq!(options.get_socket(), Some(&socket.canonicalize().unwrap()));
+        assert_eq!(options.get_username(), "moneymentum");
     }
 
     #[test]
@@ -1862,13 +1833,13 @@ mod tests {
     #[tokio::test]
     async fn get_factors_returns_per_ticker_factor_scores_json() {
         let data_dir = TempDir::new().unwrap();
-        std::fs::copy(
-            std::path::Path::new("fixtures/ohlcv_1d_beta.csv"),
-            data_dir.path().join("ohlcv_1d.csv"),
+        let TestHarness { state, router, .. } = test_harness(data_dir.path()).await;
+        candle::fixture(
+            &state.database_pool,
+            Timeframe::OneDay,
+            include_str!("../fixtures/ohlcv_1d_beta.csv"),
         )
-        .unwrap();
-
-        let router = test_router(data_dir.path()).await;
+        .await;
         let response = router.oneshot(get_request("/factors/1d")).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
@@ -2041,13 +2012,13 @@ mod tests {
     #[tokio::test]
     async fn post_screener_returns_ranked_rows_with_missing_flags() {
         let data_dir = TempDir::new().unwrap();
-        std::fs::copy(
-            std::path::Path::new("fixtures/ohlcv_1d_beta.csv"),
-            data_dir.path().join("ohlcv_1d.csv"),
+        let TestHarness { state, router, .. } = test_harness(data_dir.path()).await;
+        candle::fixture(
+            &state.database_pool,
+            Timeframe::OneDay,
+            include_str!("../fixtures/ohlcv_1d_beta.csv"),
         )
-        .unwrap();
-
-        let router = test_router(data_dir.path()).await;
+        .await;
         let response = router
             .oneshot(post_json(
                 "/screener/1d",
@@ -2083,8 +2054,8 @@ mod tests {
     async fn daily_window_returns_recent_candles() {
         let dir = TempDir::new().unwrap();
         let date = chrono::Utc::now().date_naive();
-        std::fs::write(dir.path().join("ohlcv_1d.csv"), format!("timestamp,close,ticker\n2020-08-19T00:00:00.000Z,1.0,OLD\n{date}T00:00:00.000Z,2.0,BTC\n")).unwrap();
-        let router = test_router(dir.path()).await;
+        let TestHarness { state, router, .. } = test_harness(dir.path()).await;
+        candle::fixture(&state.database_pool,Timeframe::OneDay,&format!("timestamp,close,ticker\n2020-08-19T00:00:00.000Z,1.0,OLD\n{date}T00:00:00.000Z,2.0,BTC\n")).await;
         let result = body_text(
             router
                 .oneshot(get_request("/candles/1d?days=60"))
@@ -2161,16 +2132,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_candles_returns_written_csv_as_json() {
+    async fn get_candles_returns_projection_as_json() {
         let data_dir = TempDir::new().unwrap();
-
-        // Write a CSV file in the expected format
-        let csv_content = "timestamp,open,high,low,close,volume,symbol\n\
-                           1700000000000,42000.0,43000.0,41500.0,42500.0,1000.0,BTC\n\
-                           1700000000000,2000.0,2100.0,1900.0,2050.0,500.0,ETH\n";
-        std::fs::write(data_dir.path().join("ohlcv_1h.csv"), csv_content).unwrap();
-
-        let router = test_router(data_dir.path()).await;
+        let TestHarness { state, router, .. } = test_harness(data_dir.path()).await;
+        candle::fixture(&state.database_pool,Timeframe::OneHour,"timestamp,open,high,low,close,volume,ticker\n2024-01-01T00:00:00Z,42000,43000,41500,42500,1000,BTC\n2024-01-01T00:00:00Z,2000,2100,1900,2050,500,ETH").await;
         let response = router.oneshot(get_request("/candles/1h")).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
@@ -2186,7 +2151,7 @@ mod tests {
 
         let btc_candle = candles
             .iter()
-            .find(|c| c.get("symbol").and_then(|s| s.as_str()) == Some("BTC"))
+            .find(|c| c.get("ticker").and_then(|s| s.as_str()) == Some("BTC"))
             .expect("should have BTC candle");
         assert_eq!(
             btc_candle.get("open").and_then(serde_json::Value::as_f64),
@@ -2195,7 +2160,7 @@ mod tests {
 
         let eth_candle = candles
             .iter()
-            .find(|c| c.get("symbol").and_then(|s| s.as_str()) == Some("ETH"))
+            .find(|c| c.get("ticker").and_then(|s| s.as_str()) == Some("ETH"))
             .expect("should have ETH candle");
         assert_eq!(
             eth_candle.get("open").and_then(serde_json::Value::as_f64),
@@ -2219,64 +2184,18 @@ mod tests {
     }
 
     #[test]
-    fn ensure_shared_database_accepts_file_backed_urls() {
-        assert!(ensure_shared_database("sqlite:./moneymentum.db?mode=rwc").is_ok());
-        assert!(ensure_shared_database("sqlite://data/moneymentum.db").is_ok());
+    fn ensure_shared_database_accepts_postgres() {
+        assert!(ensure_shared_database("postgresql:///moneymentum").is_ok());
+        assert!(ensure_shared_database("postgres://localhost/moneymentum").is_ok());
+        assert!(ensure_shared_database("sqlite:./moneymentum.db").is_err());
     }
-
-    #[tokio::test]
-    async fn reconcile_migration_preserves_existing_snapshots() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        // Stand up the pre-reconcile event store (snapshots without the
-        // `snapshot_version` column) and seed a snapshot from the cqrs-es era.
-        sqlx::raw_sql(include_str!(
-            "../migrations/20260208011202_cqrs_event_store.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            r"
-            INSERT INTO snapshots
-                (aggregate_type, aggregate_id, last_sequence, payload, timestamp)
-            VALUES ('Portfolio', 'portfolio-1', 7, '{}', '2026-01-01T00:00:00Z')
-            ",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::raw_sql(include_str!(
-            "../migrations/20260618052212_reconcile_event_store_for_event_sorcery.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        let (last_sequence, snapshot_version): (i64, i64) = sqlx::query_as(
-            r"
-            SELECT last_sequence, snapshot_version
-            FROM snapshots
-            WHERE aggregate_id = 'portfolio-1'
-            ",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-        assert_eq!(last_sequence, 7);
-        assert_eq!(snapshot_version, 0);
-    }
-
-    /// Version of `migrations/20260618073806_per_work_ingestion_running_slot.sql`.
-    const RUNNING_SLOT_MIGRATION_VERSION: i64 = 20_260_618_073_806;
 
     async fn insert_ingestion_run_row(
-        pool: &SqlitePool,
+        pool: &PgPool,
         view_id: &str,
         status: &str,
         schedule_key: &str,
-    ) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
+    ) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
         let payload = serde_json::json!({
             "Live": {
                 "status": status,
@@ -2285,42 +2204,24 @@ mod tests {
             }
         })
         .to_string();
-        sqlx::query("INSERT INTO ingestion_run_view (view_id, version, payload) VALUES (?1, 1, ?2)")
-            .bind(view_id.to_string())
-            .bind(payload)
-            .execute(pool)
-            .await
+        sqlx::query(
+            "INSERT INTO ingestion_run_view (view_id, version, payload) VALUES ($1, 1, $2::jsonb)",
+        )
+        .bind(view_id.to_string())
+        .bind(payload)
+        .execute(pool)
+        .await
     }
 
-    /// Prod regression: SQLite refuses `ALTER TABLE ... ADD COLUMN ... STORED`
-    /// on a table that already has rows, so a migration adding a stored
-    /// generated column passes on every fresh database (CI, dev) and crashes
-    /// the binary on any database with recorded ingestion runs. Reproduces the
-    /// prod path: migrate to the pre-existing state, record a run, then apply
-    /// the remaining migrations.
     #[tokio::test]
     async fn running_slot_migration_applies_to_a_populated_database() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect(":memory:")
-            .await
-            .unwrap();
-
-        let mut up_to_previous = sqlx::migrate!("./migrations");
-        up_to_previous.migrations = up_to_previous
-            .migrations
-            .iter()
-            .filter(|migration| migration.version < RUNNING_SLOT_MIGRATION_VERSION)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into();
-        up_to_previous.run(&pool).await.unwrap();
+        let pool = persistence::test_pool().await;
 
         insert_ingestion_run_row(&pool, "ingestion-1", "Completed", "1h")
             .await
             .unwrap();
 
-        let migrated = sqlx::migrate!("./migrations").run(&pool).await;
+        let migrated = persistence::migrate(&pool).await;
         assert!(
             migrated.is_ok(),
             "migrations must apply to a database with recorded runs: {migrated:?}"
@@ -2500,10 +2401,7 @@ mod tests {
             ),
             "serving the universe must log the market count and network"
         );
-        assert!(
-            data_dir.path().join("market_hyperliquid.csv").exists(),
-            "successful fetch must rewrite the hyperliquid markets csv"
-        );
+        assert!(!data_dir.path().join("market_hyperliquid.csv").exists());
     }
 
     #[tokio::test]
@@ -2583,7 +2481,7 @@ mod tests {
 
     #[traced_test]
     #[tokio::test]
-    async fn derive_markets_serves_the_testnet_universe_and_writes_csv() {
+    async fn derive_markets_serves_the_testnet_universe_without_csv() {
         let data_dir = TempDir::new().unwrap();
         let router = test_harness_with_markets(
             data_dir.path(),
@@ -2604,10 +2502,7 @@ mod tests {
         assert_eq!(body["instruments"][0]["instrumentType"], "option");
         assert_eq!(body["instruments"][0]["strike"], 2000.0);
         assert!(body["instruments"][0].get("maxLeverage").is_none());
-        assert!(
-            data_dir.path().join("market_derive_testnet.csv").exists(),
-            "successful fetch must rewrite the derive testnet markets csv"
-        );
+        assert!(!data_dir.path().join("market_derive_testnet.csv").exists());
         assert!(
             logs_contain_at(tracing::Level::DEBUG, &["derive markets served"]),
             "serving derive markets must log completion"

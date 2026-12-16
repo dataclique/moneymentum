@@ -6,7 +6,7 @@ use thiserror::Error;
 use tracing::Level;
 use tracing_test::traced_test;
 
-use super::beta::{compute_beta_from_log_returns, daily_candles_path};
+use super::beta::compute_beta_from_log_returns;
 use super::returns::compute_log_returns;
 use super::scores::per_ticker_factors;
 use crate::timeframe::TimeframeConfig;
@@ -147,7 +147,7 @@ fn aave_fixture_score_factors_match_spreadsheet_values() -> Result<(), FixtureTe
 }
 
 fn load_fixture_candles() -> Result<DataFrame, FixtureTestError> {
-    let path = daily_candles_path(Path::new("data_test"));
+    let path = Path::new("data_test/ohlcv_1d.csv");
 
     Ok(CsvReader::new(File::open(path)?).finish()?)
 }

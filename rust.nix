@@ -46,23 +46,31 @@ let
 
     buildInputs = [
       pkgs.openssl
-      pkgs.sqlite
     ]
     ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk_15 ];
 
     RUSTFLAGS = "-D warnings";
 
-    # Compile/test env for sqlx and reqwest in the nix sandbox. SQLX_OFFLINE is
-    # set here as a derivation env var, not only in .cargo/config.toml, because
-    # crane's buildDepsOnly vendors the dependency crates from a manifest-only
-    # source tree (depsSrc) that omits .cargo/config.toml. Without the env var,
-    # the event-store deps' compile-time `sqlx::query_file!` macros connect to
-    # DATABASE_URL instead of their bundled `.sqlx/` caches and fail against the
-    # empty sandbox database.
-    DATABASE_URL = "sqlite::memory:";
     SQLX_OFFLINE = "true";
     SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
     NIX_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+  };
+
+  postgresTests = {
+    nativeCheckInputs = [ pkgs.postgresql_17 ];
+    preCheck = ''
+      export PGDATA="$TMPDIR/pgdata"
+      export PGHOST="$(mktemp -d /tmp/mm-pg-XXXXXXXX)"
+      export PGUSER=moneymentum
+      initdb --username="$PGUSER" --locale=C --encoding=UTF8 --auth-local=trust --auth-host=reject
+      pg_ctl -l "$TMPDIR/postgres.log" -o "-k $PGHOST -c listen_addresses=" -w start
+      createdb moneymentum_test
+      export TEST_DATABASE_URL="postgresql:///moneymentum_test?user=$PGUSER&host=$PGHOST"
+    '';
+    postCheck = ''
+      pg_ctl -m fast -w stop
+      rmdir "$PGHOST"
+    '';
   };
 
   cargoArtifacts = craneLib.buildDepsOnly (commonArgs // { src = depsSrc; });
@@ -71,6 +79,7 @@ in
 {
   package = craneLib.buildPackage (
     commonArgs
+    // postgresTests
     // {
       inherit cargoArtifacts;
       doCheck = true;
@@ -78,7 +87,7 @@ in
   );
 
   # CI check derivations -- lighter than buildPackage (no final link step)
-  test = craneLib.cargoTest (commonArgs // { inherit cargoArtifacts; });
+  test = craneLib.cargoTest (commonArgs // postgresTests // { inherit cargoArtifacts; });
 
   clippy = craneLib.cargoClippy (
     commonArgs

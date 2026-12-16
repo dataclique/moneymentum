@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
-use event_sorcery::{DomainEvent, EventSourced, JobQueue, Nil, Table};
+use event_sorcery::{CompactionPolicy, DomainEvent, Effect, EventSourced, Nil, Table, fx};
 use serde::{Deserialize, Serialize};
 
 use crate::finance::Symbol;
@@ -116,6 +116,7 @@ fn validate_observed_universe(markets: &[CatalogMarket]) -> Result<(), MarketCat
     Ok(())
 }
 
+#[async_trait::async_trait]
 impl EventSourced for MarketCatalog {
     type Id = VenueRef;
     type Event = MarketCatalogEvent;
@@ -125,7 +126,8 @@ impl EventSourced for MarketCatalog {
     type Materialized = Table;
 
     const AGGREGATE_TYPE: &'static str = "MarketCatalog";
-    const PROJECTION: Table = Table("market_catalog_view");
+    const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
+    const MATERIALIZED_VIEW: Table = Table("market_catalog_view");
     const SCHEMA_VERSION: u64 = 2;
     const SNAPSHOT_SIZE: usize = 1;
 
@@ -154,34 +156,30 @@ impl EventSourced for MarketCatalog {
         }))
     }
 
-    fn initialize(
-        command: MarketCatalogCommand,
-        _jobs: &mut JobQueue<Self::Jobs>,
-    ) -> Result<Vec<MarketCatalogEvent>, MarketCatalogError> {
+    async fn initialize(command: MarketCatalogCommand) -> Result<Effect<Self>, MarketCatalogError> {
         let MarketCatalogCommand::RecordUniverse {
             markets,
             observed_at,
         } = command;
         validate_observed_universe(&markets)?;
 
-        Ok(vec![MarketCatalogEvent::VenueUniverseObserved {
+        fx(vec![MarketCatalogEvent::VenueUniverseObserved {
             markets,
             observed_at,
         }])
     }
 
-    fn transition(
+    async fn transition(
         &self,
         command: MarketCatalogCommand,
-        _jobs: &mut JobQueue<Self::Jobs>,
-    ) -> Result<Vec<MarketCatalogEvent>, MarketCatalogError> {
+    ) -> Result<Effect<Self>, MarketCatalogError> {
         let MarketCatalogCommand::RecordUniverse {
             markets,
             observed_at,
         } = command;
         validate_observed_universe(&markets)?;
 
-        Ok(vec![MarketCatalogEvent::VenueUniverseObserved {
+        fx(vec![MarketCatalogEvent::VenueUniverseObserved {
             markets,
             observed_at,
         }])
@@ -192,7 +190,7 @@ impl EventSourced for MarketCatalog {
 mod tests {
     use chrono::{TimeZone, Utc};
     use event_sorcery::{LifecycleError, StoreBuilder, TestHarness, replay};
-    use sqlx::sqlite::SqlitePoolOptions;
+    use postgr_es::PostgresBackend;
 
     use super::*;
 
@@ -259,16 +257,12 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_snapshot_persists_the_latest_universe() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect(":memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        let (store, projection) = StoreBuilder::<MarketCatalog>::new(pool.clone())
-            .build()
-            .await
-            .unwrap();
+        let pool = crate::persistence::test_pool().await;
+        let (store, projection) =
+            StoreBuilder::<MarketCatalog, _>::with_backend(PostgresBackend { pool: pool.clone() })
+                .build()
+                .await
+                .unwrap();
 
         store
             .send(
@@ -300,7 +294,7 @@ mod tests {
         assert_eq!(catalog.observed_at(), observed_at(2));
 
         let payload: String = sqlx::query_scalar(
-            "SELECT payload FROM snapshots
+            "SELECT payload::text FROM snapshots
              WHERE aggregate_type = 'MarketCatalog' AND aggregate_id = 'hyperliquid'",
         )
         .fetch_one(&pool)
@@ -313,7 +307,7 @@ mod tests {
 
     #[tokio::test]
     async fn recording_an_empty_universe_is_refused() {
-        let error = TestHarness::<MarketCatalog>::with()
+        let error = TestHarness::<MarketCatalog>::new()
             .given(vec![MarketCatalogEvent::VenueUniverseObserved {
                 markets: vec![CatalogMarket::new(Symbol::from_raw("BTC"), 50)],
                 observed_at: observed_at(1),
@@ -333,7 +327,7 @@ mod tests {
 
     #[tokio::test]
     async fn recording_an_empty_universe_on_a_fresh_stream_is_refused() {
-        let error = TestHarness::<MarketCatalog>::with()
+        let error = TestHarness::<MarketCatalog>::new()
             .given(vec![])
             .when(MarketCatalogCommand::RecordUniverse {
                 markets: vec![],
@@ -350,7 +344,7 @@ mod tests {
 
     #[tokio::test]
     async fn recording_a_duplicate_symbol_is_refused() {
-        let error = TestHarness::<MarketCatalog>::with()
+        let error = TestHarness::<MarketCatalog>::new()
             .given(vec![])
             .when(MarketCatalogCommand::RecordUniverse {
                 markets: vec![

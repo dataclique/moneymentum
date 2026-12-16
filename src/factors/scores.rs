@@ -1,8 +1,6 @@
 //! Per-ticker factor scores for the screener, computed over a timeframe's
 //! lookback window and served by the `/factors` endpoint.
 
-use std::path::Path;
-
 use polars::prelude::{
     ChunkApply, DataFrame, DataFrameJoinOps, DataType, IntoLazy, IntoSeries, JoinArgs, JoinType,
     JsonFormat, JsonWriter, NULL, PolarsError, SerWriter, SortMultipleOptions, col, cols, lit,
@@ -30,10 +28,11 @@ const BENCHMARK_TICKER: &str = "BTC";
 /// `autocorrelation`, `information_discreteness`, `carry`, `beta`, and
 /// `volume_24h`; further factors are added as columns as they land.
 pub(crate) async fn compute_factors_json(
-    data_dir: &Path,
+    pool: &sqlx::PgPool,
+
     timeframe: Timeframe,
 ) -> Result<Vec<u8>, ReturnsError> {
-    let mut factors = compute_factors(data_dir, timeframe).await?;
+    let mut factors = compute_factors(pool, timeframe).await?;
     let mut buf = Vec::new();
     JsonWriter::new(&mut buf)
         .with_json_format(JsonFormat::Json)
@@ -59,7 +58,7 @@ pub(crate) async fn compute_factors_json(
 /// - `information_discreteness` = sign(`cum_return`) * (bear candle fraction
 ///   - bull candle fraction) over the lookback, where bear = `close < open` and
 ///   bull = `close > open`
-/// - `carry` = latest signed funding rate from `funding_rate1h.csv`; null when
+/// - `carry` = latest signed funding rate from the funding projection; null when
 ///   no funding data is available
 /// - `beta` = per-asset beta to the benchmark (BTC) over the lookback; null when
 ///   the benchmark has no return variance
@@ -68,17 +67,18 @@ pub(crate) async fn compute_factors_json(
 ///   that window. On 1w this is the latest weekly candle -- a week's notional
 ///
 /// Returns a `DataFrame` keyed by `ticker`. New factors are added as columns.
-#[instrument(skip_all, fields(data_dir = %data_dir.display()))]
+#[instrument(skip_all)]
 pub(crate) async fn compute_factors(
-    data_dir: &Path,
+    pool: &sqlx::PgPool,
+
     timeframe: Timeframe,
 ) -> Result<DataFrame, ReturnsError> {
-    let path = data_dir.join(timeframe.file_name());
-    let df = crate::dataframe::read_csv(path.clone()).await?;
-    let Some(df) = df else {
-        return Err(ReturnsError::NoData { path });
-    };
-    let funding = crate::dataframe::read_csv(data_dir.join(crate::funding::file_name())).await?;
+    let df = crate::candle::read(pool, timeframe, None)
+        .await?
+        .ok_or(ReturnsError::NoData {
+            interval: timeframe.interval_string(),
+        })?;
+    let funding = crate::funding::read(pool, true).await?;
     let config = timeframe.config();
     let candles_per_day = timeframe.candles_per_day();
     let out = tokio::task::spawn_blocking(move || {
@@ -308,8 +308,7 @@ mod tests {
     use super::*;
     use polars::prelude::df;
     use proptest::prelude::*;
-    use std::fs;
-    use tempfile::TempDir;
+
     use tracing_test::traced_test;
 
     fn opens_for_bull_candles(closes: &[f64]) -> Vec<f64> {
@@ -1114,14 +1113,9 @@ mod tests {
     #[traced_test]
     #[tokio::test]
     async fn compute_factors_reads_candles_and_logs() {
-        let tmp_dir = TempDir::new().unwrap();
-        let src = Path::new("fixtures/ohlcv_1d_beta.csv");
-        let dst = tmp_dir.path().join("ohlcv_1d.csv");
-        fs::copy(src, &dst).unwrap();
+        let pool = crate::candle::fixture_pool().await;
 
-        let out = compute_factors(tmp_dir.path(), Timeframe::OneDay)
-            .await
-            .unwrap();
+        let out = compute_factors(&pool, Timeframe::OneDay).await.unwrap();
 
         assert!(out.height() > 0, "expected a factor row per ticker");
 
@@ -1184,7 +1178,7 @@ mod tests {
 
         // No funding file was written, so carry must be null - the documented
         // no-funding-data behavior (the carry join is covered with real data by
-        // compute_factors_joins_latest_carry_from_funding_file).
+        // compute_factors_joins_latest_carry_from_funding_projection).
         let btc_carry = out.column("carry").unwrap().f64().unwrap().get(btc_row);
         assert!(
             btc_carry.is_none(),
@@ -1199,24 +1193,11 @@ mod tests {
 
     #[traced_test]
     #[tokio::test]
-    async fn compute_factors_joins_latest_carry_from_funding_file() {
-        let tmp_dir = TempDir::new().unwrap();
-        fs::copy(
-            "fixtures/ohlcv_1d_beta.csv",
-            tmp_dir.path().join("ohlcv_1d.csv"),
-        )
-        .unwrap();
-        fs::write(
-            tmp_dir.path().join("funding_rate1h.csv"),
-            "timestamp,funding_rate,symbol\n\
-             2024-01-01T00:00:00Z,0.0001,BTC\n\
-             2024-01-02T00:00:00Z,0.0005,BTC\n",
-        )
-        .unwrap();
+    async fn compute_factors_joins_latest_carry_from_funding_projection() {
+        let pool = crate::candle::fixture_pool().await;
+        crate::funding::fixture(&pool,"timestamp,symbol,rate\n2024-01-01T00:00:00Z,BTC,0.0001\n2024-01-02T00:00:00Z,BTC,0.0005").await;
 
-        let out = compute_factors(tmp_dir.path(), Timeframe::OneDay)
-            .await
-            .unwrap();
+        let out = compute_factors(&pool, Timeframe::OneDay).await.unwrap();
 
         let tickers = out.column("ticker").unwrap().str().unwrap();
         let carry = out.column("carry").unwrap().f64().unwrap();

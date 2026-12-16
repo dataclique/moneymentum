@@ -1,9 +1,7 @@
 port = 8000
-data_dir = "data"
 
-# ?mode=rwc standa for read/write/create. by setting this flag,
-# we make sqlite create the .db file if it doesn't exist
-database_url = "sqlite:./moneymentum.db?mode=rwc"
+# Start PostgreSQL with devenv up. Resolve the socket relative to this file.
+database_url = "postgresql:///moneymentum?user=moneymentum&host=./.devenv/run/postgres"
 
 log_level = "debug"
 

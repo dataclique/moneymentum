@@ -15,7 +15,7 @@
 //! aggregate keys or bare strings, so adding a venue or instrument class is one
 //! enum variant plus an adapter with no change to this aggregate.
 
-use event_sorcery::{Column, DomainEvent, EventSourced, JobQueue, Nil, Table};
+use event_sorcery::{Column, CompactionPolicy, DomainEvent, Effect, EventSourced, Nil, Table, fx};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -317,6 +317,7 @@ pub(crate) enum PortfolioError {
     Archived,
 }
 
+#[async_trait::async_trait]
 impl EventSourced for Portfolio {
     type Id = PortfolioId;
     type Event = PortfolioEvent;
@@ -326,7 +327,9 @@ impl EventSourced for Portfolio {
     type Materialized = Table;
 
     const AGGREGATE_TYPE: &'static str = "Portfolio";
-    const PROJECTION: Table = Table("portfolio_view");
+    const SNAPSHOT_SIZE: usize = 10;
+    const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
+    const MATERIALIZED_VIEW: Table = Table("portfolio_view");
     const SCHEMA_VERSION: u64 = 1;
 
     fn originate(event: &PortfolioEvent) -> Option<Self> {
@@ -364,15 +367,12 @@ impl EventSourced for Portfolio {
         }
     }
 
-    fn initialize(
-        command: PortfolioCommand,
-        _jobs: &mut JobQueue<Self::Jobs>,
-    ) -> Result<Vec<PortfolioEvent>, PortfolioError> {
+    async fn initialize(command: PortfolioCommand) -> Result<Effect<Self>, PortfolioError> {
         match command {
             PortfolioCommand::Open {
                 name,
                 base_currency,
-            } => Ok(vec![PortfolioEvent::Opened {
+            } => fx(vec![PortfolioEvent::Opened {
                 name,
                 base_currency,
             }]),
@@ -382,19 +382,15 @@ impl EventSourced for Portfolio {
         }
     }
 
-    fn transition(
-        &self,
-        command: PortfolioCommand,
-        _jobs: &mut JobQueue<Self::Jobs>,
-    ) -> Result<Vec<PortfolioEvent>, PortfolioError> {
+    async fn transition(&self, command: PortfolioCommand) -> Result<Effect<Self>, PortfolioError> {
         match command {
             PortfolioCommand::Open { .. } => Err(PortfolioError::AlreadyOpen),
             _ if self.status == PortfolioStatus::Archived => Err(PortfolioError::Archived),
             PortfolioCommand::ReviseTarget { target } => {
-                Ok(vec![PortfolioEvent::TargetRevised { target }])
+                fx(vec![PortfolioEvent::TargetRevised { target }])
             }
-            PortfolioCommand::Rename { name } => Ok(vec![PortfolioEvent::Renamed { name }]),
-            PortfolioCommand::Archive => Ok(vec![PortfolioEvent::Archived]),
+            PortfolioCommand::Rename { name } => fx(vec![PortfolioEvent::Renamed { name }]),
+            PortfolioCommand::Archive => fx(vec![PortfolioEvent::Archived]),
         }
     }
 }
@@ -483,8 +479,8 @@ impl From<&TargetRevision> for TargetView {
 
 #[cfg(test)]
 mod tests {
+    use postgr_es::PostgresBackend;
     use rust_decimal_macros::dec;
-    use sqlx::SqlitePool;
 
     use event_sorcery::{LifecycleError, StoreBuilder, TestHarness, TestStore, replay};
 
@@ -637,7 +633,7 @@ mod tests {
 
     #[tokio::test]
     async fn opening_then_revising_emits_a_target_revision() {
-        TestHarness::<Portfolio>::with()
+        TestHarness::<Portfolio>::new()
             .given(vec![PortfolioEvent::Opened {
                 name: name("macro"),
                 base_currency: BaseCurrency::Usdc,
@@ -653,7 +649,7 @@ mod tests {
 
     #[tokio::test]
     async fn revising_an_archived_portfolio_is_refused() {
-        let error = TestHarness::<Portfolio>::with()
+        let error = TestHarness::<Portfolio>::new()
             .given(vec![
                 PortfolioEvent::Opened {
                     name: name("macro"),
@@ -675,7 +671,7 @@ mod tests {
 
     #[tokio::test]
     async fn renaming_an_archived_portfolio_is_refused() {
-        let error = TestHarness::<Portfolio>::with()
+        let error = TestHarness::<Portfolio>::new()
             .given(vec![
                 PortfolioEvent::Opened {
                     name: name("macro"),
@@ -697,7 +693,7 @@ mod tests {
 
     #[tokio::test]
     async fn archiving_an_archived_portfolio_is_refused() {
-        let error = TestHarness::<Portfolio>::with()
+        let error = TestHarness::<Portfolio>::new()
             .given(vec![
                 PortfolioEvent::Opened {
                     name: name("macro"),
@@ -717,7 +713,7 @@ mod tests {
 
     #[tokio::test]
     async fn revising_before_opening_is_refused() {
-        let error = TestHarness::<Portfolio>::with()
+        let error = TestHarness::<Portfolio>::new()
             .given(vec![])
             .when(PortfolioCommand::ReviseTarget {
                 target: long_short_target(),
@@ -762,13 +758,13 @@ mod tests {
 
     #[tokio::test]
     async fn projection_filters_active_portfolios_by_status() {
-        let pool = SqlitePool::connect(":memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::persistence::test_pool().await;
 
-        let (store, projection) = StoreBuilder::<Portfolio>::new(pool.clone())
-            .build()
-            .await
-            .unwrap();
+        let (store, projection) =
+            StoreBuilder::<Portfolio, _>::with_backend(PostgresBackend { pool: pool.clone() })
+                .build()
+                .await
+                .unwrap();
 
         let kept = PortfolioId::generate();
         let retired = PortfolioId::generate();

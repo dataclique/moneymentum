@@ -1,8 +1,8 @@
 //! Portfolio beta: `Cov(portfolio, benchmark) / Var(benchmark)` over the
 //! benchmark-relative log returns of a weighted portfolio.
 
+use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use polars::datatypes::AnyValue;
@@ -24,19 +24,15 @@ pub(crate) struct PortfolioBetaReport {
     pub(crate) data_age_hours: i64,
 }
 
-#[instrument(skip_all, fields(data_dir = %data_dir.display()))]
+#[instrument(skip_all)]
 pub(crate) async fn compute_portfolio_beta_report(
-    data_dir: &Path,
+    pool: &PgPool,
     weights: &[(String, f64)],
     benchmark_ticker: &str,
 ) -> Result<PortfolioBetaReport, ReturnsError> {
-    let path = daily_candles_path(data_dir);
-    let df = crate::dataframe::read_csv(path.clone()).await?;
-
-    let Some(df) = df else {
-        return Err(ReturnsError::NoData { path });
-    };
-
+    let df = crate::candle::read(pool, Timeframe::OneDay, None)
+        .await?
+        .ok_or(ReturnsError::NoData { interval: "1d" })?;
     // Archive tickers preserve exchange-native casing (`kPEPE`); portfolio
     // weights and the benchmark arrive as uppercase CCXT bases (`KPEPE`).
     // Normalize both sides so joins stay case-insensitive.
@@ -101,11 +97,6 @@ pub(super) fn compute_beta_from_log_returns(
     let beta = cov / var_b;
     info!(beta = beta, "portfolio beta calculated");
     Ok(Some(beta))
-}
-
-/// Path of the daily candles file relative to the data directory.
-pub(super) fn daily_candles_path(data_dir: &Path) -> std::path::PathBuf {
-    data_dir.join(Timeframe::OneDay.file_name())
 }
 
 fn data_age_hours_at(df: &DataFrame, now: DateTime<Utc>) -> Result<i64, ReturnsError> {
@@ -441,8 +432,7 @@ mod tests {
     use super::*;
     use polars::prelude::df;
     use proptest::prelude::*;
-    use std::fs;
-    use tempfile::TempDir;
+
     use tracing_test::traced_test;
 
     proptest! {
@@ -477,17 +467,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn daily_candles_path_uses_ohlcv_1d() {
-        let dir = TempDir::new().unwrap();
-        let path = daily_candles_path(dir.path());
-        assert!(path.ends_with("ohlcv_1d.csv"));
-    }
-
     #[tokio::test]
     async fn compute_portfolio_beta_errors_when_daily_candles_file_missing() {
-        let dir = TempDir::new().unwrap();
-        let result = compute_portfolio_beta_report(dir.path(), &[], "BTC").await;
+        let pool = crate::persistence::test_pool().await;
+        let result = compute_portfolio_beta_report(&pool, &[], "BTC").await;
         assert!(matches!(result, Err(ReturnsError::NoData { .. })));
     }
 
@@ -717,15 +700,12 @@ mod tests {
     #[traced_test]
     #[tokio::test]
     async fn compute_portfolio_beta_matches_manual_beta_for_ohlcv_1d_data() {
-        let tmp_dir = TempDir::new().unwrap();
-        let src = Path::new("fixtures/ohlcv_1d_beta.csv");
-        let dst = tmp_dir.path().join("ohlcv_1d.csv");
-        fs::copy(src, &dst).unwrap();
+        let pool = crate::candle::fixture_pool().await;
 
         // 60% long BTC, 40% short ETH, benchmark BTC
         let weights = [("BTC".to_string(), 0.6_f64), ("ETH".to_string(), -0.4_f64)];
 
-        let report = compute_portfolio_beta_report(tmp_dir.path(), &weights, "BTC")
+        let report = compute_portfolio_beta_report(&pool, &weights, "BTC")
             .await
             .unwrap()
             .beta;

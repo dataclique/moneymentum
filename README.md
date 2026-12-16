@@ -8,6 +8,22 @@ before executing. Manage factor exposures, not symbols. Most crypto holders
 cannot answer basic questions about their portfolio's factor exposure;
 Moneymentum makes those exposures legible and adjustable.
 
+## Local database
+
+Enter the development shell and run `devenv up`. Leave it running while you use
+the backend or run Rust tests. PostgreSQL 17 listens on a private Unix socket in
+the checkout. The shell sets `PGHOST`, `DATABASE_URL` and `TEST_DATABASE_URL`.
+Connect with `psql -X -U moneymentum -d moneymentum`.
+
+The first start provisions separate `moneymentum` and `moneymentum_test`
+databases. Server and ingest startup apply the Event Sorcery and application
+migrations. The cutover starts empty and leaves existing SQLite files untouched.
+Hyperliquid candles are retained as events per interval. PostgreSQL updates
+`candle_projection` in the append transaction. To rebuild this read model from
+events, run `SELECT rebuild_candle_projection();`. Funding follows the same
+pattern with `funding_projection` and `SELECT rebuild_funding_projection();`.
+Ingestion does not require a data directory.
+
 ## Status
 
 - **+ Sleeve** in Portfolio creates target baskets with wallet sync. See
@@ -17,7 +33,7 @@ Moneymentum makes those exposures legible and adjustable.
   does not place orders or import live positions.
 - **Frontend prototype** at `/prototype`: design reference for the target UI.
 - **Backend** (active development): Rust + Axum API, Polars analytics,
-  SQLite-backed ingestion runs and job queue. Ingests Hyperliquid
+  PostgreSQL-backed ingestion runs and job queue. Ingests Hyperliquid
   open-high-low-close-volume (OHLCV) and funding rates on a built-in schedule
   (and on demand via
   `cargo run --bin moneymentum-ingest -- --config
@@ -130,13 +146,26 @@ the API, production configuration and frontend together. Profile rollback does
 not undo database writes. Use `nix run .#rekey` to update application secret
 recipients.
 
-## Portfolio sleeves
+## Market data ingestion
 
 The backend checks 15m, 1h, 1d and 1w candles and hourly funding at startup and
 every minute. Missing or stale archives and interrupted jobs use the same Apalis
 queue as scheduled ingestion. A running job owns its interval. Retry attempts
 wait five minutes from the previous start unless it was abandoned. The sleeve
 panel polls for missing daily candles and funding automatically.
+
+### Reading ingestion logs
+
+- Is this a historical backfill or an hourly update? The ingestion plan splits
+  markets into already current, backfill (no checkpoint or forced history), and
+  incremental (refresh from a checkpoint).
+- What has reached PostgreSQL? Ingestion progress counts markets only after
+  their batches commit. Row counts include overlapping observations.
+- What remains after a timeout? The interruption summary counts markets without
+  a confirmed commit. Recovery checks the stored timestamps again, so the next
+  plan can skip markets already current.
+
+## Portfolio sleeves
 
 Portfolio is a research scratchpad. Select **+ Sleeve**, set gross USD and
 allocate a percentage. Search for a contract, toggle Long or Short, and enter a
@@ -149,13 +178,13 @@ contracts block Pear saves.
 
 **Connect wallet** opens the wallet picker, requests a signature for a
 single-use challenge and continues to Pear authorization. **Sync draft to
-Moneymentum** in the portfolio menu writes a SQLite revision. **Load Moneymentum
-draft** retrieves the synced revision. Export local changes before reloading a
-conflicting version. Local drafts use separate browser storage per wallet.
-Import guest or legacy drafts explicitly. For HTTPS set the service environment
-variable `MONEYMENTUM_ORIGIN` to the exact public origin without a trailing
-slash. Loopback HTTP works in development. The backend applies the additive
-sleeve migration on startup. Previous binaries can ignore these tables.
+Moneymentum** in the portfolio menu writes a PostgreSQL revision. **Load
+Moneymentum draft** retrieves the synced revision. Export local changes before
+reloading a conflicting version. Local drafts use separate browser storage per
+wallet. Import guest or legacy drafts explicitly. For HTTPS set the service
+environment variable `MONEYMENTUM_ORIGIN` to the exact public origin without a
+trailing slash. Loopback HTTP works in development. The backend applies the
+PostgreSQL migrations on startup.
 
 **Optimize** estimates market and para:2Y betas jointly using matched completed
 daily simple returns with an intercept. Rates exposure is to the contract

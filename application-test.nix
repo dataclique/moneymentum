@@ -13,6 +13,9 @@ let
 in
 assert cfg.systemd.services ? moneymentum;
 assert service.serviceConfig.User == "moneymentum";
+assert cfg.services.postgresql.enable;
+assert builtins.elem "moneymentum" cfg.services.postgresql.ensureDatabases;
+assert builtins.elem "postgresql.service" service.requires;
 assert service.unitConfig.AssertPathIsMountPoint == "/mnt/data";
 assert
   service.unitConfig.ConditionPathExists == "/nix/var/nix/profiles/moneymentum/bin/moneymentum";

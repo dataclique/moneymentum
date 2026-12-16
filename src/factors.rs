@@ -46,8 +46,10 @@ pub(crate) enum ReturnsError {
     Polars(#[from] polars::prelude::PolarsError),
     #[error(transparent)]
     Join(#[from] tokio::task::JoinError),
-    #[error("no candle data at {path}")]
-    NoData { path: std::path::PathBuf },
+    #[error(transparent)]
+    Candle(#[from] crate::candle::CandleError),
+    #[error("no candle data for {interval}")]
+    NoData { interval: &'static str },
     #[error("daily candle data has no timestamps")]
     NoTimestamps,
     #[error("invalid candle timestamp: {timestamp}")]

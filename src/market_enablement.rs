@@ -9,7 +9,7 @@
 use std::fmt::{self, Display};
 use std::str::FromStr;
 
-use event_sorcery::{Column, DomainEvent, EventSourced, JobQueue, Nil, Table};
+use event_sorcery::{Column, CompactionPolicy, DomainEvent, Effect, EventSourced, Nil, Table, fx};
 use serde::{Deserialize, Serialize};
 
 use crate::finance::Symbol;
@@ -116,6 +116,7 @@ pub(crate) enum MarketEnablementError {
     AlreadyEnabled,
 }
 
+#[async_trait::async_trait]
 impl EventSourced for MarketEnablement {
     type Id = MarketId;
     type Event = MarketEnablementEvent;
@@ -125,7 +126,8 @@ impl EventSourced for MarketEnablement {
     type Materialized = Table;
 
     const AGGREGATE_TYPE: &'static str = "MarketEnablement";
-    const PROJECTION: Table = Table("market_enablement_view");
+    const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
+    const MATERIALIZED_VIEW: Table = Table("market_enablement_view");
     const SCHEMA_VERSION: u64 = 1;
     const SNAPSHOT_SIZE: usize = 1;
 
@@ -147,13 +149,12 @@ impl EventSourced for MarketEnablement {
         }))
     }
 
-    fn initialize(
+    async fn initialize(
         command: MarketEnablementCommand,
-        _jobs: &mut JobQueue<Self::Jobs>,
-    ) -> Result<Vec<MarketEnablementEvent>, MarketEnablementError> {
+    ) -> Result<Effect<Self>, MarketEnablementError> {
         match command {
             MarketEnablementCommand::Disable { reason } => {
-                Ok(vec![MarketEnablementEvent::DisabledByOperator { reason }])
+                fx(vec![MarketEnablementEvent::DisabledByOperator { reason }])
             }
             // A market with no stream is enabled by default, so Enable is a
             // no-op that has nothing to record -- refuse it like enabling an
@@ -162,11 +163,10 @@ impl EventSourced for MarketEnablement {
         }
     }
 
-    fn transition(
+    async fn transition(
         &self,
         command: MarketEnablementCommand,
-        _jobs: &mut JobQueue<Self::Jobs>,
-    ) -> Result<Vec<MarketEnablementEvent>, MarketEnablementError> {
+    ) -> Result<Effect<Self>, MarketEnablementError> {
         match (command, self.status) {
             (MarketEnablementCommand::Disable { .. }, MarketStatus::Disabled) => {
                 Err(MarketEnablementError::AlreadyDisabled)
@@ -175,10 +175,10 @@ impl EventSourced for MarketEnablement {
                 Err(MarketEnablementError::AlreadyEnabled)
             }
             (MarketEnablementCommand::Disable { reason }, MarketStatus::Enabled) => {
-                Ok(vec![MarketEnablementEvent::DisabledByOperator { reason }])
+                fx(vec![MarketEnablementEvent::DisabledByOperator { reason }])
             }
             (MarketEnablementCommand::Enable, MarketStatus::Disabled) => {
-                Ok(vec![MarketEnablementEvent::EnabledByOperator])
+                fx(vec![MarketEnablementEvent::EnabledByOperator])
             }
         }
     }
@@ -197,10 +197,10 @@ pub(crate) const ENABLEMENT_STATUS: Column = Column("status");
 
 #[cfg(test)]
 mod tests {
+    use postgr_es::PostgresBackend;
     use std::sync::Arc;
 
     use event_sorcery::{LifecycleError, StoreBuilder, TestHarness};
-    use sqlx::sqlite::SqlitePoolOptions;
 
     use super::*;
 
@@ -219,7 +219,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabling_an_enabled_market_emits_disabled() {
-        TestHarness::<MarketEnablement>::with()
+        TestHarness::<MarketEnablement>::new()
             .given(vec![
                 MarketEnablementEvent::DisabledByOperator { reason: None },
                 MarketEnablementEvent::EnabledByOperator,
@@ -235,7 +235,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabling_an_already_disabled_market_is_refused() {
-        let error = TestHarness::<MarketEnablement>::with()
+        let error = TestHarness::<MarketEnablement>::new()
             .given(vec![MarketEnablementEvent::DisabledByOperator {
                 reason: None,
             }])
@@ -251,7 +251,7 @@ mod tests {
 
     #[tokio::test]
     async fn enabling_an_already_enabled_market_is_refused() {
-        let error = TestHarness::<MarketEnablement>::with()
+        let error = TestHarness::<MarketEnablement>::new()
             .given(vec![
                 MarketEnablementEvent::DisabledByOperator { reason: None },
                 MarketEnablementEvent::EnabledByOperator,
@@ -268,7 +268,7 @@ mod tests {
 
     #[tokio::test]
     async fn enabling_a_market_with_no_stream_is_refused() {
-        let error = TestHarness::<MarketEnablement>::with()
+        let error = TestHarness::<MarketEnablement>::new()
             .given(vec![])
             .when(MarketEnablementCommand::Enable)
             .await
@@ -282,13 +282,11 @@ mod tests {
 
     #[tokio::test]
     async fn enablement_view_status_column_filters_disabled_markets() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect(":memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        let (store, projection) = StoreBuilder::<MarketEnablement>::new(pool.clone())
+        let pool = crate::persistence::test_pool().await;
+        let (store, projection) =
+            StoreBuilder::<MarketEnablement, _>::with_backend(PostgresBackend {
+                pool: pool.clone(),
+            })
             .build()
             .await
             .unwrap();
@@ -324,18 +322,15 @@ mod tests {
 
     #[tokio::test]
     async fn enablement_snapshot_persists_the_latest_status() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect(":memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::persistence::test_pool().await;
         let store = Arc::new(
-            StoreBuilder::<MarketEnablement>::new(pool.clone())
-                .build()
-                .await
-                .unwrap()
-                .0,
+            StoreBuilder::<MarketEnablement, _>::with_backend(PostgresBackend {
+                pool: pool.clone(),
+            })
+            .build()
+            .await
+            .unwrap()
+            .0,
         );
 
         let market_id = MarketId::new(VenueRef::Hyperliquid, Symbol::from_raw("BTC"));
@@ -361,8 +356,8 @@ mod tests {
             .unwrap();
 
         let payload: String = sqlx::query_scalar(
-            "SELECT payload FROM snapshots
-             WHERE aggregate_type = 'MarketEnablement' AND aggregate_id = ?1",
+            "SELECT payload::text FROM snapshots
+             WHERE aggregate_type = 'MarketEnablement' AND aggregate_id = $1",
         )
         .bind(market_id.to_string())
         .fetch_one(&pool)

@@ -49,15 +49,6 @@ pub(crate) enum DeriveInstrumentType {
     Perp,
 }
 
-impl DeriveInstrumentType {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Option => "option",
-            Self::Perp => "perp",
-        }
-    }
-}
-
 /// Strike parsed from Derive's decimal string at the HTTP boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(transparent)]
@@ -77,10 +68,6 @@ impl Strike {
         }
 
         Ok(Self(strike))
-    }
-
-    pub(crate) const fn get(self) -> f64 {
-        self.0
     }
 }
 
@@ -494,8 +481,8 @@ mod tests {
     fn strike_parse_preserves_finite_decimal_values() {
         for (raw, expected) in [("0.25", 0.25_f64), ("2000", 2000.0), ("50000.5", 50000.5)] {
             let strike = Strike::parse(raw).unwrap();
-            assert_eq!(strike.get().to_bits(), expected.to_bits());
-            assert!(strike.get().is_finite());
+            assert_eq!(strike.0.to_bits(), expected.to_bits());
+            assert!(strike.0.is_finite());
         }
     }
 

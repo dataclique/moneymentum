@@ -1,9 +1,11 @@
+use crate::persistence::{Projection, Store};
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
-use event_sorcery::{Projection, Store, StoreBuilder};
+use event_sorcery::StoreBuilder;
+use postgr_es::PostgresBackend;
 use rust_decimal_macros::dec;
-use sqlx::SqlitePool;
-use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::PgPool;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -125,37 +127,28 @@ pub(crate) async fn test_services() -> IngestionServices {
     test_services_with_hyperliquid(Arc::new(MockHyperliquid::without_call_counter())).await
 }
 
-async fn in_memory_sqlite_pool() -> SqlitePool {
-    SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect(":memory:")
-        .await
-        .unwrap()
-}
-
-fn unique_test_data_dir() -> std::path::PathBuf {
-    tempfile::tempdir().expect("test data dir").keep()
-}
-
 pub(crate) async fn test_services_with_hyperliquid(
     hyperliquid: Arc<dyn Hyperliquid>,
 ) -> IngestionServices {
-    let pool = in_memory_sqlite_pool().await;
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let pool = crate::persistence::test_pool().await;
     let (market_catalog, market_catalog_projection) =
-        StoreBuilder::<MarketCatalog>::new(pool.clone())
+        StoreBuilder::<MarketCatalog, _>::with_backend(PostgresBackend { pool: pool.clone() })
             .build()
             .await
             .unwrap();
-    let (_enablement, market_enablement_projection) = StoreBuilder::<MarketEnablement>::new(pool)
-        .build()
-        .await
-        .unwrap();
+    let (_enablement, market_enablement_projection) =
+        StoreBuilder::<MarketEnablement, _>::with_backend(PostgresBackend { pool: pool.clone() })
+            .build()
+            .await
+            .unwrap();
 
     IngestionServices {
+        candles: crate::candle::CandleStore::new(pool.clone()).await.unwrap(),
         history_mode: HistoryMode::Incremental,
         hyperliquid,
-        data_dir: unique_test_data_dir(),
+        funding: crate::funding::FundingStore::new(pool.clone())
+            .await
+            .unwrap(),
         max_concurrent_requests: 10,
         market_catalog,
         market_catalog_projection,
@@ -178,14 +171,14 @@ pub(crate) fn job_context(
 pub(crate) async fn ingestion_store() -> (
     Arc<Store<IngestionRun>>,
     Arc<Projection<IngestionRun>>,
-    SqlitePool,
+    PgPool,
 ) {
-    let pool = in_memory_sqlite_pool().await;
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    let (store, projection) = StoreBuilder::<IngestionRun>::new(pool.clone())
-        .build()
-        .await
-        .unwrap();
+    let pool = crate::persistence::test_pool().await;
+    let (store, projection) =
+        StoreBuilder::<IngestionRun, _>::with_backend(PostgresBackend { pool: pool.clone() })
+            .build()
+            .await
+            .unwrap();
     (store, projection, pool)
 }
 

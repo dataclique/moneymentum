@@ -19,10 +19,27 @@ in
     group = "moneymentum";
   };
 
+  services.postgresql = {
+    enable = true;
+    package = pkgs.postgresql_17;
+    enableTCPIP = false;
+    ensureDatabases = [ "moneymentum" ];
+    ensureUsers = [
+      {
+        name = "moneymentum";
+        ensureDBOwnership = true;
+      }
+    ];
+  };
+
   systemd.services.moneymentum = {
     description = "Moneymentum API";
     wantedBy = [ "multi-user.target" ];
-    after = [ "network-online.target" ];
+    requires = [ "postgresql.service" ];
+    after = [
+      "network-online.target"
+      "postgresql.service"
+    ];
     wants = [ "network-online.target" ];
     unitConfig = {
       RequiresMountsFor = "/mnt/data";

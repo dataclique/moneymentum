@@ -75,7 +75,6 @@
         cargoClippyHook = pkgs.writeShellScript "moneymentum-cargo-clippy" ''
           set -euo pipefail
           export RUSTFLAGS="-D warnings"
-          export DATABASE_URL="''${DATABASE_URL:-sqlite::memory:}"
           export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
           export NIX_SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
           export FUND_IDL="${fund.packages.${system}.idl}/idl/fund.json"
@@ -169,7 +168,7 @@
           cacert
           openssl.dev
           pkg-config
-          sqlite.dev
+          postgresql_17
         ];
 
         frontendShell = devenv.lib.mkShell {
@@ -225,11 +224,40 @@
                 };
               };
 
-              # DATABASE_URL is read by sqlx for compile-time query verification
-              # and by migration tooling. Runtime config uses database_url.
-              # PATH so git-hooks:install finds git (common macOS paths; profile has git too).
+              services.postgres = {
+                enable = true;
+                package = pkgs.postgresql_17;
+                listen_addresses = "";
+                initdbArgs = [
+                  "--locale=C"
+                  "--encoding=UTF8"
+                  "--auth-local=trust"
+                  "--auth-host=reject"
+                ];
+                settings = {
+                  unix_socket_permissions = "0700";
+                  log_destination = "stderr";
+                  log_statement = "mod";
+                  log_min_duration_statement = 250;
+                  log_parameter_max_length = 0;
+                  log_parameter_max_length_on_error = 0;
+                  log_line_prefix = "%m [%p] %d ";
+                };
+                initialDatabases = [
+                  {
+                    name = "moneymentum";
+                    user = "moneymentum";
+                  }
+                  {
+                    name = "moneymentum_test";
+                    user = "moneymentum";
+                  }
+                ];
+              };
+
               env = {
-                DATABASE_URL = "sqlite:./moneymentum.db?mode=rwc";
+                DATABASE_URL = "postgresql:///moneymentum?user=moneymentum&host=${config.env.PGHOST}";
+                TEST_DATABASE_URL = "postgresql:///moneymentum_test?user=moneymentum&host=${config.env.PGHOST}";
                 PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
                 # The fund program's Anchor IDL, for generating client
                 # bindings (anchor-lang declare_program! reads it at

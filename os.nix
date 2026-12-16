@@ -22,6 +22,8 @@ let
       description = "moneymentum ${cfg.bin} (${name})";
 
       wantedBy = [ ];
+      requires = [ "postgresql.service" ];
+      after = [ "postgresql.service" ];
 
       restartIfChanged = false;
       stopIfChanged = false;
@@ -212,7 +214,22 @@ in
   users.groups.warehouse = { };
   programs.bash.interactiveShellInit = "set -o vi";
 
-  systemd.services = lib.mapAttrs mkService enabledServices;
+  services.postgresql = {
+    enable = true;
+    package = pkgs.postgresql_17;
+    enableTCPIP = false;
+    ensureDatabases = builtins.attrNames enabledServices;
+    ensureUsers = [ { name = "moneymentum"; } ];
+  };
+
+  systemd.services = lib.mapAttrs mkService enabledServices // {
+    postgresql.postStart = lib.mkAfter (
+      lib.concatMapStringsSep "\n" (name: ''
+        psql -v ON_ERROR_STOP=1 -d "${name}" -c 'GRANT CREATE, USAGE ON SCHEMA public TO moneymentum'
+      '') (builtins.attrNames enabledServices)
+    );
+
+  };
 
   systemd.tmpfiles.rules =
     let

@@ -1,17 +1,13 @@
-//! Funding rate types and conversion to `DataFrame`.
-//!
-//! This module defines the [`FundingRate`] domain type and converts it to a
-//! Polars `DataFrame` for persistence. Generic `DataFrame` operations live in
-//! [`crate::dataframe`].
-
-use crate::dataframe::read_csv;
+//! Hyperliquid funding settlement events and their PostgreSQL read models.
+mod stream;
 use chrono::{DateTime, Utc};
 use polars::prelude::{DataFrame, PolarsError, df};
 use rust_decimal::Decimal;
-use std::collections::BTreeMap;
-use std::path::Path;
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+pub(crate) use stream::FundingStore;
+
 use thiserror::Error;
-use tracing::{debug, instrument};
 
 use crate::dataframe::DataFrameError;
 use crate::finance::ArchiveTicker;
@@ -21,12 +17,14 @@ pub(crate) enum FundingError {
     #[error(transparent)]
     Polars(#[from] PolarsError),
     #[error(transparent)]
-    DataFrame(#[from] DataFrameError),
+    Database(#[from] sqlx::Error),
+    #[error("funding event store: {0}")]
+    Store(String),
     #[error(transparent)]
     Join(#[from] tokio::task::JoinError),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct FundingRate {
     pub(crate) timestamp: DateTime<Utc>,
     pub(crate) rate: Decimal,
@@ -34,135 +32,107 @@ pub(crate) struct FundingRate {
     pub(crate) symbol: ArchiveTicker,
 }
 
-#[instrument(skip_all, fields(count = rates.len()))]
-pub(crate) async fn funding_rates_to_dataframe(
-    rates: Vec<FundingRate>,
-) -> Result<DataFrame, FundingError> {
-    tokio::task::spawn_blocking(move || {
-        use rust_decimal::prelude::ToPrimitive;
-
-        debug!("converting funding rates to dataframe");
-        // ISO 8601 format to match Python pipeline output
-        let timestamps: Vec<String> = rates
-            .iter()
-            .map(|rate| rate.timestamp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
-            .collect();
-
-        // Convert Decimal to f64 for CSV storage (polars doesn't support Decimal natively)
-        let funding_rates: Vec<f64> = rates
-            .iter()
-            .map(|r| r.rate.to_f64().unwrap_or(0.0))
-            .collect();
-        let symbols: Vec<&str> = rates.iter().map(|rate| rate.symbol.as_str()).collect();
-
-        Ok(df! {
-            "timestamp" => timestamps,
-            "funding_rate" => funding_rates,
-            "symbol" => symbols,
-        }?)
-    })
-    .await?
+pub(crate) async fn checkpoints(pool: &PgPool) -> Result<DataFrame, FundingError> {
+    let rows:Vec<(String,DateTime<Utc>)> = sqlx::query_as(
+        "SELECT symbol,max(settled_at) FROM funding_projection WHERE settled_at<=now() GROUP BY symbol"
+    ).fetch_all(pool).await?;
+    let (symbols, timestamps): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .map(|(symbol, t)| (symbol, t.to_rfc3339()))
+        .unzip();
+    Ok(df! {"symbol"=>symbols,"timestamp"=>timestamps}?)
 }
 
-/// Funding for a UTC candle settles at 01:00 through the following midnight.
-pub(crate) async fn daily_totals(
-    dir: &Path,
-    days: u32,
-) -> Result<Vec<(String, i64, f64)>, DataFrameError> {
-    let Some(frame) = read_csv(dir.join(file_name())).await? else {
-        return Ok(Vec::new());
+pub(crate) async fn read(
+    pool: &PgPool,
+    latest_only: bool,
+) -> Result<Option<DataFrame>, DataFrameError> {
+    let query = if latest_only {
+        "SELECT DISTINCT ON (symbol) settled_at,rate::float8,symbol FROM funding_projection ORDER BY symbol,settlement_hour DESC"
+    } else {
+        "SELECT settled_at,rate::float8,symbol FROM funding_projection ORDER BY settlement_hour,symbol"
     };
+    let rows: Vec<(DateTime<Utc>, f64, String)> = sqlx::query_as(query).fetch_all(pool).await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
     tokio::task::spawn_blocking(move || {
-        let end = Utc::now().timestamp().div_euclid(86400);
-        let start = end - i64::from(days.min(5000));
-        let cutoff = (Utc::now().date_naive() - chrono::Duration::days(i64::from(days.min(5000))))
-            .to_string();
-        let stamps = frame.column("timestamp")?.str()?;
-        let symbols = frame.column("symbol")?.str()?;
-        let rates = frame.column("funding_rate")?.f64()?;
-        let mut hours = BTreeMap::new();
-        for ((stamp, symbol), rate) in stamps.into_iter().zip(symbols).zip(rates) {
-            let (Some(stamp), Some(symbol), Some(rate)) = (stamp, symbol, rate) else {
-                continue;
-            };
-            if stamp < cutoff.as_str() || !rate.is_finite() {
-                continue;
-            }
-            let Ok(time) = DateTime::parse_from_rfc3339(stamp) else {
-                continue;
-            };
-            let hour = time.timestamp().div_euclid(3600) - 1;
-            let day = hour.div_euclid(24);
-            if (start..end).contains(&day) {
-                let bucket = hours.entry((symbol, day)).or_insert([None; 24]);
-                if let Ok(index) = usize::try_from(hour.rem_euclid(24))
-                    && let Some(slot) = bucket.get_mut(index)
-                {
-                    *slot = Some(rate);
-                }
-            }
+        let mut stamps = Vec::with_capacity(rows.len());
+        let mut rates = Vec::with_capacity(rows.len());
+        let mut symbols = Vec::with_capacity(rows.len());
+        for (t, r, s) in rows {
+            stamps.push(t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            rates.push(r);
+            symbols.push(s);
         }
-        Ok(hours
-            .into_iter()
-            .filter_map(|((symbol, day), values)| {
-                Some((
-                    symbol.to_owned(),
-                    day,
-                    values.into_iter().sum::<Option<f64>>()?,
-                ))
-            })
-            .collect())
+        Ok(Some(
+            df! {"timestamp"=>stamps,"funding_rate"=>rates,"symbol"=>symbols}?,
+        ))
     })
     .await?
 }
 
-pub(crate) fn file_name() -> &'static str {
-    "funding_rate1h.csv"
+/// A UTC day's funding runs from 01:00 through the following midnight.
+pub(crate) async fn daily_totals(
+    pool: &PgPool,
+    days: u32,
+) -> Result<Vec<(String, i64, f64)>, sqlx::Error> {
+    let end = Utc::now().timestamp().div_euclid(86400) * 24;
+    sqlx::query_as(
+        "SELECT symbol,(settlement_hour-1)/24 AS day,sum(rate)::float8
+        FROM funding_projection WHERE settlement_hour > $1 AND settlement_hour <= $2
+        GROUP BY symbol, day HAVING count(*)=24 ORDER BY symbol, day",
+    )
+    .bind(end - i64::from(days.min(5000)) * 24)
+    .bind(end)
+    .fetch_all(pool)
+    .await
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::TimeZone;
-    use rust_decimal_macros::dec;
-    use tracing::Level;
-    use tracing_test::traced_test;
-
-    use crate::{finance, logs_contain_at};
-
-    fn sample_rates() -> Vec<FundingRate> {
-        vec![
-            FundingRate {
-                timestamp: Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
-                rate: dec!(0.0001),
-                symbol: finance::archive_base_ticker("BTC"),
-            },
-            FundingRate {
-                timestamp: Utc.with_ymd_and_hms(2024, 1, 1, 1, 0, 0).unwrap(),
-                rate: dec!(0.0002),
-                symbol: finance::archive_base_ticker("ETH"),
-            },
-        ]
+pub(crate) async fn fixture(pool: &PgPool, fixture: &str) {
+    let store = FundingStore::new(pool.clone()).await.unwrap();
+    for line in fixture.lines().skip(1) {
+        let fields: Vec<_> = line.trim().split(',').collect();
+        store
+            .record(vec![FundingRate {
+                timestamp: fields[0].parse().unwrap(),
+                symbol: crate::finance::archive_base_ticker(fields[1]),
+                rate: fields[2].parse().unwrap(),
+            }])
+            .await
+            .unwrap();
     }
+}
 
-    #[traced_test]
-    #[tokio::test]
-    async fn funding_rates_to_dataframe_produces_correct_output() {
-        let rates = sample_rates();
-        let df = funding_rates_to_dataframe(rates).await.unwrap();
-
-        let columns = df.get_column_names();
-        assert!(columns.iter().any(|column| column.as_str() == "timestamp"));
-        assert!(
-            columns
-                .iter()
-                .any(|column| column.as_str() == "funding_rate")
-        );
-        assert!(columns.iter().any(|column| column.as_str() == "symbol"));
-        assert_eq!(df.height(), 2);
-        assert!(logs_contain_at(
-            Level::DEBUG,
-            &["converting funding rates to dataframe"]
-        ));
-    }
+#[tokio::test]
+async fn daily_projection_requires_all_hours_and_replays_midnight_corrections() {
+    let pool = crate::persistence::test_pool().await;
+    let store = FundingStore::new(pool.clone()).await.unwrap();
+    let day = Utc::now().timestamp().div_euclid(86400) - 2;
+    let settlement = |hour: i64| FundingRate {
+        timestamp: DateTime::from_timestamp(day * 86400 + hour * 3600, 0).unwrap(),
+        symbol: crate::finance::archive_base_ticker("BTC"),
+        rate: Decimal::new(1, 4),
+    };
+    store
+        .record((0..24).map(settlement).collect())
+        .await
+        .unwrap();
+    assert_eq!(
+        daily_totals(&pool, 3).await.unwrap(),
+        Vec::<(String, i64, f64)>::new()
+    );
+    store.record(vec![settlement(24)]).await.unwrap();
+    let mut corrected = settlement(24);
+    corrected.timestamp += chrono::Duration::milliseconds(50);
+    corrected.rate = Decimal::new(2, 4);
+    store.record(vec![corrected]).await.unwrap();
+    let expected = vec![("BTC".to_owned(), day, 0.0025)];
+    assert_eq!(daily_totals(&pool, 3).await.unwrap(), expected);
+    sqlx::query("SELECT rebuild_funding_projection()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(daily_totals(&pool, 3).await.unwrap(), expected);
 }

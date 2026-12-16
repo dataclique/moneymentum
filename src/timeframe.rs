@@ -78,15 +78,6 @@ impl Timeframe {
         }
     }
 
-    pub(crate) fn file_name(self) -> &'static str {
-        match self {
-            Self::FifteenMin => "ohlcv_15m.csv",
-            Self::OneHour => "ohlcv_1h.csv",
-            Self::OneDay => "ohlcv_1d.csv",
-            Self::OneWeek => "ohlcv_1w.csv",
-        }
-    }
-
     /// Number of candles spanning roughly 24 hours, used to sum trailing 24h
     /// volume. Weekly candles are coarser than a day, so it is 1 (the latest
     /// weekly candle's volume).

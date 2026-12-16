@@ -1,5 +1,5 @@
 //! Carry factor: the latest signed funding rate per asset, joined into the
-//! per-ticker factor scores from `funding_rate1h.csv`.
+//! per-ticker factor scores from the funding projection.
 
 use polars::prelude::{
     DataFrame, DataType, IntoLazy, JoinArgs, JoinType, NULL, PolarsError, SortMultipleOptions, col,

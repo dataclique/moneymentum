@@ -2,11 +2,14 @@ import { screen } from "@solidjs/testing-library"
 import type { ParentProps } from "solid-js"
 import { afterEach, expect, it, vi } from "vitest"
 
+import { deriveOptionsBaseUrl } from "./components/derive-options/deriveOptionsBaseUrl"
+
 const mountedApplication = vi.hoisted(() => {
   const lifecycle: { dispose?: () => void } = {}
   return lifecycle
 })
 
+vi.mock("./pages/Portfolio", () => ({ default: () => <p>Portfolio loaded</p> }))
 // Keep the real entrypoint and router; replace unrelated page/layout contents.
 vi.mock("./App", () => {
   const layout = (props: ParentProps) => <>{props.children}</>
@@ -36,6 +39,7 @@ let root: HTMLDivElement | undefined
 afterEach(() => {
   mountedApplication.dispose?.()
   root?.remove()
+  vi.unstubAllEnvs()
   vi.restoreAllMocks()
 })
 
@@ -48,4 +52,23 @@ it("opens the token route with the configured 1h timeframe", async () => {
   await import("./main")
 
   expect(await screen.findByTestId("token-timeframe")).toHaveTextContent(/^1h$/)
+})
+it("keeps options requests below the app mount", () => {
+  vi.stubEnv("BASE_URL", "/moneymentum/")
+  vi.stubEnv("VITE_DERIVE_SERVER_URL", "")
+  expect(deriveOptionsBaseUrl()).toBe("/moneymentum/api")
+})
+
+it("opens the portfolio inside the configured mount", async () => {
+  vi.stubEnv("BASE_URL", "/moneymentum/")
+  window.history.replaceState(null, "", "/moneymentum/")
+  root = document.createElement("div")
+  root.id = "root"
+  document.body.append(root)
+  vi.resetModules()
+  await import("./main")
+  await vi.waitFor(() => {
+    expect(window.location.pathname).toBe("/moneymentum/portfolio")
+    expect(root).toHaveTextContent("Portfolio loaded")
+  })
 })

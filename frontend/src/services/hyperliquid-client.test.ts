@@ -245,6 +245,21 @@ describe("HyperliquidClient", () => {
     }
   })
 
+  it("keeps both info and exchange requests under the app mount", () => {
+    vi.stubEnv("BASE_URL", "/moneymentum/")
+    try {
+      expect(hyperliquidInfoUrl("mainnet")).toBe("/moneymentum/hl/info")
+      expect(hyperliquidInfoUrl("testnet")).toBe("/moneymentum/hl-testnet/info")
+      new HyperliquidClient(credentials, "testnet")
+      expect(mockExchange.urls["api"]).toMatchObject({
+        public: "/moneymentum/hl-testnet",
+        private: "/moneymentum/hl-testnet",
+      })
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it("enables sandbox mode on testnet", () => {
     new HyperliquidClient(credentials, "testnet")
     expect(mockExchange.setSandboxMode).toHaveBeenCalledWith(true)

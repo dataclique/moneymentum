@@ -80,7 +80,7 @@ export const fetchWalletPerformance = (
   signal?: AbortSignal,
 ): Effect.Effect<WalletPerformanceCache, PerformanceCacheReadFailure> =>
   fetchJson<WalletPerformanceCache>(
-    `/api/performance/${encodeURIComponent(walletAddress)}`,
+    `${import.meta.env.BASE_URL}api/performance/${encodeURIComponent(walletAddress)}`,
     { signal },
   )
 
@@ -91,7 +91,7 @@ export const upsertVenuePerformance = (
   signal?: AbortSignal,
 ): Effect.Effect<VenuePerformanceSeries, PerformanceCacheWriteFailure> =>
   putJson<VenuePerformanceSeries>(
-    `/api/performance/${encodeURIComponent(walletAddress)}/${venue}`,
+    `${import.meta.env.BASE_URL}api/performance/${encodeURIComponent(walletAddress)}/${venue}`,
     body,
     { signal },
   )
@@ -102,7 +102,7 @@ export const refreshHyperliquidPerformance = (
   signal?: AbortSignal,
 ): Effect.Effect<VenuePerformanceSeries, PerformanceCacheWriteFailure> =>
   postJson<VenuePerformanceSeries>(
-    `/api/performance/${encodeURIComponent(walletAddress)}/hyperliquid/refresh?network=${networkMode}`,
+    `${import.meta.env.BASE_URL}api/performance/${encodeURIComponent(walletAddress)}/hyperliquid/refresh?network=${networkMode}`,
     {},
     { signal },
   )

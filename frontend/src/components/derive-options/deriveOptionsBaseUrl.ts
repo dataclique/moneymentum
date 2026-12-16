@@ -4,5 +4,5 @@ export const deriveOptionsBaseUrl = (): string => {
   if (typeof viteDeriveUrl === "string" && viteDeriveUrl.length > 0) {
     return viteDeriveUrl.replace(/\/$/, "")
   }
-  return "/api"
+  return `${import.meta.env.BASE_URL}api`
 }

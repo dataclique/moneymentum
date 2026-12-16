@@ -736,19 +736,6 @@ export const SleevePanel = (props: {
     if (mode === "optimize" && !s.sample) {
       throw Error(fit()?.message ?? "Waiting for daily returns.")
     }
-    if (
-      mode === "optimize" &&
-      s.legs.some(l => l.ticker === s.benchmark) &&
-      s.legs.some(l => l.ticker === "para:2Y") &&
-      s.legs.length > 2
-    ) {
-      const minima =
-        user() && total() ? (await inspect(s)).minima : s.legs.map(() => 1000)
-      const target = optimize(s, total(), "fractional", minima)
-      propose({ ...target, anchor: 0 })
-      describe([])
-      return
-    }
     if (mode === "optimize" && (!user() || !total())) {
       const result = total()
         ? plan(

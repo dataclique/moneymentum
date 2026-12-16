@@ -313,8 +313,28 @@ mod chase_tests {
             {"symbol":"ETH","mode":"QUANTITY","side":"BUY","amount":"2"}]
         }))
         .unwrap();
-        let detail = serde_json::json!({"status":"OPEN","position":{"origin":"PEAR","exposure":{"BTC":"+1","ETH":"-4"}}});
+        let detail = serde_json::json!({
+            "status": "OPEN",
+            "position": {
+                "id": "position1",
+                "origin": "PEAR",
+                "activeExecution": null,
+                "exposure": {"BTC": "+1", "ETH": "-4"}
+            },
+            "autoRebalance": []
+        });
         assert!(order.valid(true) && order.matches_position(&detail));
+        let busy = serde_json::json!({
+            "status": "OPEN",
+            "position": {
+                "id": "position1",
+                "origin": "PEAR",
+                "activeExecution": {"id": "exec1"},
+                "exposure": {"BTC": "+1", "ETH": "-4"}
+            },
+            "autoRebalance": []
+        });
+        assert!(!order.matches_position(&busy));
         order.legs[1].amount = "3".into();
         assert!(!order.matches_position(&detail));
         order.legs.pop();
@@ -339,8 +359,23 @@ mod chase_tests {
         order.deadline_sec = 1;
         assert!(!order.valid(false));
     }
+
+    #[test]
+    fn minimum_drift_pct_accepts_only_fractional_unit_bounds() {
+        assert!(super::is_valid_drift_fraction("0.0500"));
+        assert!(super::is_valid_drift_fraction("1.0000"));
+        assert!(!super::is_valid_drift_fraction("0"));
+        assert!(!super::is_valid_drift_fraction("-0.01"));
+        assert!(!super::is_valid_drift_fraction("5"));
+        assert!(!super::is_valid_drift_fraction("1.0001"));
+    }
 }
 const PEAR: &str = "https://pro-gateway.pearprotocol.io";
+
+/// Pear's `minimumDriftPct` parameter uses fractional units in `(0, 1]` (e.g. `0.05` = 5%).
+fn is_valid_drift_fraction(drift: &str) -> bool {
+    drift.parse::<f64>().is_ok_and(|n| n > 0. && n <= 1.)
+}
 
 impl Chase {
     fn path(&self, position: Option<Uuid>) -> String {
@@ -404,7 +439,7 @@ async fn trade_request(
             config,
             drift,
         } => {
-            if !drift.parse::<f64>().is_ok_and(|n| n > 0. && n <= 1.) {
+            if !is_valid_drift_fraction(&drift) {
                 return Err(BAD);
             }
             let initial = json!({"weightSource":"INITIAL_WEIGHT","positionId":position,"minimumDriftPct":drift});

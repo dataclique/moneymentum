@@ -21,7 +21,7 @@ const s = {
     rates: null,
   })),
 }
-import { scale } from "./chase"
+import { scale, drift } from "./chase"
 const position = {
   positionId: "p",
   origin: "PEAR",
@@ -54,4 +54,15 @@ it("rejects undersized legs, working orders and reversals", () => {
   expect(() =>
     scale({ ...position, activeExecution: {} }, 25, catalog, mids),
   ).toThrow()
+})
+
+it("returns Pear minimumDriftPct as a fraction in (0, 1]", () => {
+  // Gross = 2 * 100 + 6 * 50 = $500; with step 0.01 ($1 per BTC lot),
+  // short-adjusted $10 minimum is 11 lots = $11 (1100 cents);
+  // ceil(1100 * 100 / 500) / 10000 = 220 / 10000 = 0.0220 (2.20% as a fraction).
+  const unitCatalog = catalog.map(item => ({
+    ...item,
+    precision: { ...item.precision, quantity: { step: 0.01 } },
+  }))
+  expect(drift(position, unitCatalog, mids)).toBe("0.0220")
 })

@@ -2,16 +2,14 @@
 
 Work in small increments: define the outcome, write failing tests, implement,
 and verify. [AGENTS.md](./AGENTS.md) defines code style, exact quality commands,
-and version control. [SPEC.md](./SPEC.md) describes the target system;
-[ROADMAP.md](./ROADMAP.md) orders delivery.
+and version control. [SPEC.md](./SPEC.md) describes the target system.
 
 ## Planning and issue contracts
 
-Use [GitHub issues](https://github.com/dataclique/moneymentum/issues) as the
-backlog. Requirements and acceptance criteria live in issues, not Markdown story
-files. Use parent issues for larger outcomes and sub-issues for independently
-deliverable work. Reuse existing issues and retain their discussion, status, and
-PR links.
+GitHub issues own requirements, acceptance criteria, assignments and delivery
+relationships. Reuse the existing issue and preserve discussion and status.
+Maintainers set priority in GitHub. Keep planning history and tracker links out
+of repository files.
 
 Each issue describes the problem, relevant context, and observable acceptance
 criteria. Implementation decisions belong in the implementation work, not a
@@ -24,8 +22,8 @@ implementation. Do not silently expand scope; proposed adjacent work requires a
 scope decision or a separate issue. Refactoring must support the assigned
 outcome.
 
-The project owner sets priorities, reflected in the roadmap. Issue numbers do
-not imply priority, and backlog items are not a schedule.
+The project owner sets priorities. Issue numbers do not imply priority, and
+backlog items are not a schedule.
 
 Contributions are evaluated by scope, correctness, and verification, whether
 written manually or with AI assistance. No AI tool or harness is required.
@@ -70,15 +68,13 @@ deliverable issue corresponds to one PR; a larger parent may span several.
 Required prerequisite refactoring is a separate PR that lands first.
 
 - Every PR closes its problem issue and links the parent when applicable.
-- Link the issue and PR in the relevant roadmap checklist; the completion tick
-  lands with the implementing PR.
 - Explain the problem and approach using the repository's PR format. Internal
   refactors and migrations also identify purpose, risk, and rollback or
   migration considerations; use the appropriate category label.
 - Maintain the GitButler stack-navigation footer, refreshing it with
   `nix run .#pr-stack-footer` when a stack changes.
-- Keep README, SPEC, ROADMAP, issues, and contributor guidance consistent with
-  the change. Do not recreate an in-repository story index.
+- Keep README, SPEC, issues, and contributor guidance consistent with the
+  change. Do not recreate an in-repository story index.
 - Do not add generated-by or co-author credit for an agent.
 
 Maintainer review is required before merge.

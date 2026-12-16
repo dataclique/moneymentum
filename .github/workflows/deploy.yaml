@@ -6,99 +6,22 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
-  deploy:
+  shared-release:
     if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: shared-production
+    permissions:
+      contents: read
+      id-token: write
     concurrency:
-      # Shared with staging workflow -- deployServer touches staging too
-      group: deploy-production
+      group: moneymentum-shared-production
       cancel-in-progress: false
-    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: nixbuild/nix-quick-install-action@2c9db80fb984ceb1bcaa77cdda3fdf8cfba92035 # v34
-        with:
-          nix_version: "2.31.2"
-          nix_conf: |
-            accept-flake-config = true
-            fallback = true
-            access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
-            keep-env-derivations = true
-            keep-outputs = true
-
-      - uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
-        with:
-          name: data-cartel-public
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-        with:
-          primary-key: nix-${{ runner.os }}-deploy-${{ hashFiles('**/*.nix', '**/flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-deploy-
-          gc-max-store-size-linux: 5G
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@f4d14e03ff726c06358e5557344e1da148b56cf7
-
-      - name: Cache Bun dependencies
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.bun/install/cache
-            frontend/node_modules
-          key: ${{ runner.os }}-bun-${{ hashFiles('frontend/bun.lock', 'frontend/package.json') }}
-          restore-keys: |
-            ${{ runner.os }}-bun-
-
-      - name: Setup SSH
-        env:
-          SSH_KEY: ${{ secrets.SSH_KEY }}
-        run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s' "$SSH_KEY" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-
-      - name: Resolve host IP
-        run: |
-          host_ip=$(nix run .#resolveIp)
-          echo "::add-mask::$host_ip"
-
-          # The host key is pinned in keys.nix, not fetched from the target host.
-          host_key=$(nix eval --raw --file keys.nix keys.host)
-          if [ -z "$host_key" ]; then
-            echo "Host key is empty" >&2
-            exit 1
-          fi
-
-          echo "$host_ip $host_key" > ~/.ssh/known_hosts
-
-      - name: Build frontend
-        run: |
-          cd frontend
-          bun install --frozen-lockfile
-          bun run build
-
-      - name: Deploy system and backend
-        run: nix run .#deployServer
-
-      - name: Deploy frontend
-        run: nix run .#deployFrontend
-
-      - name: Cleanup SSH
-        if: always()
-        run: rm -rf ~/.ssh
-
-  post-deploy-smoke-test:
-    if: github.ref == 'refs/heads/master'
-    needs: deploy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
@@ -106,129 +29,124 @@ jobs:
         with:
           nix_version: "2.31.2"
           nix_conf: |
-            accept-flake-config = true
             fallback = true
-            access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
             keep-env-derivations = true
             keep-outputs = true
+            extra-substituters = https://nix-community.cachix.org
+            extra-trusted-public-keys = nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
 
-      - uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
-        with:
-          name: data-cartel-public
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
+      # Only reuse deployment builds on master, never the PR-writable Cachix cache.
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
-          primary-key: nix-${{ runner.os }}-smoke-${{ hashFiles('**/*.nix', '**/flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-smoke-
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-production-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'flake.lock', '**/*.nix', 'frontend/bun.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-production-
           gc-max-store-size-linux: 5G
 
-      - name: Setup SSH key for state decryption
-        env:
-          SSH_KEY: ${{ secrets.SSH_KEY }}
+      - name: Build release and validate the checkout before authentication
         run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s' "$SSH_KEY" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
+          nix flake check --impure --no-update-lock-file
+          nix build --no-update-lock-file -L .#deploy.nodes.application.profiles.release.path
+          test -x result/bin/moneymentum
+          test -s result/frontend/index.html
+          test -x result/deploy-rs-activate
+          nix build --no-update-lock-file --out-link deploy-cli .#deploy-rs
 
-      - name: Verify deployed frontend and backend
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_PROVIDER }}
+          project_id: ${{ secrets.GCP_PROJECT }}
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
+
+      - name: Activate the application and verify the private endpoint
         env:
-          FRONTEND_URL: ${{ vars.DEPLOY_FRONTEND_URL }}
-          HEALTH_URL: ${{ vars.DEPLOY_HEALTH_URL }}
-          SMOKE_HOST: ${{ vars.DEPLOY_SMOKE_HOST }}
-          SMOKE_INSECURE: ${{ vars.DEPLOY_SMOKE_INSECURE }}
+          INSTANCE: ${{ secrets.GCP_INSTANCE }}
+          ZONE: ${{ secrets.GCP_ZONE }}
+          PROJECT: ${{ secrets.GCP_PROJECT }}
+          HOST_KEY: ${{ secrets.SHARED_HOST_KEY }}
+          DEPLOY_KEY: ${{ secrets.SSH_KEY }}
         run: |
-          host_ip=$(nix run .#resolveIp)
-          if [ -z "$host_ip" ]; then
-            echo "Host IP was not resolved" >&2
+          set -euo pipefail
+          umask 077
+          : "${INSTANCE:?}" "${ZONE:?}" "${PROJECT:?}" "${HOST_KEY:?}" "${DEPLOY_KEY:?}"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/release
+          printf 'shared-app %s\n' "$HOST_KEY" > ~/.ssh/known_hosts
+          unset DEPLOY_KEY HOST_KEY
+          trap 'rm -f ~/.ssh/release ~/.ssh/config ~/.ssh/known_hosts' EXIT
+          cat > ~/.ssh/config <<'SSH'
+          Host shared-app
+            User root
+            IdentityFile ~/.ssh/release
+            IdentitiesOnly yes
+            BatchMode yes
+            ForwardAgent no
+            StrictHostKeyChecking yes
+            CheckHostIP no
+            ProxyCommand gcloud compute start-iap-tunnel "$INSTANCE" 22 --zone="$ZONE" --project="$PROJECT" --listen-on-stdin --verbosity=error 2>/dev/null
+          SSH
+          expected=$(readlink -e result)
+          [[ "$expected" =~ ^/nix/store/[a-z0-9]{32}-[a-zA-Z0-9._+-]+$ ]]
+          previous=$(ssh shared-app 'set -e
+            systemctl cat moneymentum.service >/dev/null
+            mountpoint -q /mnt/data
+            profile=/nix/var/nix/profiles/moneymentum
+            # Only the active generation may be the next rollback candidate.
+            latest=0
+            for link in "$profile"-[0-9]*-link; do
+              if ! test -L "$link"; then test ! -e "$link"; continue; fi
+              number=${link#"$profile"-}
+              number=${number%-link}
+              if test "$number" -gt "$latest"; then latest=$number; fi
+            done
+            if test -L "$profile"; then
+              test "$latest" -gt 0
+              test "$(readlink "$profile")" = "moneymentum-$latest-link"
+              readlink -e "$profile"
+            elif test -e "$profile" || test "$latest" -ne 0; then
+              echo "Unexpected application profile or orphaned generations; refusing activation." >&2
+              exit 1
+            fi')
+
+          # deploy-rs cannot roll back generation one. Never remove a different release.
+          rollback_first_release() {
+            if [[ -z "$previous" ]]; then
+              ssh shared-app 'set -e
+                read -r expected
+                profile=/nix/var/nix/profiles/moneymentum
+                generation=$profile-1-link
+                if test "$(readlink "$profile")" = moneymentum-1-link &&
+                   test -L "$generation" && test "$(readlink -e "$generation")" = "$expected"; then
+                  systemctl stop moneymentum.service
+                  test "$(readlink "$profile")" = moneymentum-1-link
+                  test "$(readlink -e "$generation")" = "$expected"
+                  unlink "$profile"
+                  unlink "$generation"
+                fi' <<< "$expected"
+            fi
+          }
+          if ! ./deploy-cli/bin/deploy --hostname shared-app .#application -- --impure; then
+            rollback_first_release
             exit 1
           fi
-          echo "::add-mask::$host_ip"
+          trap rollback_first_release ERR
+          active=$(ssh shared-app 'readlink -e /nix/var/nix/profiles/moneymentum')
+          if [[ "$active" != "$expected" ]]; then
+            echo 'Deployment did not leave the requested release active.' >&2
+            exit 1
+          fi
+          ssh shared-app 'curl -fsS http://127.0.0.1:8080/api/health' | jq -e '.status == "ok" and (.version | type == "string" and length > 0)' >/dev/null
+          ssh shared-app 'curl -fsS http://127.0.0.1:8080/index.html >/dev/null'
+          trap - ERR
 
-          frontend_url="${FRONTEND_URL:-http://$host_ip/}"
-          health_url="${HEALTH_URL:-http://$host_ip/api/health}"
-
-          health_response_ok() {
-            response_file="$1"
-            content_type="$2"
-
-            case "$content_type" in
-              application/json|application/json\;*) ;;
-              *) return 1 ;;
-            esac
-
-            python3 - "$response_file" <<'PY'
-          import json
-          import sys
-
-          try:
-              with open(sys.argv[1], encoding="utf-8") as response:
-                  payload = json.load(response)
-          except (OSError, json.JSONDecodeError):
-              sys.exit(1)
-
-          if not isinstance(payload, dict):
-              sys.exit(1)
-
-          version = payload.get("version")
-          if payload.get("status") == "ok" and isinstance(version, str) and version:
-              sys.exit(0)
-
-          sys.exit(1)
-          PY
-          }
-
-          retry_url() {
-            url="$1"
-            expected_body="${2:-}"
-            follow_redirects="${3:-false}"
-
-            for delay in 2 4 8 16 32; do
-              response_file="$(mktemp)"
-              curl_args=(-sS --max-time 20)
-              if [ "$follow_redirects" = "true" ]; then
-                curl_args+=(-L)
-              fi
-              if [ -n "$SMOKE_HOST" ]; then
-                curl_args+=(-H "Host: $SMOKE_HOST")
-              fi
-              if [ "$SMOKE_INSECURE" = "true" ]; then
-                curl_args+=(-k)
-              fi
-
-              response_meta=$(curl "${curl_args[@]}" -o "$response_file" -w "%{http_code} %{content_type}" "$url" || true)
-              status="${response_meta%% *}"
-              content_type="${response_meta#* }"
-
-              if [ "$url" = "$health_url" ] && [ "$status" = "200" ] && health_response_ok "$response_file" "$content_type"; then
-                rm -f "$response_file"
-                echo "Verified $url"
-                return 0
-              fi
-
-              body="$(<"$response_file")"
-              if [ "$url" != "$health_url" ] && [ "$status" = "200" ] && { [ -z "$expected_body" ] || [ "$body" = "$expected_body" ]; }; then
-                rm -f "$response_file"
-                echo "Verified $url"
-                return 0
-              fi
-
-              rm -f "$response_file"
-
-              echo "Waiting for $url: status=$status"
-              if [ "$delay" != "32" ]; then
-                sleep "$delay"
-              fi
-            done
-
-            echo "Smoke check failed for $url" >&2
-            return 1
-          }
-
-          retry_url "$frontend_url" "" true
-          retry_url "$health_url"
-
-      - name: Cleanup SSH
-        if: always()
-        run: rm -rf ~/.ssh
+      - name: Verify the public API and mounted frontend
+        run: |
+          set -euo pipefail
+          origin=https://dataclique.tech
+          base=$origin/moneymentum
+          curl -fsS --max-time 20 "$base/api/health" | jq -e '.status == "ok" and (.version | type == "string" and length > 0)' >/dev/null
+          entry=$(grep -oE 'src="/moneymentum/assets/[A-Za-z0-9._-]+\.js"' result/frontend/index.html)
+          index=$(curl -fsS --max-time 20 "$base/")
+          grep -Fq "$entry" <<< "$index"
+          asset=$(cut -d '"' -f 2 <<< "$entry")
+          curl -fsS --max-time 30 "$origin$asset" | cmp - "result/frontend/${asset#/moneymentum/}"

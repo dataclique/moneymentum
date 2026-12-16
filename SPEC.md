@@ -65,9 +65,10 @@ Adapters are feature-gated and implement those contracts without leaking venue
 details into portfolio logic.
 
 The backend is Rust. The frontend is TypeScript with SolidJS. The HTTP API uses
-axum. Analytics use polars and linfa. SQLite stores ingestion runs and supports
-an Apalis queue; Postgres is the growth target. Parquet stores historical
-analytics. TypeScript bindings are generated with ts-rs.
+axum. Analytics use polars and linfa. The API and ingestion worker share a
+PostgreSQL database for ingestion runs, queued jobs and market history. Candle
+and funding projections update in the same transaction as the events they
+represent. TypeScript bindings are generated with ts-rs.
 
 ## Data and analytics endpoints
 

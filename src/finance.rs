@@ -18,7 +18,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// -- a wire request or a persisted event -- is canonical.
 ///
 /// Identity joins (catalog, enablement, portfolio weights) uppercase the base so
-/// `kPEPE` and `KPEPE` match. Archive CSV rows use [`hyperliquid_archive_swap_symbol`]
+/// `kPEPE` and `KPEPE` match. Archive rows use [`hyperliquid_archive_swap_symbol`]
 /// and the exchange-native [`Market`] string instead, preserving Hyperliquid's
 /// mixed-case coin ids.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -100,7 +100,7 @@ fn hyperliquid_swap_ccxt_symbol_with_collateral(base_name: &str, collateral: &st
 /// Archive/export swap id that keeps Hyperliquid's exchange-native base casing.
 ///
 /// Trading APIs still use [`hyperliquid_swap_ccxt_symbol`] (CCXT uppercases the
-/// base). Candle and funding CSVs must not: `kPEPE/USDC:USDC` and
+/// base). Candle and funding records must not: `kPEPE/USDC:USDC` and
 /// `KPEPE/USDC:USDC` are the same economic instrument, and uppercasing the
 /// archive key created duplicate rows that case-sensitive dedup could not
 /// collapse.

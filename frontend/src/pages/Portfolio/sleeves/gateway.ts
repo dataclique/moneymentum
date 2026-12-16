@@ -251,17 +251,40 @@ const execution = S.Struct({
     position: S.optional(S.Struct({ id: S.String })),
   }),
 })
+const detailSchema = S.Struct({
+  status: S.String,
+  position: S.Struct({
+    id: S.String,
+    origin: S.String,
+    activeExecution: S.optional(S.NullOr(S.Unknown)),
+    exposure: S.Record({ key: S.String, value: S.String }),
+  }),
+  autoRebalance: S.Array(configSchema),
+})
 export const trading = (token: string, access: string, account: string) => {
   const send = (action: string, fields: Record<string, unknown>) =>
     post("pear", { action, access, account, ...fields }, token)
   return {
-    detail: async (id: string) =>
-      S.decodeUnknownSync(
-        S.Struct({
-          autoRebalance: S.Array(configSchema),
-          ledger: page.fields.positions.value,
-        }),
-      )(await send("detail", { id })),
+    detail: async (id: string) => {
+      const raw = S.decodeUnknownSync(detailSchema)(
+        await send("detail", { id }),
+      )
+      return {
+        status: raw.status,
+        position: {
+          positionId: raw.position.id,
+          origin: raw.position.origin,
+          activeExecution: raw.position.activeExecution ?? undefined,
+          legs: Object.entries(raw.position.exposure).map(
+            ([asset, quantity]) => ({
+              asset,
+              remaining: { quantity },
+            }),
+          ),
+        },
+        autoRebalance: raw.autoRebalance,
+      }
+    },
     automate: async (position: string, drift: string, config?: string) =>
       S.decodeUnknownSync(S.Struct({ config: configSchema }))(
         await send("automate", { position, drift, config }),

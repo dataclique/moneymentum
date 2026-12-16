@@ -315,8 +315,13 @@ export const LiveTrading = (props: {
   }
   const automate = async (position: string) => {
     const [info, c] = await Promise.all([api.detail(position), catalog()])
-    const p = info.ledger
-    if (p.positionId !== position || p.origin !== "PEAR" || p.activeExecution) {
+    const p = info.position
+    if (
+      info.status !== "OPEN" ||
+      p.positionId !== position ||
+      p.origin !== "PEAR" ||
+      p.activeExecution
+    ) {
       throw Error("Position unavailable for auto-rebalance.")
     }
     const threshold = drift(p, c, await quotes({ legs: holdings(p, c) }))
@@ -366,12 +371,9 @@ export const LiveTrading = (props: {
         )
         if (["COMPLETED", "FAILED", "CANCELLED"].includes(state.status)) {
           const position = p.position ?? state.position?.id
-          if (
-            !p.close &&
-            state.status === "COMPLETED" &&
-            state.fulfillment === "COMPLETE" &&
-            position
-          ) {
+          const complete =
+            state.status === "COMPLETED" && state.fulfillment === "COMPLETE"
+          if (!p.close && complete && position) {
             try {
               await automate(position)
             } catch (e) {
@@ -382,12 +384,20 @@ export const LiveTrading = (props: {
                   (e instanceof Error ? e.message : ""),
               )
             }
-          } else if (state.fulfillment !== "COMPLETE") {
+          } else if (!complete) {
             setNote(n => n + " · Check fills and automation on Pear")
           }
-          localStorage.removeItem(key)
-          lock(false)
-          await refresh()
+          if (complete) {
+            await refresh()
+            localStorage.removeItem(key)
+            lock(false)
+          } else {
+            // Keep the execution lock until remaining legs are reloaded and the
+            // user explicitly confirms they reviewed the partial/failed fill.
+            localStorage.setItem(key, "unknown")
+            lock(true)
+            await refresh()
+          }
           return
         }
         await new Promise(resolve => setTimeout(resolve, 3000))
@@ -448,17 +458,34 @@ export const LiveTrading = (props: {
           ? []
           : scale(target.p, target.pct, c, mids)
     const title = closing ? "Close basket" : p ? "Scale basket" : "Open basket"
-    const summary = tickets
-      .map(
-        t =>
-          t.side +
-          "  " +
-          (c.find(i => i.id === t.symbol)?.base ?? t.symbol) +
-          "   " +
-          (t.mode === "USD" ? "$" : "× ") +
-          t.amount,
-      )
-      .join("\n")
+    const summary = closing && p
+      ? p.legs
+          .map(l => {
+            const qty = Number(l.remaining.quantity)
+            const ticker = c.find(i => i.id === l.asset)?.base ?? l.asset
+            const side =
+              Number.isFinite(qty) && qty !== 0
+                ? qty > 0
+                  ? "SELL"
+                  : "BUY"
+                : "CLOSE"
+            const amount = Number.isFinite(qty)
+              ? String(Math.abs(qty))
+              : l.remaining.quantity
+            return side + "  " + ticker + "   × " + amount
+          })
+          .join("\n")
+      : tickets
+          .map(
+            t =>
+              t.side +
+              "  " +
+              (c.find(i => i.id === t.symbol)?.base ?? t.symbol) +
+              "   " +
+              (t.mode === "USD" ? "$" : "× ") +
+              t.amount,
+          )
+          .join("\n")
     const label =
       "s" in target
         ? target.s.name + " · Initial chase only"

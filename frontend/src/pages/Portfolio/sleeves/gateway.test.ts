@@ -1,5 +1,5 @@
 import { it, expect, vi, afterEach } from "vitest"
-import { gateway, minimums, fromSaved, tradable } from "./gateway"
+import { gateway, trading, minimums, fromSaved, tradable } from "./gateway"
 afterEach(() => {
   vi.unstubAllGlobals()
 })
@@ -130,3 +130,35 @@ it.each([
     expect(send).toHaveBeenCalledTimes(2)
   },
 )
+
+it("decodes Pear GET /positions/{id} detail payload consistently with backend preflight", async () => {
+  const pearDetail = {
+    status: "OPEN",
+    position: {
+      id: "position1",
+      origin: "PEAR",
+      activeExecution: null,
+      exposure: { BTC: "+1", ETH: "-4" },
+    },
+    autoRebalance: [],
+  }
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValue(Response.json(pearDetail)),
+  )
+  await expect(
+    trading("test", "access", "chosen").detail("position1"),
+  ).resolves.toEqual({
+    status: "OPEN",
+    position: {
+      positionId: "position1",
+      origin: "PEAR",
+      activeExecution: undefined,
+      legs: [
+        { asset: "BTC", remaining: { quantity: "+1" } },
+        { asset: "ETH", remaining: { quantity: "-4" } },
+      ],
+    },
+    autoRebalance: [],
+  })
+})

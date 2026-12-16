@@ -134,6 +134,7 @@ export const scale = (
   })
   return tickets
 }
+// Pear's `minimumDriftPct` API parameter is a fraction in (0, 1] (e.g. "0.0500" = 5%).
 export const drift = (
   p: Position,
   catalog: Catalog,

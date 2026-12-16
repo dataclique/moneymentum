@@ -56,7 +56,13 @@ it.each(["COMPLETE", "PARTIAL", "CLOSE", "DECLINED"])(
             })
           case "detail":
             return Response.json({
-              ledger: p,
+              status: "OPEN",
+              position: {
+                id: p.positionId,
+                origin: p.origin,
+                activeExecution: null,
+                exposure: { BTC: "+2", ETH: "-4" },
+              },
               autoRebalance: config ? [config] : [],
             })
           case "automate":
@@ -134,5 +140,25 @@ it.each(["COMPLETE", "PARTIAL", "CLOSE", "DECLINED"])(
       }),
     ])
     expect(!!config).toBe(scenario === "COMPLETE")
+    if (scenario === "CLOSE") {
+      expect(ask).toHaveBeenCalledWith(
+        expect.stringContaining("SELL  BTC   × 2\nBUY  ETH   × 4"),
+        "Close basket",
+      )
+    }
+    if (scenario === "PARTIAL") {
+      expect(localStorage.getItem("moneymentum.pear.pending.account")).toBe(
+        "unknown",
+      )
+      expect(screen.getByText("Scale")).toBeDisabled()
+      expect(screen.getByText("Close")).toBeDisabled()
+    }
+    if (scenario === "COMPLETE") {
+      await waitFor(() => {
+        expect(
+          localStorage.getItem("moneymentum.pear.pending.account"),
+        ).toBeNull()
+      })
+    }
   },
 )

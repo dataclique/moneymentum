@@ -1,3 +1,4 @@
+import { EntryPlan } from "./EntryPlan"
 import type { createWalletLink } from "./walletLink"
 import { LeverageControl } from "../components/PositionsPanel/LeverageControl"
 import { SleevePositions, type SleeveResearch } from "./SleevePositions"
@@ -802,13 +803,6 @@ export const SleevePanel = (props: {
   }
   const checkEntries = () => estimate("check")
   const previewWeights = () => estimate("optimize")
-  const trigger = (i: number, patch: Partial<Sleeve["adds"][number]>) => {
-    change({
-      adds: current().adds.map((a, j) => (i === j ? { ...a, ...patch } : a)),
-      anchor: 0,
-    })
-  }
-
   // A continuation row belongs to the editor until a ticker is committed.
   const [continuation, setContinuation] = createSignal<Sleeve>()
   const editingSleeve = () => {
@@ -979,6 +973,9 @@ export const SleevePanel = (props: {
               <LiveTrading
                 publish={publish}
                 account={id}
+                exchangeIdentifier={
+                  accounts().find(a => a.id === id)?.exchangeIdentifier
+                }
                 access={access()}
                 token={requireUser().token}
                 run={job => void run(job)}
@@ -1418,150 +1415,18 @@ export const SleevePanel = (props: {
                           </button>
                         </div>
                       </Show>
-                      <details class="entry">
-                        <summary>
-                          Entry plan{" "}
-                          <span>
-                            Chase{" "}
-                            {usd((total() * portions(current())[0]) / 100)} (
-                            {Number(portions(current())[0].toFixed(2))}%)
-                          </span>
-                        </summary>
-                        <Index each={current().adds}>
-                          {(a, i) => (
-                            <div class="strip">
-                              <label>
-                                Size %{" "}
-                                <input
-                                  type="number"
-                                  step="any"
-                                  value={a().share}
-                                  onChange={e => {
-                                    trigger(i, {
-                                      share: Number(e.currentTarget.value),
-                                    })
-                                  }}
-                                />
-                              </label>
-                              <label>
-                                Touch %{" "}
-                                <input
-                                  type="number"
-                                  min="1"
-                                  max="100"
-                                  placeholder="Manual"
-                                  value={a().probability ?? ""}
-                                  onChange={e => {
-                                    trigger(i, {
-                                      probability: e.currentTarget.value
-                                        ? Number(e.currentTarget.value)
-                                        : undefined,
-                                      dip: 0,
-                                    })
-                                  }}
-                                />
-                              </label>
-                              <label>
-                                Days{" "}
-                                <input
-                                  type="number"
-                                  min="1"
-                                  value={a().days ?? 7}
-                                  onChange={e => {
-                                    trigger(i, {
-                                      days: Number(e.currentTarget.value),
-                                      dip: 0,
-                                    })
-                                  }}
-                                />
-                              </label>
-                              <label>
-                                Dip %{" "}
-                                <input
-                                  type="number"
-                                  step="any"
-                                  disabled={a().probability !== undefined}
-                                  value={a().dip || ""}
-                                  onChange={e => {
-                                    trigger(i, {
-                                      dip: Number(e.currentTarget.value),
-                                    })
-                                  }}
-                                />
-                              </label>
-                              <span>
-                                {usd((total() * a().share) / 100)} ·{" "}
-                                {current().anchor && a().dip > 0
-                                  ? (
-                                      current().anchor *
-                                      (1 - a().dip / 100)
-                                    ).toPrecision(7)
-                                  : "Estimate pending"}
-                              </span>
-                              <button
-                                onClick={() => {
-                                  change({
-                                    adds: current().adds.filter(
-                                      (_, j) => i !== j,
-                                    ),
-                                  })
-                                }}
-                              >
-                                Remove
-                              </button>
-                            </div>
-                          )}
-                        </Index>
-                        <div class="strip">
-                          <button
-                            onClick={() => {
-                              change({
-                                adds: [
-                                  ...current().adds,
-                                  {
-                                    share: Math.max(
-                                      1,
-                                      Math.floor(portions(current())[0] / 3),
-                                    ),
-                                    days: 7,
-                                    probability: current().adds.length
-                                      ? 35
-                                      : 70,
-                                    dip: 0,
-                                  },
-                                ],
-                              })
-                            }}
-                          >
-                            + Basket trigger
-                          </button>
-                          <button onClick={() => void run(checkEntries)}>
-                            Check entries
-                          </button>
-                          <label>
-                            <input
-                              type="checkbox"
-                              checked={split() === "adjust"}
-                              onChange={e => {
-                                setSplit(
-                                  e.currentTarget.checked ? "adjust" : "fixed",
-                                )
-                              }}
-                            />{" "}
-                            Adjust split if needed
-                          </label>
-                        </div>
-                        <details class="method">
-                          <summary>How touch probability works</summary>
-                          <small>
-                            Touches use rolling daily closes of the signed
-                            geometric basket relative to each start. Overlapping
-                            windows count once per start. Intraday touches and
-                            actual fills can differ. Clear Touch % for a manual
-                            dip.
-                          </small>
-                        </details>
-                      </details>
+                      <EntryPlan
+                        sleeve={current()}
+                        budget={total()}
+                        active={live(i)?.triggers()}
+                        update={adds => {
+                          change({ adds, anchor: 0 })
+                        }}
+                        adjust={enabled => {
+                          setSplit(enabled ? "adjust" : "fixed")
+                        }}
+                        check={() => void run(checkEntries)}
+                      />
                     </Show>
                   </Show>
                 </Show>

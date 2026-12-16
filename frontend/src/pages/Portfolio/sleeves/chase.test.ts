@@ -1,5 +1,5 @@
 import { expect, it } from "vitest"
-import { order } from "./chase"
+import { order, preferences, settings, valid } from "./chase"
 const catalog = ["BTC", "ETH"].map(base => ({
   id: base + "-PERP",
   base,
@@ -54,4 +54,20 @@ it("rejects undersized legs, working orders and reversals", () => {
   expect(() =>
     scale({ ...position, activeExecution: {} }, 25, catalog, mids),
   ).toThrow()
+})
+
+it("keeps custom chase settings and migrates the isolated cap", () => {
+  const old = {
+    deadlineSec: 90,
+    onDeadline: "CANCEL",
+    repriceCooldownSec: 4,
+    repriceThresholdBps: 3,
+  }
+  localStorage.setItem(preferences, JSON.stringify(old))
+  try {
+    expect(settings()).toEqual({ ...old, maxIsolatedLeverage: 3 })
+    expect(valid({ ...settings(), maxIsolatedLeverage: 1.5 })).toBe(false)
+  } finally {
+    localStorage.clear()
+  }
 })

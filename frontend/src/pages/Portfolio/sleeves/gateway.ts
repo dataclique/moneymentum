@@ -1,9 +1,12 @@
+import { readTriggers } from "./triggers"
 import * as S from "effect/Schema"
 import { weighted, type Sleeve } from "./model"
 
 const instrument = S.Struct({
   type: S.String,
   base: S.String,
+  marginMode: S.optional(S.Literal("isolated", "cross", "any")),
+  leverage: S.optional(S.Number),
   id: S.String,
   tradeability: S.Struct({ status: S.String }),
   precision: S.Struct({
@@ -23,7 +26,12 @@ const saved = S.Struct({
 })
 const accounts = S.Struct({
   accounts: S.Array(
-    S.Struct({ id: S.String, connector: S.String, alias: S.String }),
+    S.Struct({
+      id: S.String,
+      connector: S.String,
+      exchangeIdentifier: S.optional(S.String),
+      alias: S.String,
+    }),
   ),
 })
 export type Catalog = ReadonlyArray<typeof instrument.Type>
@@ -255,6 +263,27 @@ export const trading = (token: string, access: string, account: string) => {
   const send = (action: string, fields: Record<string, unknown>) =>
     post("pear", { action, access, account, ...fields }, token)
   return {
+    setIsolated: async (changes: LimitChange[]) => {
+      const items = changes.map(({ symbol, leverage }) => ({
+        symbol,
+        leverage,
+      }))
+      const { results } = S.decodeUnknownSync(
+        S.Struct({
+          results: S.Array(S.Struct({ symbol: S.String, kind: S.String })),
+        }),
+      )(await send("setIsolated", { items }))
+      if (
+        results.length !== items.length ||
+        !items.every(i =>
+          results.some(r => r.symbol === i.symbol && r.kind === "applied"),
+        )
+      ) {
+        throw Error(
+          "Check isolated leverage on Pear. Some changes may have applied. Chase withheld.",
+        )
+      }
+    },
     detail: async (id: string) =>
       S.decodeUnknownSync(
         S.Struct({
@@ -266,6 +295,7 @@ export const trading = (token: string, access: string, account: string) => {
       S.decodeUnknownSync(S.Struct({ config: configSchema }))(
         await send("automate", { position, drift, config }),
       ).config,
+    triggers: () => readTriggers(cursor => send("triggers", { cursor })),
     positions: async () => {
       const rows: Position[] = []
       const seen = new Set<string>()
@@ -293,10 +323,77 @@ export const trading = (token: string, access: string, account: string) => {
         await send("chase", {
           close,
           position,
-          order: { ...config, type: "CHASE_LIMIT", legs },
+          order: {
+            deadlineSec: config.deadlineSec,
+            onDeadline: config.onDeadline,
+            repriceThresholdBps: config.repriceThresholdBps,
+            repriceCooldownSec: config.repriceCooldownSec,
+            type: "CHASE_LIMIT",
+            legs,
+          },
         }),
       ).execution,
     status: async (id: string) =>
       S.decodeUnknownSync(execution)(await send("execution", { id })).execution,
   }
+}
+
+type LimitChange = {
+  symbol: string
+  coin: string
+  previous: number
+  leverage: number
+}
+const assetState = S.Struct({
+  user: S.String,
+  coin: S.String,
+  leverage: S.Struct({ type: S.Literal("isolated", "cross"), value: S.Number }),
+})
+export const isolatedLimits = async (
+  tickets: Ticket[],
+  catalog: Catalog,
+  user: string | undefined,
+  cap: number,
+) => {
+  const changes: LimitChange[] = []
+  const check = async ({ symbol }: Ticket) => {
+    const market = catalog.find(i => i.id === symbol)
+    if (!market?.marginMode) throw Error("Missing margin mode for " + symbol)
+    if (
+      market.marginMode === "cross" ||
+      (market.leverage !== undefined && market.leverage <= cap)
+    ) {
+      return
+    }
+    if (!user || !/^0x[0-9a-f]{40}$/i.test(user)) {
+      throw Error("Missing Hyperliquid account for margin check.")
+    }
+    const coin = market.base
+    const response = await fetch("/hl/info", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "activeAssetData", coin, user }),
+      signal: AbortSignal.timeout(10000),
+    })
+    const state = response.ok
+      ? S.decodeUnknownSync(assetState)(await response.json())
+      : undefined
+    if (
+      state?.coin !== coin ||
+      state.user.toLowerCase() !== user.toLowerCase() ||
+      !Number.isInteger(state.leverage.value) ||
+      state.leverage.value < 1 ||
+      (market.marginMode === "isolated" && state.leverage.type !== "isolated")
+    ) {
+      throw Error("Could not verify leverage for " + coin)
+    }
+    if (state.leverage.type === "isolated" && state.leverage.value > cap) {
+      return { symbol, coin, previous: state.leverage.value, leverage: cap }
+    }
+  }
+  for (let i = 0; i < tickets.length; i += 4) {
+    const batch = await Promise.all(tickets.slice(i, i + 4).map(check))
+    for (const change of batch) if (change) changes.push(change)
+  }
+  return changes
 }

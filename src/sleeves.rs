@@ -200,6 +200,13 @@ async fn sync(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IsolatedLimit {
+    symbol: String,
+    leverage: u8,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 enum Pear {
     Register,
@@ -220,6 +227,11 @@ enum Pear {
         account: String,
         basket: Value,
     },
+    Triggers {
+        access: String,
+        account: Uuid,
+        cursor: Option<String>,
+    },
     Positions {
         access: String,
         account: Uuid,
@@ -229,6 +241,11 @@ enum Pear {
         access: String,
         account: Uuid,
         id: Uuid,
+    },
+    SetIsolated {
+        access: String,
+        account: Uuid,
+        items: Vec<IsolatedLimit>,
     },
     Chase {
         access: String,
@@ -304,6 +321,54 @@ impl Chase {
 
 #[cfg(test)]
 mod chase_tests {
+    #[tokio::test]
+    async fn active_triggers_are_account_scoped() {
+        use super::{Client, Pear, Uuid, pear_request};
+        let req = pear_request(
+            &Client::new(),
+            Pear::Triggers {
+                access: "test".into(),
+                account: Uuid::nil(),
+                cursor: Some("a&b".into()),
+            },
+            "",
+        )
+        .await
+        .unwrap()
+        .build()
+        .unwrap();
+        assert_eq!(req.method(), reqwest::Method::GET);
+        assert_eq!(req.url().path(), "/triggers");
+        assert_eq!(
+            req.url().query(),
+            Some("status=ACTIVE&limit=100&cursor=a%26b")
+        );
+        assert_eq!(req.headers()["x-trade-account-id"], Uuid::nil().to_string());
+    }
+
+    #[tokio::test]
+    async fn leverage_changes_are_isolated_and_account_scoped() {
+        use super::{Client, Pear, Uuid, json, trade_request};
+        let client = Client::new();
+        let action = |n| {
+            serde_json::from_value::<Pear>(json!({"action":"setIsolated","account":Uuid::nil(),"access":"test","items":[{"symbol":"123","leverage":n}]})).unwrap()
+        };
+        assert!(trade_request(&client, action(0)).await.is_err());
+        let req = trade_request(&client, action(3))
+            .await
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(req.method(), reqwest::Method::PUT);
+        assert_eq!(req.url().path(), "/leverage");
+        assert_eq!(req.headers()["x-trade-account-id"], Uuid::nil().to_string());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(req.body().unwrap().as_bytes().unwrap())
+                .unwrap(),
+            json!({"source":"TRADE_PREPARATION","items":[{"symbol":"123","marginMode":"isolated","leverage":3}]})
+        );
+    }
+
     #[test]
     fn existing_baskets_allow_only_proportional_changes_or_close() {
         let mut order: super::Chase = serde_json::from_value(serde_json::json!({
@@ -384,6 +449,34 @@ impl Chase {
         })
     }
 }
+fn isolated_request(
+    client: &Client,
+    access: String,
+    account: Uuid,
+    items: &[IsolatedLimit],
+) -> Result<reqwest::RequestBuilder, StatusCode> {
+    let mut seen = std::collections::HashSet::new();
+    if !(1..=20).contains(&items.len())
+        || items.iter().any(|i| {
+            !(1..=64).contains(&i.symbol.len())
+                || i.symbol.contains(char::is_whitespace)
+                || !seen.insert(&i.symbol)
+                || i.leverage == 0
+        })
+    {
+        return Err(BAD);
+    }
+    let limits = items
+        .iter()
+        .map(|i| json!({"symbol":i.symbol,"leverage":i.leverage,"marginMode":"isolated"}))
+        .collect::<Vec<_>>();
+    Ok(client
+        .put(format!("{PEAR}/leverage"))
+        .bearer_auth(access)
+        .header("x-trade-account-id", account.to_string())
+        .json(&json!({"source":"TRADE_PREPARATION","items":limits})))
+}
+
 async fn trade_request(
     client: &Client,
     action: Pear,
@@ -444,6 +537,11 @@ async fn trade_request(
             .get(format!("{PEAR}/executions/{id}"))
             .bearer_auth(access)
             .header("x-trade-account-id", account.to_string()),
+        Pear::SetIsolated {
+            access,
+            account,
+            items,
+        } => return isolated_request(client, access, account, &items),
         Pear::Chase {
             access,
             account,
@@ -490,9 +588,25 @@ async fn pear_request(
     let request = match action {
         other @ (Pear::Positions { .. }
         | Pear::Execution { .. }
+        | Pear::SetIsolated { .. }
         | Pear::Chase { .. }
         | Pear::Detail { .. }
         | Pear::Automate { .. }) => return trade_request(client, other).await,
+        Pear::Triggers {
+            access,
+            account,
+            cursor,
+        } => {
+            let mut url = Url::parse(&format!("{PEAR}/triggers?status=ACTIVE&limit=100"))
+                .map_err(|_| INTERNAL)?;
+            if let Some(value) = cursor {
+                url.query_pairs_mut().append_pair("cursor", &value);
+            }
+            client
+                .get(url)
+                .bearer_auth(access)
+                .header("x-trade-account-id", account.to_string())
+        }
         Pear::Register => client.post(format!("{PEAR}/register")).json(&json!({
             "redirect_uris": [callback],
             "client_name": "Moneymentum",

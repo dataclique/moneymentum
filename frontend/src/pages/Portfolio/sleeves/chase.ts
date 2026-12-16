@@ -1,16 +1,18 @@
 import type { Sleeve } from "./model"
 import type { Catalog } from "./gateway"
 export type Settings = {
+  maxIsolatedLeverage: number
   deadlineSec: number
   onDeadline: "CROSS" | "CANCEL"
   repriceCooldownSec: number
   repriceThresholdBps: number
 }
 export const defaults: Settings = {
-  deadlineSec: 60,
-  onDeadline: "CANCEL",
+  maxIsolatedLeverage: 3,
+  deadlineSec: 120,
+  onDeadline: "CROSS",
   repriceCooldownSec: 2,
-  repriceThresholdBps: 2,
+  repriceThresholdBps: 10,
 }
 export type Position = {
   positionId: string
@@ -30,6 +32,7 @@ export const preferences = "moneymentum.pear.chase.v1"
 export const valid = (v: Settings) =>
   ["CANCEL", "CROSS"].includes(v.onDeadline) &&
   [
+    [v.maxIsolatedLeverage, 1, 255],
     [v.deadlineSec, 10, 3600],
     [v.repriceThresholdBps, 1, 100],
     [v.repriceCooldownSec, 2, 60],
@@ -37,8 +40,11 @@ export const valid = (v: Settings) =>
 export const settings = () => {
   const stored = localStorage.getItem(preferences)
   if (!stored) return defaults
-  const parsed = JSON.parse(stored) as Settings
-  if (!valid(parsed)) throw Error("Review chase settings before trading.")
+  const parsed = {
+    maxIsolatedLeverage: defaults.maxIsolatedLeverage,
+    ...(JSON.parse(stored) as Settings | undefined),
+  } as Settings
+  if (!valid(parsed)) throw Error("Review global settings before trading.")
   return parsed
 }
 export const holdings = (p: Position, catalog: Catalog) => {

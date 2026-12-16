@@ -1,3 +1,6 @@
+import { forPosition, type TriggerState } from "./triggers"
+import { PearTriggers } from "./PearTriggers"
+import { isolatedLimits } from "./gateway"
 import { SleevePositions, type SleeveResearch } from "./SleevePositions"
 import { createMemo, createSignal, For } from "solid-js"
 import { gateway, fromSaved, type Catalog } from "./gateway"
@@ -81,6 +84,7 @@ import { trading, quotes } from "./gateway"
 import { type Position, scale, order, drift, holdings, settings } from "./chase"
 import { untrack, onMount } from "solid-js"
 export type LiveSleeve = {
+  triggers: () => TriggerState
   position: Position
   legs: { ticker: string; qty: number; usd: number }[]
   gross: number
@@ -171,6 +175,7 @@ export const LiveBody = (props: {
         research={props.research}
         prices={props.prices}
       />
+      <PearTriggers state={props.row.triggers()} />
       <div class="strip">
         <label>
           Change %{" "}
@@ -221,6 +226,7 @@ export const LiveBody = (props: {
 type Pending = { id: string; close: boolean; position?: string }
 export const LiveTrading = (props: {
   account: string
+  exchangeIdentifier?: string
   access: string
   token: string
   run: (job: () => Promise<void>) => void
@@ -232,6 +238,7 @@ export const LiveTrading = (props: {
 }) => {
   const {
     account: id,
+    exchangeIdentifier,
     token,
     access,
     run,
@@ -245,6 +252,7 @@ export const LiveTrading = (props: {
   const api = trading(token, access, id)
   const catalog = () => gateway(token).catalog()
   const [loading, setLoading] = createSignal("Loading Pear sleeves…")
+  const [entries, setEntries] = createSignal<TriggerState>("loading")
   let version = 0
   const [note, setNote] = createSignal("")
   const [locked, lock] = createSignal(!!localStorage.getItem(key))
@@ -256,6 +264,16 @@ export const LiveTrading = (props: {
     const token = ++version
     try {
       const list = (await api.positions()).filter(p => p.origin === "PEAR")
+      if (list.length) {
+        void api
+          .triggers()
+          .then(rows => {
+            if (!disposed() && version === token) setEntries(rows)
+          })
+          .catch(() => {
+            if (!disposed() && version === token) setEntries("unavailable")
+          })
+      }
       if (list.length && !instruments) instruments = await catalog()
       const markets = new Map(instruments?.map(i => [i.id, i.base]))
       const labels = list.map(p => p.legs.map(l => markets.get(l.asset)))
@@ -281,6 +299,10 @@ export const LiveTrading = (props: {
           })
           return {
             position: p,
+            triggers: () => {
+              const e = entries()
+              return Array.isArray(e) ? forPosition(e, p, list) : e
+            },
             legs,
             gross: legs.reduce((sum, l) => sum + l.usd, 0),
             locked: () =>
@@ -309,6 +331,7 @@ export const LiveTrading = (props: {
       setLoading("")
     } catch {
       if (!disposed() && token === version) {
+        setEntries("unavailable")
         setLoading("Pear sleeves unavailable · retrying…")
       }
     }
@@ -447,6 +470,30 @@ export const LiveTrading = (props: {
         : closing
           ? []
           : scale(target.p, target.pct, c, mids)
+    const limits =
+      "s" in target || target.pct > 0
+        ? await isolatedLimits(
+            tickets,
+            c,
+            exchangeIdentifier,
+            cfg.maxIsolatedLeverage,
+          )
+        : []
+    const marginReview = limits.length
+      ? "\n\nIsolated leverage · account-wide per market\n" +
+        limits
+          .map(
+            i =>
+              i.coin +
+              " " +
+              String(i.previous) +
+              "× → " +
+              String(i.leverage) +
+              "×",
+          )
+          .join("\n") +
+        "\nChanges persist if the chase fails."
+      : ""
     const title = closing ? "Close basket" : p ? "Scale basket" : "Open basket"
     const summary = tickets
       .map(
@@ -476,6 +523,7 @@ export const LiveTrading = (props: {
           label +
           "\n\n" +
           (summary || legs.map(l => l.ticker).join(", ")) +
+          marginReview +
           "\n\nReprice " +
           String(cfg.repriceThresholdBps) +
           " bps / " +
@@ -514,14 +562,31 @@ export const LiveTrading = (props: {
     ) {
       throw Error("Already open. Scale the existing basket.")
     }
-    if (
-      disposed() ||
-      Date.now() - before > 60000 ||
-      ("s" in target &&
-        (target.s !== current() || target.budget !== budget())) ||
-      localStorage.getItem(key)
-    ) {
-      throw Error("Review expired. Check again.")
+    const checkReview = () => {
+      if (
+        disposed() ||
+        Date.now() - before > 60000 ||
+        ("s" in target &&
+          (target.s !== current() || target.budget !== budget())) ||
+        localStorage.getItem(key)
+      ) {
+        throw Error("Review expired. Check again.")
+      }
+    }
+    checkReview()
+    if (limits.length) {
+      const latest = await isolatedLimits(
+        tickets,
+        c,
+        exchangeIdentifier,
+        cfg.maxIsolatedLeverage,
+      )
+      if (JSON.stringify(latest) !== JSON.stringify(limits)) {
+        throw Error("Leverage changed. Review again.")
+      }
+      checkReview()
+      await api.setIsolated(limits)
+      checkReview()
     }
     localStorage.setItem(key, "unknown")
     lock(true)

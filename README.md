@@ -156,18 +156,20 @@ Portfolio is a research scratchpad. Select **+ Sleeve**, set gross USD and
 allocate a percentage. Search for a contract, toggle Long or Short, and enter a
 positive weight or dollar amount. Include hedges in the same sleeve. Tab moves
 from ticker to weight to the next ticker. Outside inputs use j/k to move, w for
-weight, n for USD, t for side and d to remove a leg. The table shows intended
-baskets only. Saving a template places no orders. Duplicate and imported baskets
-start unallocated. Repeated funded contracts block Pear saves.
+weight, n for notional, a for asset, s for side, l for a new leg and d to remove
+a leg. The table shows intended baskets only. Saving a template places no
+orders. Duplicate and imported baskets start unallocated. Repeated funded
+contracts block Pear saves.
 
-**Sign in with wallet** signs a five-minute, single-use challenge. **Save
-portfolio** writes a new SQLite revision. Sign in on another device to load it.
-Export local changes before reloading a conflicting version. Local drafts use
-separate browser storage per wallet. Import guest or legacy drafts explicitly.
-For HTTPS set the service environment variable `MONEYMENTUM_ORIGIN` to the exact
-public origin without a trailing slash. Loopback HTTP works in development. The
-backend applies the additive sleeve migration on startup. Previous binaries can
-ignore these tables.
+**Connect wallet** opens the wallet picker, requests a signature for a
+single-use challenge and continues to Pear authorization. **Sync draft to
+Moneymentum** in the portfolio menu writes a SQLite revision. **Load Moneymentum
+draft** retrieves the synced revision. Export local changes before reloading a
+conflicting version. Local drafts use separate browser storage per wallet.
+Import guest or legacy drafts explicitly. For HTTPS set the service environment
+variable `MONEYMENTUM_ORIGIN` to the exact public origin without a trailing
+slash. Loopback HTTP works in development. The backend applies the additive
+sleeve migration on startup. Previous binaries can ignore these tables.
 
 **Optimize** estimates market and para:2Y betas jointly using matched completed
 daily simple returns with an intercept. Rates exposure is to the contract

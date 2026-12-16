@@ -79,3 +79,42 @@ it("distinguishes a failed wallet challenge from Pear consent", async () => {
   const { post } = await import("./gateway")
   await expect(post("challenge", {})).rejects.toThrow(/Moneymentum server/)
 })
+
+it("computes instrument minimum cents without binary float rounding error", () => {
+  const catalog = [
+    {
+      type: "perp",
+      base: "AAA",
+      id: "AAA",
+      tradeability: { status: "tradable" },
+      precision: {
+        quantity: { step: 1 },
+        notional: { min: 10, minBuffer: 0 },
+      },
+    },
+    {
+      type: "perp",
+      base: "BBB",
+      id: "BBB",
+      tradeability: { status: "tradable" },
+      precision: {
+        quantity: { step: 0.1 },
+        notional: { min: 10, minBuffer: 1.1 },
+      },
+    },
+  ]
+  const sleeve = {
+    name: "Exact",
+    allocation: 100,
+    benchmark: "BTC",
+    adds: [],
+    anchor: 0,
+    legs: [
+      { ticker: "AAA", weight: 50, market: null, rates: null },
+      { ticker: "BBB", weight: 50, market: null, rates: null },
+    ],
+  }
+  expect(minimums(sleeve, catalog, { AAA: "1.13", BBB: "10.05" })).toEqual([
+    1017, 1115,
+  ])
+})

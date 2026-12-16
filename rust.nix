@@ -61,10 +61,11 @@ let
     preCheck = ''
       export PGDATA="$TMPDIR/pgdata"
       export PGHOST="$(mktemp -d /tmp/mm-pg-XXXXXXXX)"
-      initdb --locale=C --encoding=UTF8 --auth-local=trust --auth-host=reject
+      export PGUSER=moneymentum
+      initdb --username="$PGUSER" --locale=C --encoding=UTF8 --auth-local=trust --auth-host=reject
       pg_ctl -l "$TMPDIR/postgres.log" -o "-k $PGHOST -c listen_addresses=" -w start
       createdb moneymentum_test
-      export TEST_DATABASE_URL="postgresql:///moneymentum_test?host=$PGHOST"
+      export TEST_DATABASE_URL="postgresql:///moneymentum_test?user=$PGUSER&host=$PGHOST"
     '';
     postCheck = ''
       pg_ctl -m fast -w stop

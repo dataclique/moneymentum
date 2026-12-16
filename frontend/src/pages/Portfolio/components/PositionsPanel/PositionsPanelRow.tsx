@@ -1,3 +1,4 @@
+import type { PositionDraft } from "./positions-data-table"
 import {
   createSignal,
   createEffect,
@@ -90,6 +91,8 @@ const venueLabel = (venue: PortfolioVenue): string =>
   venue === "hyperliquid" ? "Hyperliquid" : "Derive"
 
 export const PositionsPanelRow = (props: {
+  draft?: PositionDraft
+  draftWeight?: number
   symbol: string
   position: () => PortfolioInterface
   status: "new" | "unchanged" | "changed" | "closing"
@@ -120,6 +123,7 @@ export const PositionsPanelRow = (props: {
 }): JSX.Element => {
   const notional = () => props.position().notional
   const weight = createMemo(() => {
+    if (props.draft) return (props.draftWeight ?? 0).toFixed(2)
     if (props.totalNotional === 0) return "0.00"
     return new Decimal(notional()).div(props.totalNotional).mul(100).toFixed(2)
   })
@@ -155,7 +159,11 @@ export const PositionsPanelRow = (props: {
 
   const canEditLeverage = () => {
     const position = props.position()
-    return isPerpPosition(position) && position.venue === "hyperliquid"
+    return (
+      !props.draft &&
+      isPerpPosition(position) &&
+      position.venue === "hyperliquid"
+    )
   }
 
   const positionLeverage = () => {
@@ -534,20 +542,30 @@ export const PositionsPanelRow = (props: {
               </div>
             </Show>
             <div class="flex min-w-0 flex-row items-center gap-[4px]">
-              <img
-                src={venueIconUrl(positionVenue())}
-                alt={venueLabel(positionVenue())}
-                title={venueLabel(positionVenue())}
-                class="h-3.5 w-3.5 shrink-0 rounded-sm"
-              />
-              <span
-                class={cn(
-                  "min-w-0 truncate font-medium",
-                  rebalanceError() && "text-destructive",
-                )}
+              <Show
+                when={props.draft}
+                fallback={
+                  <>
+                    {" "}
+                    <img
+                      src={venueIconUrl(positionVenue())}
+                      alt={venueLabel(positionVenue())}
+                      title={venueLabel(positionVenue())}
+                      class="h-3.5 w-3.5 shrink-0 rounded-sm"
+                    />
+                    <span
+                      class={cn(
+                        "min-w-0 truncate font-medium",
+                        rebalanceError() && "text-destructive",
+                      )}
+                    >
+                      {baseSymbol()}
+                    </span>
+                  </>
+                }
               >
-                {baseSymbol()}
-              </span>
+                {draft => draft().asset(props.symbol)}
+              </Show>{" "}
               <Show when={locked()}>
                 <span
                   class="text-muted-foreground text-[10px]"
@@ -610,7 +628,9 @@ export const PositionsPanelRow = (props: {
               >
                 <td class={positionBodyCellClass("side")}>
                   <div class={positionBodyCellInnerClass}>
-                    <kbd class={rowHintClass()}>t</kbd>
+                    <Show when={!props.draft}>
+                      <kbd class={rowHintClass()}>t</kbd>
+                    </Show>
                     <button
                       type="button"
                       disabled={isClosing()}
@@ -624,7 +644,7 @@ export const PositionsPanelRow = (props: {
                       onClick={() => {
                         const nextSide =
                           props.position().side === "buy" ? "sell" : "buy"
-                        props.onSideChange(props.position().symbol, nextSide)
+                        props.onSideChange(props.symbol, nextSide)
                       }}
                     >
                       {props.position().side === "buy" ? "LONG" : "SHORT"}
@@ -644,7 +664,9 @@ export const PositionsPanelRow = (props: {
                         <span class="text-rose-500 text-[10px]">→ 0%</span>
                       }
                     >
-                      <kbd class={rowHintClass()}>w</kbd>
+                      <Show when={!props.draft}>
+                        <kbd class={rowHintClass()}>w</kbd>
+                      </Show>
                       <input
                         type="number"
                         {...positionCellInputProps}
@@ -652,6 +674,7 @@ export const PositionsPanelRow = (props: {
                           [PORTFOLIO_CELL_ATTR]: "weight",
                           [PORTFOLIO_SYMBOL_ATTR]: props.symbol,
                         }}
+                        aria-label={props.draft ? "Weight %" : undefined}
                         value={weightInput()}
                         onFocus={() => {
                           weightAtFocus = weightInput()
@@ -661,10 +684,7 @@ export const PositionsPanelRow = (props: {
                         onBlur={event => {
                           const raw = event.currentTarget.value
                           if (raw !== "" && raw !== weightAtFocus) {
-                            props.onWeightChange(
-                              props.position().symbol,
-                              Number(raw),
-                            )
+                            props.onWeightChange(props.symbol, Number(raw))
                           }
                           setIsWeightFocused(false)
                           setWeightInput(weight())
@@ -682,10 +702,15 @@ export const PositionsPanelRow = (props: {
                     </Show>
                   </div>
                 </td>
+                {props.draft?.proposed(props.symbol)}
                 <td class={positionBodyCellClass("notional")}>
                   <div class={positionBodyCellInnerClass}>
-                    <kbd class={rowHintClass()}>n</kbd>
-                    <span class="text-muted-foreground text-[10px]">$</span>
+                    <Show when={!props.draft}>
+                      <kbd class={rowHintClass()}>n</kbd>
+                    </Show>
+                    <Show when={!props.draft}>
+                      <span class="text-muted-foreground text-[10px]">$</span>
+                    </Show>
                     <input
                       type="number"
                       {...positionCellInputProps}
@@ -693,6 +718,7 @@ export const PositionsPanelRow = (props: {
                         [PORTFOLIO_CELL_ATTR]: "notional",
                         [PORTFOLIO_SYMBOL_ATTR]: props.symbol,
                       }}
+                      aria-label={props.draft ? "Notional USD" : undefined}
                       value={notionalInput()}
                       onFocus={() => {
                         setIsNotionalFocused(true)
@@ -711,43 +737,46 @@ export const PositionsPanelRow = (props: {
 
                         if (!isValid) return
 
-                        props.onNotionalChange(props.position().symbol, parsed)
+                        props.onNotionalChange(props.symbol, parsed)
                       }}
                       disabled={isClosing()}
                       step={1}
                       min={0}
                       class={cn("w-16", positionInputClass)}
                     />
-                    <TooltipProvider>
-                      <Tooltip>
-                        <TooltipTrigger
-                          class={cn(
-                            "inline-flex h-3 w-3 shrink-0 items-center justify-center align-middle",
-                            !showWarning() && "pointer-events-none opacity-0",
-                          )}
-                        >
-                          <CircleAlert class="h-3 w-3 text-amber-500" />
-                        </TooltipTrigger>
-                        <TooltipContent class="text-xs">
-                          <Show
-                            when={!props.isPrecise && isDeltaBelowMinimum()}
+                    <Show when={!props.draft || showWarning()}>
+                      <TooltipProvider>
+                        <Tooltip>
+                          <TooltipTrigger
+                            class={cn(
+                              "inline-flex h-3 w-3 shrink-0 items-center justify-center align-middle",
+                              !showWarning() && "pointer-events-none opacity-0",
+                            )}
                           >
-                            <p>
-                              Delta ${props.symbolDelta.toFixed(2)} is below $
-                              {MIN_USD} minimum.
-                            </p>
-                          </Show>
-                          <Show when={isBelowMinimum()}>
-                            <p>
-                              Position ${notional().toFixed(2)} below ${MIN_USD}{" "}
-                              minimum.
-                            </p>
-                          </Show>
-                        </TooltipContent>
-                      </Tooltip>
-                    </TooltipProvider>
+                            <CircleAlert class="h-3 w-3 text-amber-500" />
+                          </TooltipTrigger>
+                          <TooltipContent class="text-xs">
+                            <Show
+                              when={!props.isPrecise && isDeltaBelowMinimum()}
+                            >
+                              <p>
+                                Delta ${props.symbolDelta.toFixed(2)} is below $
+                                {MIN_USD} minimum.
+                              </p>
+                            </Show>
+                            <Show when={isBelowMinimum()}>
+                              <p>
+                                Position ${notional().toFixed(2)} below $
+                                {MIN_USD} minimum.
+                              </p>
+                            </Show>
+                          </TooltipContent>
+                        </Tooltip>
+                      </TooltipProvider>
+                    </Show>
                   </div>
                 </td>
+                {props.draft?.factors(props.symbol)}
                 <For each={props.visibleMetricColumns}>
                   {columnId => renderMetricCell(columnId)}
                 </For>
@@ -759,21 +788,26 @@ export const PositionsPanelRow = (props: {
                   style={stickyCellStyle()}
                 >
                   <div class={positionBodyCellInnerClass}>
-                    <kbd class={rowHintClass()}>d</kbd>
+                    <Show when={!props.draft}>
+                      <kbd class={rowHintClass()}>d</kbd>
+                    </Show>
                     <Button
                       variant="ghost"
                       size="icon"
                       class="h-6 w-6"
                       aria-label={
-                        isClosing()
-                          ? `Undo remove ${props.position().symbol}`
-                          : `Remove ${props.position().symbol}`
+                        props.draft
+                          ? "Remove leg"
+                          : isClosing()
+                            ? `Undo remove ${props.position().symbol}`
+                            : `Remove ${props.position().symbol}`
                       }
-                      onClick={() => {
+                      onClick={event => {
+                        event.stopPropagation()
                         if (isClosing()) {
                           props.onUndoRemove(props.position().symbol)
                         } else {
-                          props.onRemove(props.position().symbol)
+                          props.onRemove(props.symbol)
                         }
                       }}
                     >

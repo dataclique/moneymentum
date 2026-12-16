@@ -314,24 +314,44 @@ struct LiveIngestionRunView {
 pub(crate) async fn latest_status(
     pool: &SqlitePool,
 ) -> Result<Option<IngestionRunStatus>, IngestionError> {
+    Ok(latest_run(pool, None).await?.map(|run| run.status))
+}
+
+pub(crate) async fn latest_for_work(
+    pool: &SqlitePool,
+    work: IngestionWork,
+) -> Result<Option<IngestionRun>, IngestionError> {
+    latest_run(pool, Some(work)).await
+}
+
+async fn latest_run(
+    pool: &SqlitePool,
+    work: Option<IngestionWork>,
+) -> Result<Option<IngestionRun>, IngestionError> {
     let event_sorcery::Table(table) = IngestionRun::PROJECTION;
     let micros_substr_start = INGESTION_RUN_ID_PREFIX.len() + 1;
     let query = format!(
         "SELECT view_id, payload FROM {table}
+         WHERE ?1 IS NULL OR schedule_key = ?1
          ORDER BY
            CAST(substr(view_id, {micros_substr_start},
              instr(substr(view_id, {micros_substr_start}), '-') - 1) AS INTEGER) DESC,
            view_id DESC"
     );
 
-    let mut rows = sqlx::query_as::<_, (String, String)>(AssertSqlSafe(query)).fetch(pool);
+    let mut rows = sqlx::query_as::<_, (String, String)>(AssertSqlSafe(query))
+        .bind(work.map(IngestionWork::schedule_key))
+        .fetch(pool);
     while let Some((view_id, payload)) = rows
         .try_next()
         .await
         .map_err(|err| IngestionError::Projection(ProjectionError::from(err)))?
     {
         match serde_json::from_str::<LiveIngestionRunView>(&payload) {
-            Ok(view) => return Ok(Some(view.live.status)),
+            Ok(view) if work.is_none_or(|unit| unit.schedule_key() == view.live.schedule_key) => {
+                return Ok(Some(view.live));
+            }
+            Ok(_) => {}
             Err(error) => {
                 warn!(
                     aggregate_id = %view_id,
@@ -681,12 +701,12 @@ mod tests {
         let (store, projection, _pool) = ingestion_store().await;
         let first_pass = create_runs_for_active_units(&store, &projection).await;
         assert!(first_pass.error.is_none());
-        assert!(!first_pass.enqueued.is_empty());
+        assert_ne!(first_pass.enqueued.len(), 0);
 
         let outcome = create_runs_for_active_units(&store, &projection).await;
 
         assert!(outcome.error.is_none());
-        assert!(outcome.enqueued.is_empty());
+        assert_eq!(outcome.enqueued.len(), 0);
     }
 
     #[traced_test]

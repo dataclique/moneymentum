@@ -28,6 +28,8 @@ import {
 } from "./portfolioCellFocus"
 
 export interface PortfolioKeyboardActions {
+  researchOnly?: boolean
+  onAddLeg?: () => void
   isQuantActive: () => boolean
   activatePanel: (panelId: KeyboardPanelId) => void
   getPortfolioSymbols: () => string[]
@@ -257,6 +259,14 @@ export const PortfolioKeyboardProvider = (props: {
   }
 
   const handlePortfolioKeys = (event: KeyboardEvent) => {
+    if (props.actions.researchOnly) {
+      if (event.key === "l") {
+        event.preventDefault()
+        if (!event.repeat) props.actions.onAddLeg?.()
+        return
+      }
+      if (!event.shiftKey && ["[", "]"].includes(event.key)) return
+    }
     // Account leverage: Shift+[ ] (event.key is {/} on many layouts).
     if (
       event.shiftKey &&
@@ -346,7 +356,13 @@ export const PortfolioKeyboardProvider = (props: {
       return
     }
 
-    if (event.key === "t") {
+    if (props.actions.researchOnly && event.key === "a") {
+      event.preventDefault()
+      focusPortfolioCell(ensured, "ticker")
+      return
+    }
+
+    if (event.key === (props.actions.researchOnly ? "s" : "t")) {
       event.preventDefault()
       const side = props.actions.getPositionSide(ensured)
       if (side === undefined || props.actions.isPositionClosing(ensured)) {
@@ -470,6 +486,12 @@ export const PortfolioKeyboardProvider = (props: {
   }
 
   const handleKeyDown = (event: KeyboardEvent) => {
+    if (
+      props.actions.researchOnly &&
+      (event.key === "4" || event.defaultPrevented)
+    ) {
+      return
+    }
     // A read-only panel has no local shortcuts. Allow explicit panel navigation only.
     if (props.actions.isQuantActive()) {
       const panel = panelIdForDigitKey(event.key)

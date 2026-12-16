@@ -14,7 +14,10 @@ import {
 const layoutWithPanels = (panelIds: readonly string[]): SerializedDockview =>
   ({
     panels: Object.fromEntries(
-      panelIds.map(panelId => [panelId, { id: panelId }]),
+      panelIds.map(panelId => [
+        panelId,
+        { id: panelId, contentComponent: panelId, tabComponent: "tab" },
+      ]),
     ),
   }) as unknown as SerializedDockview
 
@@ -31,6 +34,11 @@ const stubDockviewHost = (handling: SavedLayoutHandling) => {
   let openPanelIds: string[] = []
 
   const host: PortfolioLayoutHost = {
+    lookup: id =>
+      id === "sleeves" ? undefined : { component: id, tabComponent: "tab" },
+    removePanel: id => {
+      openPanelIds = openPanelIds.filter(panel => panel !== id)
+    },
     fromJSON: layout => {
       restoreAttempts.push(layout)
       if (handling.outcome === "throws") {
@@ -137,6 +145,28 @@ describe("restorePortfolioDockviewLayout", () => {
     expect(calls.cleared).toBe(0)
     expect(calls.defaultsApplied).toBe(0)
     expect(storedLayout()).toEqual(savedLayout)
+  })
+
+  it("retires the standalone sleeve tab without losing other panels or drafts", () => {
+    const panels = [...defaultLayoutPanelIds, "quant", "sleeves"]
+    const saved = layoutWithPanels(panels)
+    saved.panels.quant.tabComponent = "obsoleteTab"
+    writePortfolioDockviewLayout(saved)
+    localStorage.setItem("moneymentum.sleeves.v1", "draft")
+    const { restoreWorkspace, restoreAttempts, calls } = stubDockviewHost({
+      outcome: "restores",
+      panelIds: panels,
+    })
+    restoreWorkspace()
+    expect(restoreAttempts[0].panels.sleeves.contentComponent).toBe(
+      "retiredPanel",
+    )
+    expect(restoreAttempts[0].panels.quant.tabComponent).toBe("tab")
+    expect(calls.defaultsApplied).toBe(0)
+    expect(storedLayout()).toEqual(
+      layoutWithPanels([...defaultLayoutPanelIds, "quant"]),
+    )
+    expect(localStorage.getItem("moneymentum.sleeves.v1")).toBe("draft")
   })
 
   it("repairs an older layout that predates a required panel", () => {

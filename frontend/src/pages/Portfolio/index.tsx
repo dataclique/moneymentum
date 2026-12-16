@@ -1,4 +1,8 @@
-import { portfolioTitle, builderPositions, type Exposure } from "./exposure"
+import { loadPerpEquity } from "./exposure"
+import { useQuery } from "@tanstack/solid-query"
+import * as Effect from "effect/Effect"
+import { SleevePanel } from "./sleeves/SleevePanel"
+import { createScratchpad } from "./sleeves/scratchpad"
 import {
   createEffect,
   createMemo,
@@ -9,13 +13,6 @@ import {
   onMount,
   Show,
 } from "solid-js"
-import * as Data from "effect/Data"
-import * as Duration from "effect/Duration"
-import * as Effect from "effect/Effect"
-import * as Schedule from "effect/Schedule"
-import { toast } from "solid-sonner"
-import hyperliquidIconUrl from "@/assets/venues/hyperliquid.png"
-import deriveIconUrl from "@/assets/venues/derive.png"
 import { ModeToggle } from "@/components/ui/mode-toggle"
 import { WalletHeader } from "@/components/wallet-header"
 import { WalletProvider } from "@/contexts/WalletProvider"
@@ -25,16 +22,11 @@ import {
   bindDockviewSolidOwner,
   releaseDockviewSolidOwner,
 } from "@/lib/dockviewSolidOwner"
-import { getErrorMessage } from "@/lib/error-message"
-import { hasLiveEip1193Provider } from "@/reown/evmAppKit"
-import { WalletOperationContextChanged } from "@/services/wallet"
 import { useNetwork } from "@/hooks/useNetwork"
 import { useWallet } from "@/hooks/useWallet"
 import {
-  formatUsdBalance,
   useHyperliquidFundingRates,
   useHyperliquidTickers,
-  useWalletSettings,
 } from "@/hooks/useTrading"
 import "@arminmajerie/dockview-solid/styles/dockview.css"
 import {
@@ -51,32 +43,20 @@ import {
 import { DerivePanel } from "./components/DerivePanel"
 import { DeriveSettingsMenu } from "./components/DeriveSettingsMenu"
 import { FactorsPanel } from "./components/FactorsPanel"
-import {
-  HyperliquidPanel,
-  openHyperliquidConnectModal,
-} from "./components/HyperliquidPanel"
+import { HyperliquidPanel } from "./components/HyperliquidPanel"
 import { PerformancePanel } from "./components/PerformancePanel"
 import { PortfolioSettingsMenu } from "./components/PortfolioSettingsMenu"
-import { PositionsPanel } from "./components/PositionsPanel/PositionsPanel"
-import { usePortfolioMetricVisibility } from "./components/PositionsPanel/portfolioMetricVisibility"
+import { useFactorScores } from "./hooks/useFactorScores"
+import {
+  visiblePortfolioMetricColumns,
+  usePortfolioMetricVisibility,
+} from "./components/PositionsPanel/portfolioMetricVisibility"
 import {
   readDeriveGreeksVisible,
   writeDeriveGreeksVisible,
 } from "@/components/derive-options/deriveChromeStorage"
 import { QuantPanel } from "./components/QuantPanel"
-import { RiskPanel } from "./components/RiskPanel"
-import {
-  StagedChangesPanel,
-  resolveStagedConnectionState,
-  type StagedConnectionState,
-} from "./components/StagedChangesPanel"
-import { WalletPinDialog } from "./components/WalletPinDialog"
 import { useBeta, type BetaBenchmark } from "./hooks/useBeta"
-import {
-  usePortfolioState,
-  writeManualWeightEntry,
-  writePreciseToggle,
-} from "./hooks/usePortfolioState"
 import {
   persistPortfolioDockviewLayout,
   restorePortfolioDockviewLayout,
@@ -96,11 +76,8 @@ import {
   PortfolioKeyboardProvider,
   tryUsePortfolioKeyboardContext,
   type KeyboardPanelId,
-  type PortfolioKeyboardActions,
   usePortfolioKeyboardContext,
 } from "./keyboard"
-import { positionStatus } from "./components/PositionsPanel/positionRowModel"
-import { dispatchAllSymbolClick } from "./components/PositionsPanel/allSymbolRowModel"
 import "./portfolio-dockview.css"
 
 type PortfolioPanelId =
@@ -108,12 +85,10 @@ type PortfolioPanelId =
   | "hyperliquid"
   | "derive"
   | "performance"
-  | "staged"
   | "factors"
-  | "risk"
   | "quant"
 
-type ClosablePanelId = "performance" | "factors" | "risk" | "quant"
+type ClosablePanelId = "performance" | "factors" | "quant"
 
 type PanelCatalogEntry =
   | {
@@ -161,13 +136,6 @@ const panelCatalog: PanelCatalogEntry[] = [
     closable: true,
   },
   {
-    id: "staged",
-    title: "STAGED CHANGES",
-    component: "staged",
-    tabComponent: "stagedTab",
-    closable: false,
-  },
-  {
     id: "quant",
     title: "QUANT PICKS",
     component: "quant",
@@ -178,13 +146,6 @@ const panelCatalog: PanelCatalogEntry[] = [
     id: "factors",
     title: "FACTORS",
     component: "factors",
-    tabComponent: "closableTab",
-    closable: true,
-  },
-  {
-    id: "risk",
-    title: "RISK",
-    component: "risk",
     tabComponent: "closableTab",
     closable: true,
   },
@@ -209,58 +170,6 @@ const bitcoinBetaBenchmark: BetaBenchmark = {
   lookback: "365 calendar days",
 }
 
-const VenueBalancesHeader = (props: { book?: Exposure }) => {
-  const { data: walletSettings } = useWalletSettings()
-
-  const connectedVenues = () =>
-    walletSettings().venues.filter(
-      venue =>
-        venue.connected &&
-        (venue.id === "hyperliquid" || venue.balanceUsd !== null),
-    )
-
-  return (
-    <div class="flex items-center gap-3">
-      <For each={connectedVenues()}>
-        {venue => (
-          <div class="flex items-center gap-1.5">
-            <img
-              src={
-                venue.id === "hyperliquid" ? hyperliquidIconUrl : deriveIconUrl
-              }
-              alt=""
-              class="size-4"
-              aria-hidden="true"
-            />
-            <span class="sr-only">
-              {venue.id === "hyperliquid" ? "Hyperliquid" : "Derive"}
-            </span>
-            <span class="font-mono text-[12px]">
-              <Show
-                when={venue.id === "hyperliquid"}
-                fallback={`$${formatUsdBalance(venue.balanceUsd ?? 0)}`}
-              >
-                <Show
-                  when={props.book?.equity}
-                  fallback="Perp equity unavailable"
-                >
-                  {point => (
-                    <span title={new Date(point()[0]).toISOString()}>
-                      Perp equity ${formatUsdBalance(Number(point()[1]))} ·{" "}
-                      {new Date(point()[0]).toLocaleTimeString()}
-                    </span>
-                  )}
-                </Show>
-              </Show>
-            </span>
-          </div>
-        )}
-      </For>
-    </div>
-  )
-}
-
-/** App-token theme; avoids dockview-theme-dark (#1e1e1e) fighting --background. */
 const portfolioDockviewTheme: DockviewTheme = {
   name: "portfolio",
   className: "portfolio-dockview-theme",
@@ -423,59 +332,23 @@ const AddPanelMenu = (props: IDockviewHeaderActionsProps) => {
   )
 }
 
-class Eip1193ProviderNotReady extends Data.TaggedError(
-  "Eip1193ProviderNotReady",
-) {}
-
-const EIP1193_PROVIDER_POLL_ATTEMPTS = 30
-const EIP1193_PROVIDER_POLL_INTERVAL_MS = 50
-
-const checkLiveEip1193Provider = (): Effect.Effect<
-  boolean,
-  Eip1193ProviderNotReady
-> =>
-  Effect.tryPromise({
-    try: () => hasLiveEip1193Provider(),
-    catch: () => new Eip1193ProviderNotReady(),
-  })
-
-const requireLiveEip1193Provider: Effect.Effect<void, Eip1193ProviderNotReady> =
-  checkLiveEip1193Provider().pipe(
-    Effect.flatMap(ready =>
-      ready ? Effect.void : Effect.fail(new Eip1193ProviderNotReady()),
-    ),
-  )
-
-// AppKit account callback can fire before getProvider is ready.
-const waitForLiveEip1193Provider = requireLiveEip1193Provider.pipe(
-  Effect.retry(
-    Schedule.intersect(
-      Schedule.recurs(EIP1193_PROVIDER_POLL_ATTEMPTS - 1),
-      Schedule.spaced(Duration.millis(EIP1193_PROVIDER_POLL_INTERVAL_MS)),
-    ),
-  ),
-)
-
 const PortfolioPage = () => {
   const { isNetworkSwitching } = useNetwork()
-  const {
-    hasStoredSession,
-    isLocked,
-    isHyperliquidConnected,
-    isDeriveConnected,
-    isDeriveLocked,
-    hasVerifiedSessionPin,
-    authorizeAgent,
-    setMainAddress,
-  } = useWallet()
-  const shell = usePortfolioShell()
+  const { mainAddress, networkMode } = useWallet()
+  const equity = useQuery(() => {
+    const user = mainAddress(),
+      network = networkMode()
+    return {
+      queryKey: ["sizingEquity", user, network],
+      enabled: !!user,
+      refetchInterval: 60000,
+      retry: 1,
+      queryFn: ({ signal }) =>
+        user ? Effect.runPromise(loadPerpEquity(user, network, signal)) : null,
+    }
+  })
+  const pad = createScratchpad()
   const DockviewProviders = useDockviewPanelProviders()
-  const portfolio = usePortfolioState()
-
-  const [pinDialogOpen, setPinDialogOpen] = createSignal(false)
-  const [pinDialogMode, setPinDialogMode] = createSignal<
-    "authorize" | "unlock"
-  >("authorize")
   const { metricVisibility, setMetricColumnVisible } =
     usePortfolioMetricVisibility()
   const [deriveGreeksVisible, setDeriveGreeksVisible] = createSignal(
@@ -495,180 +368,30 @@ const PortfolioPage = () => {
     api: DockviewApi
     portfolioPanel: ReturnType<DockviewApi["addPanel"]>
     performancePanel: ReturnType<DockviewApi["addPanel"]>
-    stagedPanel: ReturnType<DockviewApi["addPanel"]>
+    quantPanel: ReturnType<DockviewApi["addPanel"]>
     factorsPanel: ReturnType<DockviewApi["addPanel"]>
   } | null>(null)
-
-  const stagedConnectionState = (): StagedConnectionState =>
-    resolveStagedConnectionState({
-      hyperliquidPublicConnected: isHyperliquidConnected(),
-      hasHyperliquidAgent: hasStoredSession(),
-      hyperliquidUnlocked: hasStoredSession() && !isLocked(),
-      deriveConnected: isDeriveConnected(),
-      deriveUnlocked: isDeriveConnected() && !isDeriveLocked(),
-      hasHyperliquidStagedChanges: portfolio.stagedTrades.some(
-        trade => trade.venue === "hyperliquid",
-      ),
-      hasDeriveStagedChanges: portfolio.stagedTrades.some(
-        trade => trade.venue === "derive",
-      ),
-    })
-
-  const openHyperliquidWalletConnect = () => {
-    shell.focusVenue({ venue: "hyperliquid", openConnect: true })
-  }
-
-  const openDeriveWalletConnect = () => {
-    shell.focusVenue({ venue: "derive", focusWalletField: true })
-  }
-
-  const authorizeAgentWithSessionPin = () => {
-    void Effect.runPromise(
-      authorizeAgent().pipe(
-        Effect.tap(() =>
-          Effect.sync(() => {
-            toast.success("Hyperliquid agent connected")
-          }),
-        ),
-        Effect.catchAll(error =>
-          Effect.sync(() => {
-            if (error.cause instanceof WalletOperationContextChanged) {
-              return
-            }
-            console.error("Failed to authorize Hyperliquid agent:", error)
-            toast.error(getErrorMessage(error))
-          }),
-        ),
-      ),
-    )
-  }
-
-  /**
-   * Staged "Connect Hyperliquid agent":
-   * - Stored agent exists -> unlock with PIN (never mint a replacement agent)
-   * - Live Reown provider required before approveAgent (remembered address is
-   *   read-only; AppKit enableReconnect is false)
-   * - Open AppKit Connect in place when the provider is missing -- do not bounce
-   *   to the Hyperliquid tab (remembered public address already looks "connected")
-   * - PIN already entered this browser session -> authorize agent, then wallet sign
-   * - otherwise -> PIN dialog, then authorize
-   */
-  const continueHyperliquidAgentAuthorize = () => {
-    if (hasVerifiedSessionPin()) {
-      authorizeAgentWithSessionPin()
-      return
-    }
-    setPinDialogMode("authorize")
-    setPinDialogOpen(true)
-  }
-
-  const beginHyperliquidTradingConnect = () => {
-    if (hasStoredSession()) {
-      setPinDialogMode("unlock")
-      setPinDialogOpen(true)
-      return
-    }
-
-    void Effect.runPromise(
-      checkLiveEip1193Provider().pipe(
-        Effect.flatMap(ready =>
-          Effect.sync(() => {
-            if (ready) {
-              continueHyperliquidAgentAuthorize()
-              return
-            }
-
-            // Remembered HL address loads the portfolio, but approveAgent needs a live
-            // injected provider. Opening AppKit here avoids the Hyperliquid-tab dead
-            // end (panel treats remembered address as already connected).
-            openHyperliquidConnectModal({
-              setMainAddress,
-              onConnected: () => {
-                void Effect.runPromise(
-                  waitForLiveEip1193Provider.pipe(
-                    Effect.tap(() =>
-                      Effect.sync(() => {
-                        continueHyperliquidAgentAuthorize()
-                      }),
-                    ),
-                    Effect.catchAll(() =>
-                      Effect.sync(() => {
-                        toast.error(
-                          "Wallet connected, but the signer is not ready. Click Connect Hyperliquid agent again.",
-                        )
-                      }),
-                    ),
-                  ),
-                )
-              },
-            })
-          }),
-        ),
-        Effect.catchAll(error =>
-          Effect.sync(() => {
-            toast.error(getErrorMessage(error))
-          }),
-        ),
-      ),
-    )
-  }
-
-  const handlePrimaryStagedAction = () => {
-    switch (stagedConnectionState()) {
-      case "chooseVenue":
-      case "agentLocked":
-        return
-      case "agentMissing":
-        beginHyperliquidTradingConnect()
-        return
-      case "ready":
-        portfolio.handleRebalancePositions()
-    }
-  }
-
-  // createEffect: persist precise toggle to localStorage when it changes
-  createEffect(() => {
-    writePreciseToggle(portfolio.isPrecise)
-  })
-
-  // createEffect: persist manual weight entry toggle to localStorage when it changes
-  createEffect(() => {
-    writeManualWeightEntry(portfolio.isManualWeightEntry)
-  })
 
   // createEffect: persist Derive greeks visibility when gear / close toggle changes
   createEffect(() => {
     writeDeriveGreeksVisible(deriveGreeksVisible())
   })
 
+  const scores = useFactorScores()
+  const scoresByTicker = createMemo(
+    () => new Map((scores.data ?? []).map(s => [s.ticker.toUpperCase(), s])),
+  )
   const tickersQuery = useHyperliquidTickers()
   const fundingRatesQuery = useHyperliquidFundingRates()
   const screenerSymbols = () => tickersQuery.data ?? []
   const fundingRatesByBaseSymbol = () => fundingRatesQuery.data ?? {}
 
-  const book = () => portfolio.book
-  const builders = () => book()?.builders ?? []
-  const extra = createMemo(() => builderPositions(builders()))
-  const displayTargets = createMemo(() => ({
-    ...portfolio.targetPortfolio,
-    ...extra(),
-  }))
-  const displayCurrent = createMemo(() => ({
-    ...portfolio.currentPortfolio,
-    ...extra(),
-  }))
-  const tabTitle = createMemo(() =>
-    portfolioTitle(displayCurrent(), displayTargets()),
-  )
-  const gross = createMemo(
-    () => portfolio.targetTotalNotional + portfolio.lockedNotional,
-  )
+  const tabTitle = () => "PORTFOLIO (" + String(pad.count()) + ")"
   const betaResult = useBeta(
-    () => displayTargets(),
-    () => portfolio.readonlyBetaPositions,
+    pad.targets,
+    () => [],
     () => bitcoinBetaBenchmark,
   )
-
   // createEffect: keep PORTFOLIO tab title count in sync
   createEffect(() => {
     const label = tabTitle()
@@ -720,14 +443,11 @@ const PortfolioPage = () => {
         digit={PANEL_DIGIT_BY_ID.portfolio}
         trailing={
           <PortfolioSettingsMenu
-            isPrecise={portfolio.isPrecise}
-            onPreciseChange={value => {
-              portfolio.setIsPrecise(value)
-            }}
-            isManualWeightEntry={portfolio.isManualWeightEntry}
-            onManualWeightEntryChange={value => {
-              portfolio.setManualWeightEntry(value)
-            }}
+            isPrecise={false}
+            onPreciseChange={() => undefined}
+            isManualWeightEntry={true}
+            onManualWeightEntryChange={() => undefined}
+            researchOnly
             metricVisibility={metricVisibility()}
             onMetricVisibilityChange={setMetricColumnVisible}
           />
@@ -766,64 +486,34 @@ const PortfolioPage = () => {
     )
   }
 
-  const StagedTab = (props: IDockviewPanelHeaderProps) => (
-    <KeyboardAwareDockviewProviders>
-      <LockedTabWithDigit {...props} digit={PANEL_DIGIT_BY_ID.staged} />
-    </KeyboardAwareDockviewProviders>
-  )
-
   const panelComponents = {
+    retiredPanel: () => null,
     portfolio: (_props: IDockviewPanelProps) => (
       <KeyboardAwareDockviewProviders>
         <div class="portfolio-dockview-panel-body">
-          <div class="flex h-full flex-col">
-            <div class="min-h-0 flex-1">
-              <PositionsPanel
-                sizingBlocked={portfolio.sizingBlocked}
-                currentPortfolio={displayCurrent()}
-                targetPortfolio={displayTargets()}
-                deletedArchive={portfolio.deletedArchive}
-                errorsBySymbol={portfolio.errorsBySymbol}
-                isLoading={portfolio.isPositionsLoading}
-                fundingIsLoading={fundingRatesQuery.isLoading}
-                leverageLimitsIsLoading={portfolio.isLeverageLimitsLoading}
-                leverageLimitsMap={portfolio.leverageLimitsMap}
-                _isRebalancing={portfolio.isRebalancing}
-                isPrecise={portfolio.isPrecise}
-                onRemove={portfolio.handleRemoveToken}
-                onUndoRemove={portfolio.handleUndoRemoveToken}
-                onSideChange={portfolio.handleSideChange}
-                onLeverageChange={portfolio.handleLeverageChange}
-                onNotionalChange={portfolio.handleNotionalChange}
-                onWeightChange={portfolio.handleWeightChange}
-                fundingRatesByBaseSymbol={fundingRatesByBaseSymbol()}
-                targetTotalNotional={gross()}
-                symbolsBelowMinimum={portfolio.symbolsBelowMinimum}
-                symbolsDeltaBelowMinimum={portfolio.symbolsDeltaBelowMinimum}
-                hasTotalWeightExceeded={portfolio.hasTotalWeightExceeded}
-                hasUnderAllocation={portfolio.hasUnderAllocation}
-                targetAllocationPercent={portfolio.targetAllocationPercent}
-                readonlyBtcRows={portfolio.readonlyBtcRows}
-                isReadonlyBtcLoading={portfolio.isReadonlyBtcLoading}
-                readonlyBtcError={portfolio.readonlyBtcError}
-                readonlyBtcValidationError={
-                  portfolio.readonlyBtcValidationError
-                }
-                onAddReadonlyBtcAddress={portfolio.addReadonlyBtcAddress}
-                onRemoveReadonlyBtcAddress={portfolio.removeReadonlyBtcAddress}
-                onReadonlyBtcIncludeInBetaChange={
-                  portfolio.setReadonlyBtcIncludeInBeta
-                }
-                metricVisibility={metricVisibility()}
-                isBalanceLoading={portfolio.isBalanceLoading}
-                targetCrossAccountLeverage={
-                  portfolio.targetCrossAccountLeverage
-                }
-                onCrossAccountLeverageChange={
-                  portfolio.handleCrossAccountLeverageChange
-                }
-              />
-            </div>
+          <div
+            class="flex h-full flex-col"
+            data-portfolio-panel="portfolio"
+            tabIndex={-1}
+          >
+            <Show when={mainAddress()?.toLowerCase() ?? "guest"} keyed>
+              {wallet => (
+                <SleevePanel
+                  wallet={wallet}
+                  equity={equity.data}
+                  registerLeverage={pad.registerLeverage}
+                  research={{
+                    columns: visiblePortfolioMetricColumns(
+                      metricVisibility(),
+                    ).filter(id => id !== "beta"),
+                    scores: scoresByTicker(),
+                    funding: fundingRatesByBaseSymbol(),
+                  }}
+                  register={pad.register}
+                  report={pad.report}
+                />
+              )}
+            </Show>
           </div>
         </div>
       </KeyboardAwareDockviewProviders>
@@ -833,16 +523,14 @@ const PortfolioPage = () => {
         <div class="portfolio-dockview-panel-body">
           <HyperliquidPanel
             screenerSymbols={screenerSymbols}
-            targetPortfolio={portfolio.targetPortfolio}
-            deletedArchive={portfolio.deletedArchive}
+            targetPortfolio={pad.selected(screenerSymbols())}
+            deletedArchive={{}}
             fundingIsLoading={fundingRatesQuery.isLoading}
             fundingRatesByBaseSymbol={fundingRatesByBaseSymbol()}
             metricVisibility={metricVisibility()}
-            onRemove={portfolio.handleRemoveToken}
-            onUndoRemove={portfolio.handleUndoRemoveToken}
-            onAddSymbol={symbol => {
-              portfolio.handleAddToken(symbol, "perp", "hyperliquid")
-            }}
+            onRemove={pad.toggle}
+            onUndoRemove={pad.toggle}
+            onAddSymbol={pad.toggle}
           />
         </div>
       </KeyboardAwareDockviewProviders>
@@ -869,12 +557,6 @@ const PortfolioPage = () => {
               isPanelVisible={isPanelVisible}
               greeksVisible={deriveGreeksVisible}
               onGreeksVisibleChange={setDeriveGreeksVisible}
-              onAddOption={request => {
-                portfolio.handleAddToken(request.symbol, "option", "derive", {
-                  side: request.side,
-                  notional: request.notional,
-                })
-              }}
             />
           </div>
         </KeyboardAwareDockviewProviders>
@@ -884,28 +566,6 @@ const PortfolioPage = () => {
       <KeyboardAwareDockviewProviders>
         <div class="portfolio-dockview-panel-body">
           <PerformancePanel />
-        </div>
-      </KeyboardAwareDockviewProviders>
-    ),
-    staged: (_props: IDockviewPanelProps) => (
-      <KeyboardAwareDockviewProviders>
-        <div class="portfolio-dockview-panel-body">
-          <StagedChangesPanel
-            stagedTrades={portfolio.stagedTrades}
-            currentTotalNotional={
-              portfolio.currentTotalNotional + portfolio.lockedNotional
-            }
-            targetTotalNotional={gross()}
-            currentCrossAccountLeverage={portfolio.currentCrossAccountLeverage}
-            targetCrossAccountLeverage={portfolio.targetCrossAccountLeverage}
-            onPrimaryAction={handlePrimaryStagedAction}
-            onChooseHyperliquid={openHyperliquidWalletConnect}
-            onChooseDerive={openDeriveWalletConnect}
-            isRebalancing={portfolio.isRebalancing}
-            canSubmit={portfolio.canSubmit}
-            connectionState={stagedConnectionState()}
-            onClearAll={portfolio.handleResetToCurrent}
-          />
         </div>
       </KeyboardAwareDockviewProviders>
     ),
@@ -931,13 +591,6 @@ const PortfolioPage = () => {
         </div>
       </KeyboardAwareDockviewProviders>
     ),
-    risk: (_props: IDockviewPanelProps) => (
-      <KeyboardAwareDockviewProviders>
-        <div class="portfolio-dockview-panel-body">
-          <RiskPanel book={book()} />
-        </div>
-      </KeyboardAwareDockviewProviders>
-    ),
   }
 
   const applyDefaultLayout = (api: DockviewApi) => {
@@ -945,18 +598,16 @@ const PortfolioPage = () => {
     const hyperliquidConfig = findPanelCatalogEntry("hyperliquid")
     const deriveConfig = findPanelCatalogEntry("derive")
     const performanceConfig = findPanelCatalogEntry("performance")
-    const stagedConfig = findPanelCatalogEntry("staged")
+    const quantConfig = findPanelCatalogEntry("quant")
     const factorsConfig = findPanelCatalogEntry("factors")
-    const riskConfig = findPanelCatalogEntry("risk")
 
     if (
       portfolioConfig === undefined ||
       hyperliquidConfig === undefined ||
       deriveConfig === undefined ||
       performanceConfig === undefined ||
-      stagedConfig === undefined ||
-      factorsConfig === undefined ||
-      riskConfig === undefined
+      quantConfig === undefined ||
+      factorsConfig === undefined
     ) {
       return
     }
@@ -992,11 +643,11 @@ const PortfolioPage = () => {
       position: { referencePanel: portfolioConfig.id, direction: "right" },
     })
 
-    const stagedPanel = api.addPanel({
-      id: stagedConfig.id,
-      component: stagedConfig.component,
-      tabComponent: stagedConfig.tabComponent,
-      title: stagedConfig.title,
+    const quantPanel = api.addPanel({
+      id: quantConfig.id,
+      component: quantConfig.component,
+      tabComponent: quantConfig.tabComponent,
+      title: quantConfig.title,
       position: { referencePanel: performanceConfig.id, direction: "below" },
     })
 
@@ -1005,22 +656,14 @@ const PortfolioPage = () => {
       component: factorsConfig.component,
       tabComponent: factorsConfig.tabComponent,
       title: factorsConfig.title,
-      position: { referencePanel: stagedConfig.id, direction: "right" },
-    })
-
-    api.addPanel({
-      id: riskConfig.id,
-      component: riskConfig.component,
-      tabComponent: riskConfig.tabComponent,
-      title: riskConfig.title,
-      position: { referencePanel: factorsConfig.id, direction: "right" },
+      position: { referencePanel: quantConfig.id, direction: "right" },
     })
 
     setDefaultLayoutSizing({
       api,
       portfolioPanel,
       performancePanel,
-      stagedPanel,
+      quantPanel,
       factorsPanel,
     })
   }
@@ -1065,12 +708,12 @@ const PortfolioPage = () => {
       pending.portfolioPanel.group.api.setSize({ width: leftWidth })
       pending.performancePanel.group.api.setSize({ width: rightWidth })
       pending.performancePanel.api.setSize({ height: topHeight })
-      pending.stagedPanel.group.api.setSize({
-        width: Math.floor(rightWidth * 0.4),
+      pending.quantPanel.group.api.setSize({
+        width: Math.floor(rightWidth * 0.65),
         height: bottomHeight,
       })
       pending.factorsPanel.group.api.setSize({
-        width: Math.floor(rightWidth * 0.25),
+        width: Math.floor(rightWidth * 0.35),
       })
       setDefaultLayoutSizing(null)
     }, 0)
@@ -1087,6 +730,11 @@ const PortfolioPage = () => {
     setDockviewApi(event.api)
 
     const layoutHost: PortfolioLayoutHost = {
+      lookup: findPanelCatalogEntry,
+      removePanel: id => {
+        const panel = event.api.getPanel(id)
+        if (panel) event.api.removePanel(panel)
+      },
       fromJSON: layout => {
         event.api.fromJSON(layout)
       },
@@ -1153,67 +801,14 @@ const PortfolioPage = () => {
     activePanelChangeDisposable?.dispose()
   })
 
-  const keyboardActions = (): PortfolioKeyboardActions => ({
+  const keyboardActions = {
+    ...pad.keys,
     isQuantActive: () => dockviewApi()?.activePanel?.id === "quant",
     activatePanel: (panelId: KeyboardPanelId) => {
       dockviewApi()?.getPanel(panelId)?.api.setActive()
     },
-    getPortfolioSymbols: () =>
-      Object.keys({
-        ...portfolio.currentPortfolio,
-        ...portfolio.targetPortfolio,
-      }),
-    getAllSymbolSymbols: () => screenerSymbols(),
-    isPinDialogOpen: () => pinDialogOpen(),
-    connectionState: () => stagedConnectionState(),
-    isDeriveSessionLocked: () => isDeriveLocked(),
-    onRemove: portfolio.handleRemoveToken,
-    onUndoRemove: portfolio.handleUndoRemoveToken,
-    onSideChange: portfolio.handleSideChange,
-    onLeverageChange: portfolio.handleLeverageChange,
-    getPositionSide: symbol =>
-      (
-        portfolio.targetPortfolio[symbol] ??
-        portfolio.deletedArchive[symbol] ??
-        portfolio.currentPortfolio[symbol]
-      )?.side,
-    getPositionLeverage: symbol => {
-      const position =
-        portfolio.targetPortfolio[symbol] ??
-        portfolio.deletedArchive[symbol] ??
-        portfolio.currentPortfolio[symbol]
-      return position?.kind === "perp" ? position.leverage : undefined
-    },
-    getMaxLeverage: symbol => portfolio.leverageLimitsMap[symbol],
-    getCrossAccountLeverage: () => portfolio.targetCrossAccountLeverage,
-    onCrossAccountLeverageChange: portfolio.handleCrossAccountLeverageChange,
-    isPositionClosing: symbol =>
-      positionStatus(
-        symbol,
-        portfolio.currentPortfolio,
-        portfolio.targetPortfolio,
-      ) === "closing",
-    onAllSymbolEnter: symbol => {
-      dispatchAllSymbolClick(
-        symbol,
-        portfolio.targetPortfolio,
-        portfolio.deletedArchive,
-        {
-          onAdd: addSymbol => {
-            portfolio.handleAddToken(addSymbol, "perp", "hyperliquid")
-          },
-          onRemove: portfolio.handleRemoveToken,
-          onUndoRemove: portfolio.handleUndoRemoveToken,
-        },
-      )
-    },
-    onStagedSubmit: handlePrimaryStagedAction,
-    onStagedClearAll: portfolio.handleResetToCurrent,
-    onOpenWalletPinDialog: () => {
-      beginHyperliquidTradingConnect()
-    },
-  })
-
+    getAllSymbolSymbols: screenerSymbols,
+  }
   let keyboardBridge: ReturnType<typeof usePortfolioKeyboardContext> | undefined
   let activePanelChangeDisposable: { dispose: () => void } | undefined
 
@@ -1241,7 +836,9 @@ const PortfolioPage = () => {
 
   const HotkeyBarHost = () => {
     const keyboard = usePortfolioKeyboardContext()
-    return <PortfolioHotkeyBar focusedPanel={keyboard.focusedPanel()} />
+    return (
+      <PortfolioHotkeyBar researchOnly focusedPanel={keyboard.focusedPanel()} />
+    )
   }
 
   /** Bind dockview portals under the keyboard provider owner so panels see hotkeys. */
@@ -1254,33 +851,36 @@ const PortfolioPage = () => {
   }
 
   return (
-    <PortfolioKeyboardProvider actions={keyboardActions()}>
+    <PortfolioKeyboardProvider actions={keyboardActions}>
       <DockviewOwnerBinder />
       <KeyboardBridge />
       <ShellFocusBridge />
       <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
         <header class="flex shrink-0 items-center justify-between border-b border-border bg-muted/30 px-3 py-1.5">
-          <div class="flex items-center gap-5">
+          <div class="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1">
             <span class="font-semibold">Moneymentum</span>
             <div class="h-4 border-l border-border" />
-            <WalletHeader
-              handleDisconnect={portfolio.handleDisconnect}
-              handleDisconnectDerive={portfolio.handleDisconnectDerive}
-              handleNetworkSwitch={
-                portfolio.resetPortfolioStateForNetworkChange
-              }
-            />
-            <div class="h-4 border-l border-border" />
-            <VenueBalancesHeader book={book()} />
-            <Show when={portfolio.sizingBlocked}>
-              <span class="text-amber-500">
-                {portfolio.snapshotWarning} · editing paused
-              </span>
+            <WalletHeader />
+            <Show when={mainAddress()}>
+              <div class="flex items-center gap-2 border-l border-border pl-4 text-xs whitespace-nowrap">
+                <span class="text-muted-foreground">Account equity</span>
+                <span
+                  class="font-mono font-medium"
+                  title={
+                    equity.data
+                      ? new Date(equity.data[0]).toLocaleString()
+                      : undefined
+                  }
+                >
+                  {equity.data
+                    ? Number(equity.data[1]).toLocaleString("en-US", {
+                        style: "currency",
+                        currency: "USD",
+                      })
+                    : "—"}
+                </span>
+              </div>
             </Show>
-            <div class="flex gap-1.5">
-              <span class="text-muted-foreground">Target notional</span>
-              <span class="font-mono">${gross().toFixed(2)}</span>
-            </div>
           </div>
           <ModeToggle />
         </header>
@@ -1300,7 +900,7 @@ const PortfolioPage = () => {
               lockedTab: LockedTab,
               hyperliquidTab: HyperliquidTab,
               deriveTab: DeriveTab,
-              stagedTab: StagedTab,
+
               closableTab: ClosableTab,
             }}
             rightHeaderActionsComponent={AddPanelMenu}
@@ -1309,12 +909,6 @@ const PortfolioPage = () => {
         </div>
 
         <HotkeyBarHost />
-
-        <WalletPinDialog
-          open={pinDialogOpen()}
-          mode={pinDialogMode()}
-          onOpenChange={setPinDialogOpen}
-        />
       </div>
     </PortfolioKeyboardProvider>
   )

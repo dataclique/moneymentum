@@ -16,6 +16,7 @@ mod portfolio;
 mod quant;
 mod readonly_portfolio;
 mod screener;
+mod sleeves;
 mod timeframe;
 mod venue;
 
@@ -144,7 +145,8 @@ pub(crate) struct AppState {
     market_enablement: Arc<Store<MarketEnablement>>,
     market_enablement_projection: Arc<Projection<MarketEnablement>>,
     market_catalog_projection: Arc<Projection<MarketCatalog>>,
-    /// Held for the server lifetime so a concurrent CLI cannot steal schedule slots.
+    ingestion_store: Arc<Store<IngestionRun>>,
+    ingestion_projection: Arc<Projection<IngestionRun>>,
     _ingestion_owner_lease: Option<IngestionOwnerLease>,
 }
 
@@ -169,13 +171,88 @@ async fn health() -> impl IntoResponse {
     )
 }
 
+#[derive(Deserialize, Default)]
+struct RefreshQuery {
+    #[serde(default)]
+    source: DailySource,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum DailySource {
+    #[default]
+    Candles,
+    Funding,
+}
+impl RefreshQuery {
+    fn work(&self) -> IngestionWork {
+        match self.source {
+            DailySource::Candles => IngestionWork::candles(Timeframe::OneDay),
+            DailySource::Funding => IngestionWork::Funding,
+        }
+    }
+}
+async fn daily_status(
+    Query(query): Query<RefreshQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Option<IngestionRunStatus>>, StatusCode> {
+    let run = ingestion::latest_for_work(&state.database_pool, query.work())
+        .await
+        .map_err(|err| ingestion_failure(&err))?;
+    Ok(Json(run.map(|r| r.status)))
+}
+fn ingestion_failure(err: &ingestion::IngestionError) -> StatusCode {
+    error!(error=%err,"history ingestion unavailable");
+    StatusCode::SERVICE_UNAVAILABLE
+}
+async fn refresh_daily(
+    Query(query): Query<RefreshQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Result<StatusCode, StatusCode> {
+    use ingestion::recovery::{Refresh, request};
+    match request(&state, query.work())
+        .await
+        .map_err(|err| ingestion_failure(&err))?
+    {
+        Refresh::Pending => Ok(StatusCode::ACCEPTED),
+        Refresh::CoolingDown => Ok(StatusCode::TOO_MANY_REQUESTS),
+    }
+}
+
+#[derive(Deserialize)]
+struct CandleWindow {
+    days: Option<u32>,
+}
+
+async fn daily_funding(
+    Query(window): Query<CandleWindow>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, StatusCode> {
+    funding::daily_totals(&state.config.data_dir, window.days.unwrap_or(60))
+        .await
+        .map(|rows| Json(rows).into_response())
+        .map_err(|err| {
+            error!(error=%err,"daily funding unavailable");
+            StatusCode::SERVICE_UNAVAILABLE
+        })
+}
+
 async fn get_candles(
+    Query(window): Query<CandleWindow>,
     State(state): State<Arc<AppState>>,
     AxumPath(timeframe): AxumPath<String>,
 ) -> Result<Response, StatusCode> {
     let timeframe =
         Timeframe::from_interval_string(&timeframe).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    candle::read_candles_json(&state.config.data_dir, timeframe)
+    // Yesterday's opening timestamp can exist before its close was collected.
+    let work = IngestionWork::candles(timeframe);
+    if timeframe == Timeframe::OneDay
+        && window.days.is_some()
+        && ingestion::recovery::needs_update(&state, work).await
+    {
+        let status = refresh_daily(Query(RefreshQuery::default()), State(state)).await?;
+        return Ok(status.into_response());
+    }
+    candle::read_candles_json(&state.config.data_dir, timeframe, window.days)
         .await
         .map_err(|err| {
             error!(error = %err, "failed to read candles");
@@ -1054,9 +1131,12 @@ pub async fn app(config: Config) -> Result<Router, Box<dyn std::error::Error + S
         market_enablement,
         market_enablement_projection,
         market_catalog_projection,
+        ingestion_store,
+        ingestion_projection,
         _ingestion_owner_lease: Some(ingestion_owner_lease),
     });
 
+    ingestion::recovery::start(Arc::downgrade(&state));
     let derive_config = state.config.derive.clone();
     let router = mount_derive_options_routes(build_router(state), derive_config).await;
 
@@ -1107,8 +1187,11 @@ async fn mount_derive_options_routes(
 /// Wires every moneymentum route to its handler and injects the shared state.
 fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
+        .nest("/portfolio/sleeves", sleeves::routes())
         .route("/health", get(health))
         .route("/candles/{timeframe}", get(get_candles))
+        .route("/candles/1d/funding", get(daily_funding))
+        .route("/candles/1d/refresh", get(daily_status).post(refresh_daily))
         .route("/factors/{timeframe}", get(get_factors))
         .route("/quant", post(quant::picks))
         .route("/screener/{timeframe}", post(post_screener))
@@ -1206,6 +1289,7 @@ mod tests {
     use super::*;
 
     struct TestHarness {
+        state: Arc<AppState>,
         router: Router,
         market_catalog: Arc<Store<MarketCatalog>>,
     }
@@ -1266,7 +1350,14 @@ mod tests {
                 .await
                 .unwrap();
 
-        let router = build_router(Arc::new(AppState {
+        let (ingestion_store, ingestion_projection) =
+            StoreBuilder::<IngestionRun>::new(pool.clone())
+                .build()
+                .await
+                .unwrap();
+        let state = Arc::new(AppState {
+            ingestion_store,
+            ingestion_projection,
             config,
             database_pool: pool,
             hyperliquid_clients,
@@ -1279,10 +1370,11 @@ mod tests {
             // Unit harnesses do not run ingestion workers or recover abandoned
             // runs, so they do not need the exclusive owner lease.
             _ingestion_owner_lease: None,
-        }));
+        });
 
         TestHarness {
-            router,
+            router: build_router(Arc::clone(&state)),
+            state,
             market_catalog,
         }
     }
@@ -1302,6 +1394,52 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn sleeve_login_accepts_wallet_signature_once() {
+        use ethers_core::{
+            k256::ecdsa::SigningKey,
+            utils::{hash_message, secret_key_to_address},
+        };
+        use serde_json::{Value, json};
+        let key = SigningKey::from_slice(&[7; 32]).unwrap();
+        let address = secret_key_to_address(&key);
+        let data_dir = tempfile::tempdir().unwrap();
+        let router = test_router(data_dir.path()).await;
+        let request = |route: &str, body: Value| {
+            let mut req = post_json(&format!("/portfolio/sleeves/{route}"), &body);
+            req.headers_mut()
+                .insert(header::ORIGIN, "http://localhost:5173".parse().unwrap());
+            req
+        };
+        let challenge = request("challenge", json!({"address":address,"chain":1}));
+        let response = router.clone().oneshot(challenge).await.unwrap();
+        let result: Value = serde_json::from_str(&body_text(response).await).unwrap();
+        let message = result["message"].as_str().unwrap();
+        let (sig, id) = key
+            .sign_prehash_recoverable(hash_message(message).as_bytes())
+            .unwrap();
+        let signature = format!("0x{sig}{:02x}", 27 + id.to_byte());
+        let login = || request("login", json!({"message":message,"signature":signature}));
+        let response = router.clone().oneshot(login()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: Value = serde_json::from_str(&body_text(response).await).unwrap();
+        let mut load = request("sync", Value::Null);
+        let token = result["token"].as_str().unwrap();
+        load.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert_eq!(
+            router.clone().oneshot(load).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            router.oneshot(login()).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     fn post_empty(uri: &str) -> Request<Body> {
@@ -1405,6 +1543,7 @@ mod tests {
         let TestHarness {
             router,
             market_catalog,
+            ..
         } = test_harness(data_dir.path()).await;
 
         let unobserved = router
@@ -1478,6 +1617,7 @@ mod tests {
         let TestHarness {
             router,
             market_catalog,
+            ..
         } = test_harness(data_dir.path()).await;
         let observed_at = Utc.with_ymd_and_hms(2026, 3, 15, 12, 0, 0).unwrap();
 
@@ -1937,6 +2077,87 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn daily_window_returns_recent_candles() {
+        let dir = TempDir::new().unwrap();
+        let date = chrono::Utc::now().date_naive();
+        std::fs::write(dir.path().join("ohlcv_1d.csv"), format!("timestamp,close,ticker\n2020-08-19T00:00:00.000Z,1.0,OLD\n{date}T00:00:00.000Z,2.0,BTC\n")).unwrap();
+        let router = test_router(dir.path()).await;
+        let result = body_text(
+            router
+                .oneshot(get_request("/candles/1d?days=60"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(result.contains("BTC"));
+        assert!(!result.contains("OLD"));
+    }
+
+    #[tokio::test]
+    async fn recovery_queues_each_missing_archive_once_and_replaces_abandoned_runs() {
+        use crate::ingestion::{latest_for_work, recover_abandoned_runs, recovery::reconcile};
+        let dir = TempDir::new().unwrap();
+        let state = test_harness(dir.path()).await.state;
+        for work in IngestionWork::scheduled_units() {
+            reconcile(&state, work).await.unwrap();
+            let run = latest_for_work(&state.database_pool, work)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(run.status, IngestionRunStatus::Running);
+            reconcile(&state, work).await.unwrap();
+            let next = latest_for_work(&state.database_pool, work)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(run.started_at, next.started_at);
+        }
+        recover_abandoned_runs(&state.ingestion_store, &state.ingestion_projection)
+            .await
+            .unwrap();
+        let work = IngestionWork::candles(Timeframe::OneDay);
+        reconcile(&state, work).await.unwrap();
+        let run = latest_for_work(&state.database_pool, work)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, IngestionRunStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn missing_daily_window_starts_ingestion_on_read() {
+        let dir = TempDir::new().unwrap();
+        let router = test_router(dir.path()).await;
+        let response = router
+            .clone()
+            .oneshot(get_request("/candles/1d?days=60"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let status = router
+            .oneshot(get_request("/candles/1d/refresh"))
+            .await
+            .unwrap();
+        assert_eq!(body_text(status).await, "\"Running\"");
+    }
+
+    #[tokio::test]
+    async fn daily_refresh_joins_one_running_job() {
+        let data_dir = TempDir::new().unwrap();
+        let router = test_router(data_dir.path()).await;
+        let uri = "/candles/1d/refresh";
+        for _ in 0..2 {
+            let request = Request::post(uri).body(Body::empty()).unwrap();
+            assert_eq!(
+                router.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::ACCEPTED
+            );
+        }
+        let status = router.oneshot(get_request(uri)).await.unwrap();
+        assert_eq!(body_text(status).await, "\"Running\"");
     }
 
     #[tokio::test]

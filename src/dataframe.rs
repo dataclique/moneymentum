@@ -135,8 +135,7 @@ fn unique_sibling_tmp_path(path: &std::path::Path) -> PathBuf {
     let process_id = std::process::id();
     let file_name = path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     path.with_file_name(format!("{file_name}.{process_id}.{write_id}.tmp"))
 }
 

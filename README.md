@@ -10,10 +10,11 @@ Moneymentum makes those exposures legible and adjustable.
 
 ## Status
 
+- **+ Sleeve** in Portfolio creates target baskets with wallet sync. See
+  [Portfolio sleeves](#portfolio-sleeves).
 - **App entry** at `/` redirects to `/portfolio`.
-- **Frontend rebalancer** at `/portfolio` (working, used daily): weight-based
-  positions, cross-account leverage, staged trade preview, execution against
-  Hyperliquid perps.
+- **Portfolio** is a research scratchpad for intended positions. Saving a basket
+  does not place orders or import live positions.
 - **Frontend prototype** at `/prototype`: design reference for the target UI.
 - **Backend** (active development): Rust + Axum API, Polars analytics,
   SQLite-backed ingestion runs and job queue. Ingests Hyperliquid
@@ -128,3 +129,53 @@ The host operator manages cloud provisioning. The application profile switches
 the API, production configuration and frontend together. Profile rollback does
 not undo database writes. Use `nix run .#rekey` to update application secret
 recipients.
+
+## Portfolio sleeves
+
+The backend checks 15m, 1h, 1d and 1w candles and hourly funding at startup and
+every minute. Missing or stale archives and interrupted jobs use the same Apalis
+queue as scheduled ingestion. A running job owns its interval. Retry attempts
+wait five minutes from the previous start unless it was abandoned. The sleeve
+panel polls for missing daily candles and funding automatically.
+
+Portfolio is a research scratchpad. Select **+ Sleeve**, set gross USD and
+allocate a percentage. Search for a contract, toggle Long or Short, and enter a
+positive weight or dollar amount. Include hedges in the same sleeve. Tab moves
+from ticker to weight to the next ticker. Outside inputs use j/k to move, w for
+weight, n for USD, t for side and d to remove a leg. The table shows intended
+baskets only. Saving a template places no orders. Duplicate and imported baskets
+start unallocated. Repeated funded contracts block Pear saves.
+
+**Sign in with wallet** signs a five-minute, single-use challenge. **Save
+portfolio** writes a new SQLite revision. Sign in on another device to load it.
+Export local changes before reloading a conflicting version. Local drafts use
+separate browser storage per wallet. Import guest or legacy drafts explicitly.
+For HTTPS set the service environment variable `MONEYMENTUM_ORIGIN` to the exact
+public origin without a trailing slash. Loopback HTTP works in development. The
+backend applies the additive sleeve migration on startup. Previous binaries can
+ignore these tables.
+
+**Optimize** estimates market and para:2Y betas jointly using matched completed
+daily simple returns with an intercept. Rates exposure is to the contract
+return. Preview searches whole percentage weights by pair exchanges, preserving
+sides and reducing squared residual betas plus 0.01 times squared weight drift.
+This is a local search. Apply commits the preview to the browser draft.
+
+Each basket addition has a share, horizon and target touch frequency. The chase
+gets the remainder. For each complete rolling window the estimator measures the
+largest decline from its starting signed geometric basket ratio across daily
+closes. The selected dip was reached in at least the target fraction of windows.
+The preview applies it to current mids. Overlapping windows are dependent. Daily
+touches cannot establish intraday fills.
+
+Sizing checks every entry against the larger of $10 and the instrument minimum,
+with 1% short slippage, quantity step rounding and the reported buffer. The
+optional split adjustment minimizes squared dollar changes subject to those
+floors. Recheck the live minimum in Pear as prices move.
+
+**Connect Pear** requests OAuth consent with PKCE. Select a Hyperliquid account
+and confirm **Save to Pear** to create a template. The write grant also permits
+trading at Pear. Moneymentum exposes only account discovery, instrument metadata
+and saved baskets through fixed routes. The backend relays short-lived OAuth
+credentials without persisting them. Wallet keys remain in the wallet. Entry
+plans stay in Moneymentum. No orders are placed.

@@ -918,7 +918,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn incremental_ingesters_replay_one_interval_and_replace_corrected_rows() {
+    async fn incremental_ingesters_replay_and_replace_corrected_rows() {
         let directory = TempDir::new().unwrap();
         let hour = TimeDelta::hours(1);
         let now = Utc::now();
@@ -942,7 +942,7 @@ mod tests {
         assert_eq!(*client.candle_starts.lock().unwrap(), [candle_time - hour]);
         assert_eq!(
             *client.funding_starts.lock().unwrap(),
-            [funding_time - hour]
+            [funding_time - TimeDelta::hours(48)]
         );
 
         for (file, column, expected) in [

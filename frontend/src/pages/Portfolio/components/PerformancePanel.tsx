@@ -20,7 +20,7 @@ import {
   type Time,
 } from "lightweight-charts"
 import { useWallet } from "@/hooks/useWallet"
-import { getErrorMessage } from "@/lib/error-message"
+import { getErrorMessage, isTransientRequestError } from "@/lib/error-message"
 import { MetricSelector } from "../../Prototype/components/MetricSelector"
 import {
   fetchWalletPerformance,
@@ -106,7 +106,16 @@ export const PerformancePanel = () => {
   const [selectedMetricIds, setSelectedMetricIds] = createSignal<string[]>([])
   const [selectedWindowId, setSelectedWindowId] = createSignal<string>("1m")
   const [isMetricSelectorOpen, setIsMetricSelectorOpen] = createSignal(false)
-  const [period, setPeriod] = createSignal<PerformancePeriod>("30d")
+  const periodKey = "moneymentum.performance.period"
+  const stored = Effect.runSync(
+    Effect.orElseSucceed(
+      Effect.try(() => localStorage.getItem(periodKey)),
+      () => null,
+    ),
+  )
+  const [period, setPeriod] = createSignal<PerformancePeriod>(
+    PERIODS.find(p => p === stored) ?? "30d",
+  )
   const [scaleMode, setScaleMode] = createSignal<ChartScaleMode>("percent")
   const [includeHyperliquid, setIncludeHyperliquid] = createSignal(true)
   const [includeDerive, setIncludeDerive] = createSignal(true)
@@ -135,6 +144,8 @@ export const PerformancePanel = () => {
         wantDerive,
       ] as const,
       enabled: wantHl || wantDerive,
+      retry: (_count, error) => isTransientRequestError(error),
+      retryDelay: attempt => Math.min(1000 * 2 ** attempt, 30000),
       queryFn: async ({ signal }: { signal: AbortSignal }) => {
         const series: VenuePerformanceSeries[] = []
         if (wantHl && hlAddress !== null) {
@@ -330,13 +341,15 @@ export const PerformancePanel = () => {
       percent: TimedValue[]
     }[] = []
 
-    for (const venue of venues) {
+    const visibleVenues = venues.filter(
+      venue => (mode === "percent" ? venue.percent : venue.dollars).length > 0,
+    )
+    for (const venue of visibleVenues.length > 1 ? visibleVenues : []) {
       const color =
         venue.venue === "hyperliquid"
           ? VENUE_COLORS.hyperliquid
           : VENUE_COLORS.derive
       const data = mode === "percent" ? venue.percent : venue.dollars
-      if (data.length === 0) continue
       const line = chart.addSeries(LineSeries, {
         color,
         lineWidth: 1,
@@ -624,7 +637,19 @@ export const PerformancePanel = () => {
                 class="bg-transparent border border-border/40 rounded px-1 py-0.5 text-foreground"
                 value={period()}
                 onChange={event => {
-                  setPeriod(event.currentTarget.value as PerformancePeriod)
+                  const value = PERIODS.find(
+                    p => p === event.currentTarget.value,
+                  )
+                  if (value) {
+                    setPeriod(value)
+                    Effect.runSync(
+                      Effect.ignore(
+                        Effect.try(() => {
+                          localStorage.setItem(periodKey, value)
+                        }),
+                      ),
+                    )
+                  }
                 }}
               >
                 <For each={PERIODS}>
@@ -683,7 +708,9 @@ export const PerformancePanel = () => {
               when={performanceQuery.isEnabled && performanceQuery.isLoading}
             >
               <div class="absolute inset-0 flex items-center justify-center text-[10px] text-muted-foreground border border-dashed border-border/50 rounded">
-                Loading equity…
+                {performanceQuery.failureCount
+                  ? "Reconnecting…"
+                  : "Loading equity…"}
               </div>
             </Show>
             <Show when={performanceQuery.error}>

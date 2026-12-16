@@ -1,4 +1,4 @@
-import { For, type JSX } from "solid-js"
+import { For, Show, type JSX } from "solid-js"
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -13,6 +13,7 @@ import {
 import { SettingsMenuGearTrigger } from "./SettingsMenuGearTrigger"
 
 export interface PortfolioSettingsMenuProps {
+  researchOnly?: boolean
   isPrecise: boolean
   onPreciseChange: (value: boolean) => void
   isManualWeightEntry: boolean
@@ -30,24 +31,26 @@ export const PortfolioSettingsMenu = (
   <DropdownMenu placement="bottom-end">
     <SettingsMenuGearTrigger aria-label="Open positions settings" />
     <DropdownMenuContent>
-      <DropdownMenuCheckboxItem
-        checked={props.isPrecise}
-        closeOnSelect={false}
-        onChange={value => {
-          props.onPreciseChange(value)
-        }}
-      >
-        Precise
-      </DropdownMenuCheckboxItem>
-      <DropdownMenuCheckboxItem
-        checked={props.isManualWeightEntry}
-        closeOnSelect={false}
-        onChange={value => {
-          props.onManualWeightEntryChange(value)
-        }}
-      >
-        Manual weight entry
-      </DropdownMenuCheckboxItem>
+      <Show when={!props.researchOnly}>
+        <DropdownMenuCheckboxItem
+          checked={props.isPrecise}
+          closeOnSelect={false}
+          onChange={value => {
+            props.onPreciseChange(value)
+          }}
+        >
+          Precise
+        </DropdownMenuCheckboxItem>
+        <DropdownMenuCheckboxItem
+          checked={props.isManualWeightEntry}
+          closeOnSelect={false}
+          onChange={value => {
+            props.onManualWeightEntryChange(value)
+          }}
+        >
+          Manual weight entry
+        </DropdownMenuCheckboxItem>
+      </Show>
       <For each={PORTFOLIO_METRIC_COLUMN_ORDER}>
         {columnId => (
           <DropdownMenuCheckboxItem

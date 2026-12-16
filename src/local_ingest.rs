@@ -372,7 +372,7 @@ mod tests {
         let first =
             create_runs_for_active_units(&runtime.ingestion_store, &runtime.ingestion_projection)
                 .await;
-        assert!(!first.enqueued.is_empty());
+        assert_ne!(first.enqueued.len(), 0);
 
         let outcome =
             create_runs_for_active_units(&runtime.ingestion_store, &runtime.ingestion_projection)

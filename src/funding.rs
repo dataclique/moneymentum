@@ -4,9 +4,12 @@
 //! Polars `DataFrame` for persistence. Generic `DataFrame` operations live in
 //! [`crate::dataframe`].
 
+use crate::dataframe::read_csv;
 use chrono::{DateTime, Utc};
 use polars::prelude::{DataFrame, PolarsError, df};
 use rust_decimal::Decimal;
+use std::collections::BTreeMap;
+use std::path::Path;
 use thiserror::Error;
 use tracing::{debug, instrument};
 
@@ -57,6 +60,58 @@ pub(crate) async fn funding_rates_to_dataframe(
             "funding_rate" => funding_rates,
             "symbol" => symbols,
         }?)
+    })
+    .await?
+}
+
+/// Funding for a UTC candle settles at 01:00 through the following midnight.
+pub(crate) async fn daily_totals(
+    dir: &Path,
+    days: u32,
+) -> Result<Vec<(String, i64, f64)>, DataFrameError> {
+    let Some(frame) = read_csv(dir.join(file_name())).await? else {
+        return Ok(Vec::new());
+    };
+    tokio::task::spawn_blocking(move || {
+        let end = Utc::now().timestamp().div_euclid(86400);
+        let start = end - i64::from(days.min(5000));
+        let cutoff = (Utc::now().date_naive() - chrono::Duration::days(i64::from(days.min(5000))))
+            .to_string();
+        let stamps = frame.column("timestamp")?.str()?;
+        let symbols = frame.column("symbol")?.str()?;
+        let rates = frame.column("funding_rate")?.f64()?;
+        let mut hours = BTreeMap::new();
+        for ((stamp, symbol), rate) in stamps.into_iter().zip(symbols).zip(rates) {
+            let (Some(stamp), Some(symbol), Some(rate)) = (stamp, symbol, rate) else {
+                continue;
+            };
+            if stamp < cutoff.as_str() || !rate.is_finite() {
+                continue;
+            }
+            let Ok(time) = DateTime::parse_from_rfc3339(stamp) else {
+                continue;
+            };
+            let hour = time.timestamp().div_euclid(3600) - 1;
+            let day = hour.div_euclid(24);
+            if (start..end).contains(&day) {
+                let bucket = hours.entry((symbol, day)).or_insert([None; 24]);
+                if let Ok(index) = usize::try_from(hour.rem_euclid(24))
+                    && let Some(slot) = bucket.get_mut(index)
+                {
+                    *slot = Some(rate);
+                }
+            }
+        }
+        Ok(hours
+            .into_iter()
+            .filter_map(|((symbol, day), values)| {
+                Some((
+                    symbol.to_owned(),
+                    day,
+                    values.into_iter().sum::<Option<f64>>()?,
+                ))
+            })
+            .collect())
     })
     .await?
 }

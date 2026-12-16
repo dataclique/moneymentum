@@ -28,7 +28,7 @@ pub enum IngestionRunStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct IngestionRun {
     pub(crate) status: IngestionRunStatus,
-    pub(super) started_at: DateTime<Utc>,
+    pub(crate) started_at: DateTime<Utc>,
     pub(super) schedule_key: String,
 }
 
@@ -417,7 +417,7 @@ mod tests {
             latest_status(&pool).await.unwrap(),
             Some(IngestionRunStatus::Completed)
         );
-        assert!(running_runs(&projection).await.unwrap().is_empty());
+        assert_eq!(running_runs(&projection).await.unwrap().len(), 0);
         let run_id = run_id.to_string();
         assert!(logs_contain_at(
             Level::DEBUG,
@@ -443,7 +443,7 @@ mod tests {
             latest_status(&pool).await.unwrap(),
             Some(IngestionRunStatus::Failed)
         );
-        assert!(running_runs(&projection).await.unwrap().is_empty());
+        assert_eq!(running_runs(&projection).await.unwrap().len(), 0);
         let run_id = run_id.to_string();
         assert!(logs_contain_at(
             Level::DEBUG,

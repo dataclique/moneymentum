@@ -11,6 +11,7 @@ import {
   createMemo,
   createSignal,
   createEffect,
+  untrack,
   splitProps,
   type Accessor,
   type JSX,
@@ -37,7 +38,25 @@ import {
 } from "./portfolioMetricVisibility"
 import { tryUsePortfolioKeyboardContext } from "../../keyboard"
 
+const sleeveShortcuts = new Map([
+  ["asset", "a"],
+  ["side", "s"],
+  ["weight", "w"],
+  ["notional", "n"],
+  ["actions", "d"],
+])
+
+export interface PositionDraft {
+  asset: (key: string) => JSX.Element
+  layout: JSX.Element
+  proposedHeading: JSX.Element
+  proposed: (key: string) => JSX.Element
+  headings: JSX.Element
+  factors: (key: string) => JSX.Element
+  totals: JSX.Element
+}
 export interface PositionsTableMeta {
+  draft?: PositionDraft
   currentPortfolio: Record<string, PortfolioInterface | undefined>
   targetPortfolio: Record<string, PortfolioInterface | undefined>
   deletedArchive: Record<string, PortfolioInterface | undefined>
@@ -103,6 +122,8 @@ const PositionsTableBodyRow = (
       {resolvedRow => (
         <PositionsPanelRow
           symbol={props.symbol}
+          draft={props.meta.draft}
+          draftWeight={resolvedRow().weightPercent}
           position={() =>
             displayPosition(
               props.symbol,
@@ -169,7 +190,7 @@ export const PositionsDataTable = (
     "class",
   ])
   const [sorting, setSorting] = createSignal<SortingState>([
-    ...DEFAULT_POSITIONS_SORTING,
+    ...untrack(() => (props.meta.draft ? [] : DEFAULT_POSITIONS_SORTING)),
   ])
   const [frozenRowOrder, setFrozenRowOrder] = createSignal<string[] | null>(
     null,
@@ -270,20 +291,22 @@ export const PositionsDataTable = (
   return (
     <div class={cn("w-full", local.class)}>
       <table class="min-w-full w-max table-fixed">
-        <colgroup>
-          <For each={tableColumnIds()}>
-            {columnId => (
-              <col
-                class={
-                  columnId === "side" &&
-                  local.data().some(row => row.position.kind === "option")
-                    ? "w-[18rem]"
-                    : positionColumnWidthClass(columnId)
-                }
-              />
-            )}
-          </For>
-        </colgroup>
+        <Show when={!local.meta.draft} fallback={local.meta.draft?.layout}>
+          <colgroup>
+            <For each={tableColumnIds()}>
+              {columnId => (
+                <col
+                  class={
+                    columnId === "side" &&
+                    local.data().some(row => row.position.kind === "option")
+                      ? "w-[18rem]"
+                      : positionColumnWidthClass(columnId)
+                  }
+                />
+              )}
+            </For>
+          </colgroup>
+        </Show>
         <thead class="sticky top-0 z-20 bg-muted/90">
           <For each={table.getHeaderGroups()}>
             {headerGroup => (
@@ -295,17 +318,29 @@ export const PositionsDataTable = (
                       : "asset"
 
                     return (
-                      <th
-                        colSpan={header.colSpan}
-                        class={positionHeaderClass(columnId)}
-                      >
-                        {header.isPlaceholder
-                          ? null
-                          : flexRender(
-                              header.column.columnDef.header,
-                              header.getContext(),
-                            )}
-                      </th>
+                      <>
+                        {columnId === "notional" &&
+                          local.meta.draft?.proposedHeading}
+                        {columnId ===
+                          (local.visibleMetricColumns[0] ?? "actions") &&
+                          local.meta.draft?.headings}
+                        <th
+                          data-shortcut={
+                            local.meta.draft
+                              ? sleeveShortcuts.get(columnId)
+                              : undefined
+                          }
+                          colSpan={header.colSpan}
+                          class={positionHeaderClass(columnId)}
+                        >
+                          {header.isPlaceholder
+                            ? null
+                            : flexRender(
+                                header.column.columnDef.header,
+                                header.getContext(),
+                              )}
+                        </th>
+                      </>
                     )
                   }}
                 </For>
@@ -328,6 +363,7 @@ export const PositionsDataTable = (
             )}
           </For>
         </tbody>
+        {local.meta.draft?.totals}
       </table>
     </div>
   )

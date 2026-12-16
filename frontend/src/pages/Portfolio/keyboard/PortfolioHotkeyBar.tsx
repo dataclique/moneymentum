@@ -6,13 +6,26 @@ import { hotkeyHintsForPanel, type KeyboardPanelId } from "./hotkeyHints"
 
 interface PortfolioHotkeyBarProps {
   focusedPanel: KeyboardPanelId
+  researchOnly?: boolean
   class?: string
 }
 
 export const PortfolioHotkeyBar = (
   props: PortfolioHotkeyBarProps,
 ): JSX.Element => {
-  const hints = () => hotkeyHintsForPanel(props.focusedPanel)
+  const hints = () => {
+    const all = hotkeyHintsForPanel(props.focusedPanel)
+    return props.researchOnly && props.focusedPanel === "portfolio"
+      ? [
+          { keys: "l", description: "add leg" },
+          { keys: "a", description: "asset" },
+          { keys: "s", description: "side" },
+          ...all.filter(h =>
+            ["j/k", "w", "n", "d", "Shift+[ ]"].includes(h.keys),
+          ),
+        ]
+      : all
+  }
 
   return (
     <div

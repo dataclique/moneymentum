@@ -32,7 +32,9 @@ export const createConfirmation = () => {
     >
       <DialogContent class="max-w-sm">
         <DialogTitle>{pending()?.action}</DialogTitle>
-        <DialogDescription>{pending()?.message}</DialogDescription>
+        <DialogDescription class="max-h-[55vh] overflow-y-auto whitespace-pre-line tabular-nums">
+          {pending()?.message}
+        </DialogDescription>
         <DialogFooter>
           <Button
             variant="outline"

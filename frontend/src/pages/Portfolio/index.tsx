@@ -1,6 +1,8 @@
+import { GlobalSettings } from "./GlobalSettings"
 import { loadPerpEquity } from "./exposure"
 import { useQuery } from "@tanstack/solid-query"
 import * as Effect from "effect/Effect"
+import { createWalletLink } from "./sleeves/walletLink"
 import { SleevePanel } from "./sleeves/SleevePanel"
 import { createScratchpad } from "./sleeves/scratchpad"
 import {
@@ -335,6 +337,7 @@ const AddPanelMenu = (props: IDockviewHeaderActionsProps) => {
 const PortfolioPage = () => {
   const { isNetworkSwitching } = useNetwork()
   const { mainAddress, networkMode } = useWallet()
+  const walletLink = createWalletLink()
   const equity = useQuery(() => {
     const user = mainAddress(),
       network = networkMode()
@@ -499,6 +502,7 @@ const PortfolioPage = () => {
             <Show when={mainAddress()?.toLowerCase() ?? "guest"} keyed>
               {wallet => (
                 <SleevePanel
+                  walletLink={walletLink}
                   wallet={wallet}
                   equity={equity.data}
                   registerLeverage={pad.registerLeverage}
@@ -882,7 +886,10 @@ const PortfolioPage = () => {
               </div>
             </Show>
           </div>
-          <ModeToggle />
+          <div class="flex gap-1">
+            <GlobalSettings />
+            <ModeToggle />
+          </div>
         </header>
 
         <div

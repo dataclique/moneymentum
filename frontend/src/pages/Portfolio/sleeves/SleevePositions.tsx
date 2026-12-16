@@ -44,19 +44,26 @@ const dailyVolatility = (
   )
 }
 const rowKey = (index: number) => String(index)
-export const SleevePositions = (props: {
-  research?: SleeveResearch
-  prices?: Map<string, Map<number, number>>
-  sleeve: Sleeve
-  preview?: Sleeve
-  budget: number
-  continueTickers: () => void
-  asset: (index: number) => JSX.Element
-  edit: (index: number, patch: Partial<Leg>) => void
-  remove: (index: number) => void
-  register?: (meta?: PositionsTableMeta) => void
-  warn: (message: string) => void
-}) => {
+export const SleevePositions = (
+  props: {
+    research?: SleeveResearch
+    prices?: Map<string, Map<number, number>>
+    sleeve: Sleeve
+    budget: number
+  } & (
+    | { readOnly: true; preview?: never; register?: never }
+    | {
+        readOnly?: false
+        preview?: Sleeve
+        continueTickers: () => void
+        asset: (index: number) => JSX.Element
+        edit: (index: number, patch: Partial<Leg>) => void
+        remove: (index: number) => void
+        register?: (meta?: PositionsTableMeta) => void
+        warn: (message: string) => void
+      }
+  ),
+) => {
   const keyboard = tryUsePortfolioKeyboardContext()
   const columns = () => (props.preview ? [] : (props.research?.columns ?? []))
   const rows = createMemo(() =>
@@ -72,6 +79,7 @@ export const SleevePositions = (props: {
         kind: "perp",
         venue: "hyperliquid",
         leverage: 1,
+        readOnly: props.readOnly,
         notional,
         side: side(leg),
       }
@@ -105,6 +113,7 @@ export const SleevePositions = (props: {
     Object.fromEntries(rows().map(row => [row.symbol, row.position])),
   )
   const size = (key: string, value: number) => {
+    if (props.readOnly) return
     if (value < 0 || value > 100 || !Number.isFinite(value)) {
       props.warn("Use a weight between 0% and 100%.")
       return
@@ -118,7 +127,17 @@ export const SleevePositions = (props: {
   }
   const factors = ["market", "rates"] as const
   const draft: PositionDraft = {
-    asset: key => props.asset(Number(key)),
+    get readOnly() {
+      return props.readOnly
+    },
+    asset: key =>
+      props.readOnly ? (
+        <span class="font-semibold">
+          {props.sleeve.legs[Number(key)]?.ticker}
+        </span>
+      ) : (
+        props.asset(Number(key))
+      ),
     get layout() {
       return (
         <colgroup>
@@ -215,16 +234,27 @@ export const SleevePositions = (props: {
             <th>Gross</th>
             <td />
             <td class="weight-total">
-              {grossWeight(props.sleeve).toFixed(2)}%
+              {Number.isFinite(props.budget)
+                ? grossWeight(props.sleeve).toFixed(2) + "%"
+                : "—"}
             </td>
             <Show when={props.preview}>
               {p => <td class="proposed">{grossWeight(p()).toFixed(2)}%</td>}
             </Show>
             <td class="usd-total">
-              ${((props.budget * grossWeight(props.sleeve)) / 100).toFixed(2)}
+              {Number.isFinite(props.budget)
+                ? "$" +
+                  ((props.budget * grossWeight(props.sleeve)) / 100).toFixed(2)
+                : "—"}
             </td>
             <For each={factors}>
-              {k => <td>{exposure(props.sleeve, k)?.toFixed(4) ?? "—"}</td>}
+              {k => (
+                <td>
+                  {Number.isFinite(props.budget)
+                    ? (exposure(props.sleeve, k)?.toFixed(4) ?? "—")
+                    : "—"}
+                </td>
+              )}
             </For>
             <td colspan={columns().length + 1} />
           </tr>
@@ -250,9 +280,10 @@ export const SleevePositions = (props: {
     symbolsBelowMinimum: [],
     symbolsDeltaBelowMinimum: [],
     onRemove: key => {
-      props.remove(Number(key))
+      if (!props.readOnly) props.remove(Number(key))
     },
     onSideChange: (key, direction) => {
+      if (props.readOnly) return
       const i = Number(key)
       const amount = Math.abs(props.sleeve.legs[i].weight)
       props.edit(i, {
@@ -261,6 +292,7 @@ export const SleevePositions = (props: {
       })
     },
     onNotionalChange: (key, value) => {
+      if (props.readOnly) return
       if (props.budget <= 0) {
         props.warn("Set gross and sleeve allocation before entering USD.")
         return
@@ -276,7 +308,7 @@ export const SleevePositions = (props: {
   })
   onCleanup(() => {
     props.register?.()
-    keyboard?.setPortfolioSymbolOrder([])
+    if (!props.readOnly) keyboard?.setPortfolioSymbolOrder([])
   })
   const navigate = (e: KeyboardEvent) => {
     const input = e.target
@@ -310,7 +342,7 @@ export const SleevePositions = (props: {
     if (!target) {
       const append = column === 0 && step > 0 && input.value && !props.preview
       input.blur()
-      if (append) props.continueTickers()
+      if (append && !props.readOnly) props.continueTickers()
       return
     }
     target.focus()

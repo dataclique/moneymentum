@@ -142,18 +142,20 @@ Portfolio is a research scratchpad. Select **+ Sleeve**, set gross USD and
 allocate a percentage. Search for a contract, toggle Long or Short, and enter a
 positive weight or dollar amount. Include hedges in the same sleeve. Tab moves
 from ticker to weight to the next ticker. Outside inputs use j/k to move, w for
-weight, n for USD, t for side and d to remove a leg. The table shows intended
-baskets only. Saving a template places no orders. Duplicate and imported baskets
-start unallocated. Repeated funded contracts block Pear saves.
+weight, n for notional, a for asset, s for side, l for a new leg and d to remove
+a leg. The table shows intended baskets only. Saving a template places no
+orders. Duplicate and imported baskets start unallocated. Repeated funded
+contracts block Pear saves.
 
-**Sign in with wallet** signs a five-minute, single-use challenge. **Save
-portfolio** writes a new SQLite revision. Sign in on another device to load it.
-Export local changes before reloading a conflicting version. Local drafts use
-separate browser storage per wallet. Import guest or legacy drafts explicitly.
-For HTTPS set the service environment variable `MONEYMENTUM_ORIGIN` to the exact
-public origin without a trailing slash. Loopback HTTP works in development. The
-backend applies the additive sleeve migration on startup. Previous binaries can
-ignore these tables.
+**Connect wallet** opens the wallet picker, requests a signature for a
+single-use challenge and continues to Pear authorization. **Sync draft to
+Moneymentum** in the portfolio menu writes a SQLite revision. **Load Moneymentum
+draft** retrieves the synced revision. Export local changes before reloading a
+conflicting version. Local drafts use separate browser storage per wallet.
+Import guest or legacy drafts explicitly. For HTTPS set the service environment
+variable `MONEYMENTUM_ORIGIN` to the exact public origin without a trailing
+slash. Loopback HTTP works in development. The backend applies the additive
+sleeve migration on startup. Previous binaries can ignore these tables.
 
 **Optimize** estimates market and para:2Y betas jointly using matched completed
 daily simple returns with an intercept. Rates exposure is to the contract
@@ -173,9 +175,27 @@ with 1% short slippage, quantity step rounding and the reported buffer. The
 optional split adjustment minimizes squared dollar changes subject to those
 floors. Recheck the live minimum in Pear as prices move.
 
-**Connect Pear** requests OAuth consent with PKCE. Select a Hyperliquid account
-and confirm **Save to Pear** to create a template. The write grant also permits
-trading at Pear. Moneymentum exposes only account discovery, instrument metadata
-and saved baskets through fixed routes. The backend relays short-lived OAuth
-credentials without persisting them. Wallet keys remain in the wallet. Entry
-plans stay in Moneymentum. No orders are placed.
+Pear authorization uses OAuth with PKCE. A single Hyperliquid account is
+selected automatically. Choose one if several are linked. Confirm **Save to
+Pear** on each sleeve to create its own basket. The write grant also permits
+trading at Pear. The backend relays short-lived OAuth credentials without
+persisting them. Wallet keys remain in the wallet.
+
+Pear baskets load automatically. A unique match on assets and sides shows
+**Live** and **Target** in the same sleeve. Unmatched baskets appear as separate
+sleeves. In the live view, enter a signed percentage to scale all remaining
+quantities together or close the whole position. Draft edits cannot replace live
+components. **Review chase** opens just the initial entry of a new sleeve.
+Trigger orders remain separate in Pear. Review the account, amounts and deadline
+action before confirming. Global settings beside the theme control apply to
+future chases. By default the chase threshold is 0.10% with a two-second
+cooldown. After two minutes the remainder fills at market subject to slippage.
+Opening or increasing a basket checks isolated leverage against a 3× default
+cap. Review any reductions before confirming. They apply to the account's market
+and can persist even if the chase fails. Cross margin is unchanged.
+
+Keep the page open for execution tracking. Returning to the same account resumes
+tracking from this browser. After a complete open or scale, Moneymentum requests
+initial-weight auto-rebalance and checks Pear's response. The estimated minimum
+drift is the largest buffered leg minimum divided by current gross, rounded up
+to a basis point. Check partial fills and unconfirmed automation in Pear.

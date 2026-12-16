@@ -6,9 +6,9 @@ afterEach(() => {
 it("scopes a single request to the chosen account, without retry", async () => {
   const send = vi.fn().mockResolvedValue(new Response(null, { status: 503 }))
   vi.stubGlobal("fetch", send)
-  await expect(gateway("test", "access", "account").save({})).rejects.toThrow(
-    "503",
-  )
+  await expect(
+    gateway("test", "access", "account").save(quant),
+  ).rejects.toThrow("503")
   expect(send).toHaveBeenCalledTimes(1)
   expect(send).toHaveBeenCalledWith(
     "/api/portfolio/sleeves/pear",
@@ -18,7 +18,7 @@ it("scopes a single request to the chosen account, without retry", async () => {
         action: "save",
         access: "access",
         account: "account",
-        basket: {},
+        basket: quant,
       }),
     }),
   )
@@ -79,3 +79,54 @@ it("distinguishes a failed wallet challenge from Pear consent", async () => {
   const { post } = await import("./gateway")
   await expect(post("challenge", {})).rejects.toThrow(/Moneymentum server/)
 })
+
+const quant = {
+  name: "Quant",
+  legs: [
+    { symbol: "W", side: "BUY", weight: 0.4 },
+    { symbol: "TNSR", side: "SELL", weight: 0.6 },
+  ],
+}
+const remote = { ...quant, id: "saved-id", legs: [...quant.legs].reverse() }
+it.each([201, 409])(
+  "confirms the exact basket on the selected account after %i",
+  async status => {
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ basket: remote }, { status }))
+      .mockResolvedValueOnce(Response.json({ baskets: [remote] }))
+    vi.stubGlobal("fetch", send)
+    await expect(gateway("test", "access", "chosen").save(quant)).resolves.toBe(
+      "Quant",
+    )
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(send).toHaveBeenLastCalledWith(
+      "/api/portfolio/sleeves/pear",
+      expect.objectContaining({
+        body: JSON.stringify({
+          action: "list",
+          access: "access",
+          account: "chosen",
+        }),
+      }),
+    )
+  },
+)
+it.each([
+  [[]],
+  [[{ ...remote, id: "other" }]],
+  [[{ ...remote, legs: [{ ...quant.legs[0], side: "SELL" }, quant.legs[1]] }]],
+])(
+  "rejects an unverified save without repeating the write %#",
+  async baskets => {
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ basket: remote }))
+      .mockResolvedValueOnce(Response.json({ baskets }))
+    vi.stubGlobal("fetch", send)
+    await expect(
+      gateway("test", "access", "chosen").save(quant),
+    ).rejects.toThrow(/confirm/)
+    expect(send).toHaveBeenCalledTimes(2)
+  },
+)

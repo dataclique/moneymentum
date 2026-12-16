@@ -362,10 +362,40 @@ it("restores the session automatically after a backend restart", async () => {
     render(() => <SleevePanel wallet={wallet} />)
     expect(screen.getByText("Connecting…")).toBeVisible()
     expect(screen.getByText("+ Sleeve")).toBeEnabled()
-    expect(await screen.findByText("Save", {}, { timeout: 3500 })).toBeVisible()
+    expect(
+      await screen.findByText("Connect Pear", {}, { timeout: 3500 }),
+    ).toBeVisible()
     expect(request).toHaveBeenCalledTimes(2)
   } finally {
     sessionStorage.removeItem(key)
     vi.unstubAllGlobals()
   }
+})
+
+it("separates browser drafts from wallet and Pear access", () => {
+  localStorage.clear()
+  render(() => <SleevePanel />)
+  expect(screen.getByText("Connect wallet")).toBeVisible()
+  expect(screen.queryByText("Save")).toBeNull()
+  expect(screen.queryByText("Sign in")).toBeNull()
+})
+
+it("keeps Pear saving discoverable when a sleeve has no active Pear account", () => {
+  localStorage.clear()
+  render(() => <SleevePanel />)
+  fireEvent.click(screen.getByText("+ Sleeve"))
+  fireEvent.click(screen.getByText("+ Leg"))
+  expect(screen.getByText("Connect to save to Pear")).toBeVisible()
+})
+it("remembers explicitly folded sleeves per wallet", () => {
+  localStorage.clear()
+  const first = render(() => <SleevePanel />)
+  fireEvent.click(screen.getByText("+ Sleeve"))
+  fireEvent.click(screen.getByLabelText("Collapse New sleeve"))
+  first.unmount()
+  render(() => <SleevePanel />)
+  expect(screen.getByLabelText("Expand New sleeve")).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  )
 })

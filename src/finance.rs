@@ -104,7 +104,8 @@ fn hyperliquid_swap_ccxt_symbol_with_collateral(base_name: &str, collateral: &st
 /// `KPEPE/USDC:USDC` are the same economic instrument, and uppercasing the
 /// archive key created duplicate rows that case-sensitive dedup could not
 /// collapse.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[sqlx(transparent)]
 pub(crate) struct ArchiveSwapSymbol(String);
 
 impl ArchiveSwapSymbol {
@@ -120,7 +121,8 @@ pub(crate) fn hyperliquid_archive_swap_symbol(base_name: &str) -> ArchiveSwapSym
 }
 
 /// Exchange-native base ticker for archive rows (preserves `kPEPE` casing).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[sqlx(transparent)]
 pub(crate) struct ArchiveTicker(String);
 
 impl ArchiveTicker {

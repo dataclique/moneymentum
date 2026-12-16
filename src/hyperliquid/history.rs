@@ -60,12 +60,31 @@ impl FetchPlan {
         })
     }
 
-    pub(super) fn start_for(&self, market: &Market) -> DateTime<Utc> {
+    pub(super) fn checkpoint(&self, market: &Market) -> Option<DateTime<Utc>> {
         let ticker = archive_base_ticker(market.as_str());
-        let symbol = Symbol::from_raw(ticker.as_str());
-
         self.checkpoints
-            .get(&symbol)
+            .get(&Symbol::from_raw(ticker.as_str()))
+            .copied()
+    }
+
+    pub(super) fn has_current_bar(
+        &self,
+        market: &Market,
+        timeframe: Timeframe,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.checkpoint(market)
+            .is_some_and(|open| now.signed_duration_since(open) < timeframe.window_duration(1))
+    }
+
+    pub(super) fn has_settlement(&self, market: &Market, now: DateTime<Utc>) -> bool {
+        self.checkpoint(market).is_some_and(|last| {
+            last.timestamp().div_euclid(3600) == now.timestamp().div_euclid(3600)
+        })
+    }
+
+    pub(super) fn start_for(&self, market: &Market) -> DateTime<Utc> {
+        self.checkpoint(market)
             .and_then(|latest| latest.checked_sub_signed(self.overlap))
             .unwrap_or(self.earliest)
             .max(self.earliest)

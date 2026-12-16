@@ -1,20 +1,12 @@
 port = 8000
 
-# Directory where OHLCV and funding CSV files will be stored.
-# Example outputs:
-# - ohlcv_15m.csv
-# - ohlcv_1h.csv
-# - ohlcv_1d.csv
-# - ohlcv_1w.csv
-data_dir = "data"
 
-# SQLite database URL used for ingestion runs and job queue.
-# This matches the default used in the Nix/dev environment.
-database_url = "sqlite:./moneymentum.db"
+# Start PostgreSQL with devenv up. Resolve the socket relative to this file.
+database_url = "postgresql:///moneymentum?user=moneymentum&host=./.devenv/run/postgres"
 
 # Log level for the Rust backend.
 # One of: "trace", "debug", "info", "warn", "error".
-log_level = "info"
+log_level = "debug"
 
 # Concurrency and retry settings for Hyperliquid requests.
 max_concurrent_requests = 1

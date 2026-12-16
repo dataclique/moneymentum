@@ -5,8 +5,6 @@
 //! (descending) then symbol (ascending), and rows missing the chosen factor are
 //! always sorted last and tagged with a `missing` flag.
 
-use std::path::Path;
-
 use polars::prelude::{
     DataFrame, IntoLazy, JsonFormat, JsonWriter, PolarsError, SerWriter, SortMultipleOptions, col,
 };
@@ -58,13 +56,14 @@ pub(crate) enum ScreenerError {
 
 /// Ranks the perp universe for `timeframe` by the requested factor and returns
 /// the ranked rows as a JSON array.
-#[instrument(skip_all, fields(data_dir = %data_dir.display()))]
+#[instrument(skip_all)]
 pub(crate) async fn screen(
-    data_dir: &Path,
+    pool: &sqlx::PgPool,
+
     timeframe: Timeframe,
     request: &ScreenerRequest,
 ) -> Result<Vec<u8>, ScreenerError> {
-    let factors = compute_factors(data_dir, timeframe).await?;
+    let factors = compute_factors(pool, timeframe).await?;
     let mut ranked = rank_perps_by_factor(factors, request)?;
 
     let mut buf = Vec::new();
@@ -148,8 +147,7 @@ impl RankFactor {
 mod tests {
     use super::*;
     use polars::prelude::df;
-    use std::fs;
-    use tempfile::TempDir;
+
     use tracing::Level;
     use tracing_test::traced_test;
 
@@ -303,15 +301,10 @@ mod tests {
     #[traced_test]
     #[tokio::test]
     async fn screen_ranks_real_factors_and_logs() {
-        let tmp_dir = TempDir::new().unwrap();
-        fs::copy(
-            "fixtures/ohlcv_1d_beta.csv",
-            tmp_dir.path().join("ohlcv_1d.csv"),
-        )
-        .unwrap();
+        let pool = crate::candle::fixture_pool().await;
 
         let body = screen(
-            tmp_dir.path(),
+            &pool,
             Timeframe::OneDay,
             &request(RankFactor::Sharpe, None, None),
         )

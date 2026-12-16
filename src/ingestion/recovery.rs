@@ -3,20 +3,11 @@ use super::{
     IngestionError, IngestionRunStatus, IngestionWork, create_run, latest_for_work,
     orchestration::active_ingestion_units,
 };
-use crate::{AppState, funding, timeframe::Timeframe};
+use crate::{AppState, timeframe::Timeframe};
 use chrono::{DateTime, Utc};
 use cron::Schedule;
-use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::Path,
-    sync::Weak,
-    time::Duration,
-};
-use tokio::{
-    task::spawn_blocking,
-    time::{MissedTickBehavior, interval},
-};
+use std::{sync::Weak, time::Duration};
+use tokio::time::{MissedTickBehavior, interval};
 use tracing::{error, info};
 
 pub(crate) enum Refresh {
@@ -68,41 +59,44 @@ fn boundary(work: IngestionWork, now: i64) -> Option<(i64, i64)> {
     }
 }
 
-// Archives are sorted by time. Read only the tail, even for multi-GB histories.
-fn archive_times(path: &Path) -> Option<(i64, i64)> {
-    let mut file = File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    let modified = DateTime::<Utc>::from(meta.modified().ok()?).timestamp();
-    file.seek(SeekFrom::Start(meta.len().saturating_sub(4096)))
-        .ok()?;
-    let mut tail = String::new();
-    file.take(4096).read_to_string(&mut tail).ok()?;
-    let (stamp, _) = tail.lines().next_back()?.split_once(',')?;
-    Some((
-        modified,
-        DateTime::parse_from_rfc3339(stamp).ok()?.timestamp(),
-    ))
-}
-
-fn stale(dir: &Path, work: IngestionWork, now: i64) -> bool {
-    let name = match work {
-        IngestionWork::Funding => funding::file_name(),
-        IngestionWork::Candles { timeframe } => timeframe.file_name(),
+async fn funding_stale(pool: &sqlx::PgPool, now: i64) -> Result<bool, sqlx::Error> {
+    let Some((_, stamp)) = boundary(IngestionWork::Funding, now) else {
+        return Ok(false);
     };
-    let Some((close, stamp)) = boundary(work, now) else {
-        return false;
-    };
-    archive_times(&dir.join(name)).is_none_or(|(modified, last)| modified < close || last < stamp)
+    sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM funding_projection WHERE settlement_hour=$1)")
+        .bind(stamp.div_euclid(3600))
+        .fetch_one(pool)
+        .await
 }
 
 pub(crate) async fn needs_update(state: &AppState, work: IngestionWork) -> bool {
-    let dir = state.config.data_dir.clone();
-    spawn_blocking(move || stale(&dir, work, Utc::now().timestamp()))
-        .await
-        .unwrap_or_else(|err| {
-            error!(?work,%err,"archive check failed");
-            true
-        })
+    let now = Utc::now().timestamp();
+    match work {
+        IngestionWork::Candles { timeframe } => {
+            let Some((close, stamp)) = boundary(work, now) else {
+                return false;
+            };
+            sqlx::query_scalar::<_, bool>(
+                "SELECT NOT EXISTS (SELECT FROM candle_projection
+                 WHERE timeframe=$1 AND opened_at >= $2 AND observed_at >= $3)",
+            )
+            .bind(timeframe.interval_string())
+            .bind(DateTime::<Utc>::from_timestamp(stamp, 0))
+            .bind(DateTime::<Utc>::from_timestamp(close, 0))
+            .fetch_one(&state.database_pool)
+            .await
+            .unwrap_or_else(|err| {
+                error!(?work,%err,"candle check failed");
+                false
+            })
+        }
+        IngestionWork::Funding => funding_stale(&state.database_pool, now)
+            .await
+            .unwrap_or_else(|err| {
+                error!(%err,"funding check failed");
+                false
+            }),
+    }
 }
 
 pub(crate) async fn reconcile(state: &AppState, work: IngestionWork) -> Result<(), IngestionError> {
@@ -148,21 +142,17 @@ pub(crate) fn start(state: Weak<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::write;
-    use tempfile::tempdir;
-    #[test]
-    fn missing_empty_stale_and_current_archives() {
-        let dir = tempdir().unwrap();
-        let work = IngestionWork::candles(Timeframe::OneDay);
-        let file = dir.path().join(Timeframe::OneDay.file_name());
-        let now = 2 * 86400;
-        assert!(stale(dir.path(), work, now));
-        write(&file, "timestamp,ticker\n").unwrap();
-        assert!(stale(dir.path(), work, now));
-        write(&file, "1970-01-01T00:00:00Z,BTC\n").unwrap();
-        assert!(stale(dir.path(), work, now));
-        write(&file, "1970-01-02T00:00:00Z,BTC\n").unwrap();
-        assert!(!stale(dir.path(), work, now));
+    #[tokio::test]
+    async fn recovery_uses_projected_settlement_hour() {
+        let pool = crate::persistence::test_pool().await;
+        assert!(funding_stale(&pool, 3620).await.unwrap());
+        crate::funding::fixture(
+            &pool,
+            "timestamp,symbol,rate\n1970-01-01T01:00:00.009Z,BTC,0.001",
+        )
+        .await;
+        assert!(!funding_stale(&pool, 3620).await.unwrap());
+        assert!(funding_stale(&pool, 7220).await.unwrap());
     }
     #[test]
     fn funding_uses_settlement_and_candles_use_open() {

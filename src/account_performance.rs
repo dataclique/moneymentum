@@ -10,13 +10,13 @@ use chrono::{DateTime, Utc};
 use reqwest::Url;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 use thiserror::Error;
 use tracing::{debug, info, instrument};
 
 const DEFAULT_HYPERLIQUID_INFO_BASE_URL: &str = "https://api.hyperliquid.xyz";
 
-/// One SQLite row from `account_performance_cache`.
+/// One PostgreSQL row from `account_performance_cache`.
 type CachedVenueRow = (String, String, String, String, Option<i64>, Option<i64>);
 /// Trading venue whose equity series we cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,7 +167,7 @@ fn coverage_from_points(points: &[EquityPoint]) -> (Option<i64>, Option<i64>) {
 
 #[instrument(skip(pool, request), fields(wallet = %wallet_address, venue = venue.as_str()))]
 pub(crate) async fn upsert_venue_series(
-    pool: &SqlitePool,
+    pool: &PgPool,
     wallet_address: &str,
     venue: PerformanceVenue,
     request: UpsertVenuePerformanceRequest,
@@ -187,7 +187,7 @@ pub(crate) async fn upsert_venue_series(
         "INSERT INTO account_performance_cache (
             wallet_address, venue, equity_points_json, events_json,
             fetched_at, coverage_start_ms, coverage_end_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT(wallet_address, venue) DO UPDATE SET
             equity_points_json = excluded.equity_points_json,
             events_json = excluded.events_json,
@@ -223,7 +223,7 @@ pub(crate) async fn upsert_venue_series(
 
 #[instrument(skip(pool), fields(wallet = %wallet_address))]
 pub(crate) async fn load_wallet_performance(
-    pool: &SqlitePool,
+    pool: &PgPool,
     wallet_address: &str,
 ) -> Result<WalletPerformanceCache, AccountPerformanceError> {
     let wallet = parse_wallet_address(wallet_address)?;
@@ -231,7 +231,7 @@ pub(crate) async fn load_wallet_performance(
         "SELECT venue, equity_points_json, events_json, fetched_at,
                 coverage_start_ms, coverage_end_ms
          FROM account_performance_cache
-         WHERE wallet_address = ?1
+         WHERE wallet_address = $1
          ORDER BY venue ASC",
     )
     .bind(&wallet)
@@ -471,7 +471,7 @@ fn ledger_page(
 /// Fetch Hyperliquid `portfolio` equity and non-funding ledger cash flows, then upsert.
 #[instrument(skip(pool, http_client, hyperliquid_base_url), fields(wallet = %wallet_address))]
 pub(crate) async fn refresh_hyperliquid_performance(
-    pool: &SqlitePool,
+    pool: &PgPool,
     http_client: &reqwest::Client,
     hyperliquid_base_url: Option<&Url>,
     wallet_address: &str,
@@ -559,11 +559,7 @@ mod tests {
         ]
     }
 
-    async fn test_pool() -> SqlitePool {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        pool
-    }
+    use crate::persistence::test_pool;
 
     #[test]
     fn parse_wallet_address_normalizes_case() {

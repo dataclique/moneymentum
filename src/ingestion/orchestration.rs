@@ -2,14 +2,16 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::persistence::{Projection, Store};
 use apalis::prelude::Data;
 use chrono::Utc;
 use cron::Schedule;
-use event_sorcery::{EventSourced, Projection, ProjectionError, SendError, Store};
+use event_sorcery::{EventSourced, MaterializedViewError, SendError};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::Deserialize;
-use sqlx::{AssertSqlSafe, SqlitePool};
+use sqlx::{AssertSqlSafe, PgPool};
 use thiserror::Error;
+use tokio::sync::Mutex;
 use tracing::{debug, error, warn};
 
 use super::run::{
@@ -30,7 +32,7 @@ pub(crate) enum IngestionError {
     #[error(transparent)]
     Send(#[from] SendError<IngestionRun>),
     #[error(transparent)]
-    Projection(#[from] ProjectionError<IngestionRun>),
+    Projection(#[from] MaterializedViewError<IngestionRun>),
 }
 
 /// Why building the built-in ingestion schedules fails.
@@ -137,61 +139,27 @@ where
     ActiveUnitsEnqueue { enqueued, error }
 }
 
-/// Opens a new ingestion run and enqueues its job atomically with the
-/// `Started` event through the aggregate's `Jobs` handle, refusing if one is
-/// already active.
-///
-/// The active check reads the projection, so it is not atomic with the `Start`
-/// event (event-sorcery commits projections just after the event, not in the
-/// same transaction). For scheduled, sequential ingest this is sufficient: the
-/// partial unique index on `ingestion_run_view` is a backstop,
-/// and the startup reconciler guarantees a crashed run never wedges the slot.
+/// The database lease permits one scheduler process. Serialize admission
+/// through its shared job queue, then release the gate before fetching data.
 pub(crate) async fn create_run(
     store: &Store<IngestionRun>,
     projection: &Projection<IngestionRun>,
     work: IngestionWork,
 ) -> Result<IngestionRunId, IngestionError> {
+    static ADMISSION: Mutex<()> = Mutex::const_new(());
+    let _admission = ADMISSION.lock().await;
     if !running_runs_for_work(projection, work).await?.is_empty() {
         return Err(IngestionError::AlreadyRunning);
     }
 
     let started_at = Utc::now();
     let run_id = IngestionRunId::new(started_at);
-    store
-        .send(
-            &run_id,
-            IngestionRunCommand::Start {
-                run_id: run_id.clone(),
-                started_at,
-                work,
-            },
-        )
-        .await?;
-
-    // The pre-send projection read is not atomic with the Start, so two callers
-    // can both pass it and both persist a Start. event-sorcery commits the
-    // projection within `send`, and the partial unique index on
-    // `ingestion_run_view(status) WHERE status = 'Running'` admits at most one
-    // Start as Running -- the losers' projection writes hit the constraint and
-    // are dropped by the reactor. So after `send`, exactly one run holds the
-    // Running slot. If it is not this one, we lost the race: abandon the orphan
-    // stream and report AlreadyRunning, so only the winner proceeds.
-    let running = running_runs_for_work(projection, work).await?;
-    let won = matches!(running.as_slice(), [(winner, _)] if *winner == run_id);
-    if !won {
-        store
-            .send(
-                &run_id,
-                IngestionRunCommand::Abandon {
-                    reason: LOST_RACE_REASON.to_string(),
-                    reconciled_at: Utc::now(),
-                },
-            )
-            .await?;
-        debug!(run_id = %run_id, "lost the one-running race; abandoned the orphan run");
-        return Err(IngestionError::AlreadyRunning);
-    }
-
+    let start = IngestionRunCommand::Start {
+        run_id: run_id.clone(),
+        started_at,
+        work,
+    };
+    store.send(&run_id, start).await?;
     debug!(run_id = %run_id, "ingestion run created");
     Ok(run_id)
 }
@@ -312,30 +280,30 @@ struct LiveIngestionRunView {
 /// cannot originate a view state), and such rows carry no run status to
 /// report.
 pub(crate) async fn latest_status(
-    pool: &SqlitePool,
+    pool: &PgPool,
 ) -> Result<Option<IngestionRunStatus>, IngestionError> {
     Ok(latest_run(pool, None).await?.map(|run| run.status))
 }
 
 pub(crate) async fn latest_for_work(
-    pool: &SqlitePool,
+    pool: &PgPool,
     work: IngestionWork,
 ) -> Result<Option<IngestionRun>, IngestionError> {
     latest_run(pool, Some(work)).await
 }
 
 async fn latest_run(
-    pool: &SqlitePool,
+    pool: &PgPool,
     work: Option<IngestionWork>,
 ) -> Result<Option<IngestionRun>, IngestionError> {
-    let event_sorcery::Table(table) = IngestionRun::PROJECTION;
+    let event_sorcery::Table(table) = IngestionRun::MATERIALIZED_VIEW;
     let micros_substr_start = INGESTION_RUN_ID_PREFIX.len() + 1;
     let query = format!(
-        "SELECT view_id, payload FROM {table}
-         WHERE ?1 IS NULL OR schedule_key = ?1
+        "SELECT view_id, payload::text FROM {table}
+         WHERE $1::text IS NULL OR schedule_key = $1
          ORDER BY
            CAST(substr(view_id, {micros_substr_start},
-             instr(substr(view_id, {micros_substr_start}), '-') - 1) AS INTEGER) DESC,
+             strpos(substr(view_id, {micros_substr_start}), '-') - 1) AS BIGINT) DESC,
            view_id DESC"
     );
 
@@ -345,7 +313,7 @@ async fn latest_run(
     while let Some((view_id, payload)) = rows
         .try_next()
         .await
-        .map_err(|err| IngestionError::Projection(ProjectionError::from(err)))?
+        .map_err(|err| IngestionError::Projection(MaterializedViewError::from(err)))?
     {
         match serde_json::from_str::<LiveIngestionRunView>(&payload) {
             Ok(view) if work.is_none_or(|unit| unit.schedule_key() == view.live.schedule_key) => {
@@ -370,9 +338,10 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use crate::persistence::{Projection, Store};
     use apalis::prelude::Data;
     use chrono::Utc;
-    use event_sorcery::{Projection, Store};
+
     use tracing::Level;
     use tracing_test::traced_test;
 
@@ -396,7 +365,7 @@ mod tests {
     ) {
         trigger_scheduled_ingestion(
             work,
-            apalis_cron::Tick::<Utc>::default(),
+            apalis_cron::Tick::<Utc>::new(0),
             Data::new(Arc::clone(&store)),
             Data::new(Arc::clone(&projection)),
             Data::new(consecutive_failures),
@@ -581,54 +550,27 @@ mod tests {
             1,
             "exactly one run remains in the Running slot"
         );
-        assert!(logs_contain_at(
-            Level::DEBUG,
-            &["lost the one-running race", "abandoned the orphan run"]
-        ));
     }
 
-    /// The one-running race leaves the loser's view row as a `Failed`
-    /// lifecycle payload: its `Started` projection write is dropped by the
-    /// unique-index backstop, so the later `Abandoned` event cannot originate
-    /// a view state. The latest-status query must skip such poisoned rows
-    /// instead of failing the status endpoint whenever a race loser happens to
-    /// sort newest.
+    /// A malformed view must not mask the newest usable status.
     #[traced_test]
     #[tokio::test]
-    async fn latest_status_skips_race_loser_view_rows() {
+    async fn latest_status_skips_non_live_view_rows() {
         let (store, projection, pool) = ingestion_store().await;
 
-        let _ = tokio::join!(
-            create_run(
-                &store,
-                &projection,
-                IngestionWork::candles(Timeframe::OneHour)
-            ),
-            create_run(
-                &store,
-                &projection,
-                IngestionWork::candles(Timeframe::OneHour)
-            ),
-        );
+        create_run(
+            &store,
+            &projection,
+            IngestionWork::candles(Timeframe::OneHour),
+        )
+        .await
+        .unwrap();
 
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT view_id, payload FROM ingestion_run_view")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        let poisoned = rows
-            .iter()
-            .find(|(_, payload)| !payload.contains("\"Live\""))
-            .expect("the race loser must leave a non-live view row");
-
-        // Whether the poisoned row sorts newest depends on race timing; pin the
-        // deterministic case by inserting the observed poisoned payload under a
-        // run id that always sorts newest.
         sqlx::query(
-            "INSERT INTO ingestion_run_view (view_id, version, payload) VALUES (?1, 1, ?2)",
+            "INSERT INTO ingestion_run_view (view_id, version, payload) VALUES ($1, 1, $2::jsonb)",
         )
         .bind("ingestion-9999999999999999-ffffffffffffffffffffffffffffffff")
-        .bind(poisoned.1.clone())
+        .bind(r#"{"Failed":{}}"#)
         .execute(&pool)
         .await
         .unwrap();
@@ -659,7 +601,7 @@ mod tests {
             create_run(&store, &projection, IngestionWork::Funding),
         );
 
-        assert!(hourly.is_ok() && funding.is_ok());
+        assert!(hourly.is_ok() && funding.is_ok(), "{hourly:?} {funding:?}");
         assert_eq!(running_runs(&projection).await.unwrap().len(), 2);
     }
 

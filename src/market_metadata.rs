@@ -9,10 +9,12 @@
 //! careful merge (the bug the old `market_hyperliquid.csv` left-join had to
 //! avoid by hand).
 
+use crate::persistence::{Projection, Store};
 use chrono::{DateTime, Utc};
-use event_sorcery::{Projection, ProjectionError, SendError, Store};
+use event_sorcery::{MaterializedViewError, SendError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::finance::{self, CcxtSymbol, Market, Symbol};
@@ -105,14 +107,16 @@ pub(crate) fn markets_api_response(
 /// Why refreshing the market universe fails.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RefreshError {
+    #[error("ingestion window elapsed, committed markets retained")]
+    WindowElapsed,
     #[error(transparent)]
     Hyperliquid(#[from] HyperliquidError),
     #[error(transparent)]
     RecordUniverse(#[from] SendError<MarketCatalog>),
     #[error(transparent)]
-    Catalog(#[from] ProjectionError<MarketCatalog>),
+    Catalog(#[from] MaterializedViewError<MarketCatalog>),
     #[error(transparent)]
-    Enablement(#[from] ProjectionError<MarketEnablement>),
+    Enablement(#[from] MaterializedViewError<MarketEnablement>),
 }
 
 /// Refresh the native trading catalog and return enabled history sources.
@@ -142,15 +146,21 @@ pub(crate) async fn refresh_markets(
         })
         .collect();
 
-    catalog
-        .send(
-            &VenueRef::Hyperliquid,
-            MarketCatalogCommand::RecordUniverse {
-                markets: observed,
-                observed_at: Utc::now(),
-            },
-        )
-        .await?;
+    // All schedules refresh the same venue stream. Serialize its append only,
+    // leaving the network requests and independent file writes concurrent.
+    {
+        static WRITER: Mutex<()> = Mutex::const_new(());
+        let _writer = WRITER.lock().await;
+        catalog
+            .send(
+                &VenueRef::Hyperliquid,
+                MarketCatalogCommand::RecordUniverse {
+                    markets: observed,
+                    observed_at: Utc::now(),
+                },
+            )
+            .await?;
+    }
 
     let disabled: BTreeSet<Symbol> = enablement_projection
         .filter(ENABLEMENT_STATUS, &MarketStatus::Disabled)
@@ -223,7 +233,7 @@ pub(crate) async fn tradable_markets(
 pub(crate) async fn leverage_limits(
     venue: VenueRef,
     catalog_projection: &Projection<MarketCatalog>,
-) -> Result<Option<LeverageLimits>, ProjectionError<MarketCatalog>> {
+) -> Result<Option<LeverageLimits>, MaterializedViewError<MarketCatalog>> {
     let Some(catalog) = catalog_projection.load(&venue).await? else {
         return Ok(None);
     };
@@ -245,12 +255,13 @@ pub(crate) async fn leverage_limits(
 
 #[cfg(test)]
 mod tests {
+    use postgr_es::PostgresBackend;
     use std::sync::Arc;
 
     use async_trait::async_trait;
     use chrono::{DateTime, TimeZone, Utc};
     use proptest::prelude::*;
-    use sqlx::sqlite::SqlitePoolOptions;
+
     use tracing::Level;
     use tracing_test::traced_test;
 
@@ -311,20 +322,17 @@ mod tests {
         Arc<Store<MarketEnablement>>,
         Arc<Projection<MarketEnablement>>,
     ) {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect(":memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        let (catalog, catalog_projection) = StoreBuilder::<MarketCatalog>::new(pool.clone())
-            .build()
-            .await
-            .unwrap();
-        let (enablement, enablement_projection) = StoreBuilder::<MarketEnablement>::new(pool)
-            .build()
-            .await
-            .unwrap();
+        let pool = crate::persistence::test_pool().await;
+        let (catalog, catalog_projection) =
+            StoreBuilder::<MarketCatalog, _>::with_backend(PostgresBackend { pool: pool.clone() })
+                .build()
+                .await
+                .unwrap();
+        let (enablement, enablement_projection) =
+            StoreBuilder::<MarketEnablement, _>::with_backend(PostgresBackend { pool })
+                .build()
+                .await
+                .unwrap();
         (
             catalog,
             catalog_projection,

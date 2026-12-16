@@ -1,17 +1,13 @@
-//! OHLCV candle types and conversion to `DataFrame`.
-//!
-//! This module defines the [`Candle`] domain type and converts it to a Polars
-//! `DataFrame` for persistence. Generic `DataFrame` operations (read/write/merge)
-//! live in [`crate::dataframe`].
-
-use std::path::Path;
-
+//! Hyperliquid candle observations and their PostgreSQL read model.
+mod stream;
 use chrono::{DateTime, Utc};
-use polars::prelude::{BooleanChunked, DataFrame, JsonWriter, PolarsError, SerWriter, df};
+use polars::prelude::{DataFrame, JsonWriter, PolarsError, SerWriter, df};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+pub(crate) use stream::CandleStore;
 use thiserror::Error;
 use tracing::{debug, instrument};
 
-use crate::dataframe::{self, DataFrameError};
 use crate::finance::{ArchiveSwapSymbol, ArchiveTicker};
 use crate::timeframe::Timeframe;
 
@@ -20,12 +16,14 @@ pub(crate) enum CandleError {
     #[error(transparent)]
     Polars(#[from] PolarsError),
     #[error(transparent)]
-    DataFrame(#[from] DataFrameError),
+    Database(#[from] sqlx::Error),
+    #[error("candle event store: {0}")]
+    Store(String),
     #[error(transparent)]
     Join(#[from] tokio::task::JoinError),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub(crate) struct Candle {
     pub(crate) timestamp: DateTime<Utc>,
     pub(crate) open: f64,
@@ -83,37 +81,110 @@ pub(crate) async fn candles_to_dataframe(candles: Vec<Candle>) -> Result<DataFra
     .await?
 }
 
+pub(crate) async fn checkpoints(
+    pool: &PgPool,
+    timeframe: Timeframe,
+) -> Result<DataFrame, CandleError> {
+    let rows: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT ticker, max(opened_at) FROM candle_projection
+         WHERE timeframe=$1 AND opened_at<=now() GROUP BY ticker",
+    )
+    .bind(timeframe.interval_string())
+    .fetch_all(pool)
+    .await?;
+    let (tickers, timestamps): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .map(|(ticker, stamp)| (ticker, stamp.to_rfc3339()))
+        .unzip();
+    Ok(df! {"ticker"=>tickers,"timestamp"=>timestamps}?)
+}
+
+pub(crate) async fn read(
+    pool: &PgPool,
+    timeframe: Timeframe,
+    days: Option<u32>,
+) -> Result<Option<DataFrame>, CandleError> {
+    let cutoff = days.map(|d| {
+        (Utc::now().date_naive() - chrono::Duration::days(i64::from(d.min(5000)) + 1))
+            .and_time(chrono::NaiveTime::MIN)
+            .and_utc()
+    });
+    let candles = sqlx::query_as::<_, Candle>(
+        "SELECT opened_at AS timestamp, ticker, symbol AS market, open, high, low, close, volume
+         FROM candle_projection WHERE timeframe=$1 AND ($2::timestamptz IS NULL OR opened_at >= $2)
+         ORDER BY opened_at,ticker",
+    )
+    .bind(timeframe.interval_string())
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await?;
+    if candles.is_empty() {
+        return Ok(None);
+    }
+    candles_to_dataframe(candles).await.map(Some)
+}
+
 #[instrument(skip_all)]
 pub(crate) async fn read_candles_json(
-    data_dir: &Path,
+    pool: &PgPool,
     timeframe: Timeframe,
     days: Option<u32>,
 ) -> Result<Option<Vec<u8>>, CandleError> {
-    let path = data_dir.join(timeframe.file_name());
-    let Some(mut dataframe) = dataframe::read_csv(path).await? else {
+    let Some(mut dataframe) = read(pool, timeframe, days).await? else {
         return Ok(None);
     };
-
     tokio::task::spawn_blocking(move || {
-        if let Some(days) = days {
-            let first =
-                Utc::now().date_naive() - chrono::Duration::days(i64::from(days.min(5000)) + 1);
-            let cutoff = first.to_string();
-            let keep: BooleanChunked = dataframe
-                .column("timestamp")?
-                .str()?
-                .into_iter()
-                .map(|stamp| stamp.map(|time| time >= cutoff.as_str()))
-                .collect();
-            dataframe = dataframe.filter(&keep)?;
-            // Filtering can leave an empty leading chunk in a long archive.
-            dataframe.rechunk_mut();
-        }
         let mut buffer = Vec::new();
         JsonWriter::new(&mut buffer).finish(&mut dataframe)?;
         Ok(Some(buffer))
     })
     .await?
+}
+
+#[cfg(test)]
+pub(crate) async fn fixture_pool() -> PgPool {
+    let pool = crate::persistence::test_pool().await;
+    fixture(
+        &pool,
+        Timeframe::OneDay,
+        include_str!("../fixtures/ohlcv_1d_beta.csv"),
+    )
+    .await;
+    pool
+}
+
+#[cfg(test)]
+pub(crate) async fn fixture(pool: &PgPool, timeframe: Timeframe, fixture: &str) {
+    let mut rows = fixture.lines();
+    let names: Vec<_> = rows.next().unwrap().split(',').collect();
+    let candles = rows
+        .map(|line| {
+            let fields: Vec<_> = line.split(',').collect();
+            let field = |key: &str| {
+                names
+                    .iter()
+                    .position(|name| *name == key)
+                    .map_or("0", |i| fields[i])
+            };
+            let ticker = field("ticker");
+            Candle {
+                timestamp: field("timestamp").parse().unwrap(),
+                open: field("open").parse().unwrap(),
+                high: field("high").parse().unwrap(),
+                low: field("low").parse().unwrap(),
+                close: field("close").parse().unwrap(),
+                volume: field("volume").parse().unwrap(),
+                market: crate::finance::hyperliquid_archive_swap_symbol(ticker),
+                ticker: crate::finance::archive_base_ticker(ticker),
+            }
+        })
+        .collect();
+    CandleStore::new(pool.clone())
+        .await
+        .unwrap()
+        .record(timeframe, candles)
+        .await
+        .unwrap();
 }
 
 #[cfg(test)]

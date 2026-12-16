@@ -1,8 +1,12 @@
+use crate::persistence::{Projection, Store};
 use chrono::{DateTime, Utc};
-use event_sorcery::{Job, Label, Projection, ProjectionError, SendError, Store};
+use event_sorcery::{
+    Job, JobContext, JobFailure, JobOutcome, Label, MaterializedViewError, Reconciliation,
+    SendError,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{error, info, instrument, warn};
 
 use super::orchestration::LOST_RACE_REASON;
 use super::run::{
@@ -20,18 +24,36 @@ pub(crate) enum IngestionJobError {
     #[error(transparent)]
     Send(#[from] SendError<IngestionRun>),
     #[error(transparent)]
-    Projection(#[from] ProjectionError<IngestionRun>),
+    Projection(#[from] MaterializedViewError<IngestionRun>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("ingestion persistence failed")]
+pub(crate) struct PersistenceFailure;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct IngestionJob {
     run_id: IngestionRunId,
-    work: IngestionWork,
+    pub(super) work: IngestionWork,
+    pub(super) started_at: DateTime<Utc>,
 }
 
 impl IngestionJob {
+    #[cfg(test)]
     pub(crate) fn new(run_id: IngestionRunId, work: IngestionWork) -> Self {
-        Self { run_id, work }
+        Self::start(run_id, work, Utc::now())
+    }
+
+    pub(super) fn start(
+        run_id: IngestionRunId,
+        work: IngestionWork,
+        started_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            run_id,
+            work,
+            started_at,
+        }
     }
 
     /// A run abandoned by startup recovery must not resurrect: skip the work
@@ -174,9 +196,10 @@ pub(crate) struct IngestionJobContext {
 }
 
 impl Job for IngestionJob {
-    type Input = IngestionJobContext;
+    type Input = Arc<IngestionJobContext>;
+    type Origin = IngestionRun;
     type Output = ();
-    type Error = IngestionJobError;
+    type Error = PersistenceFailure;
 
     const WORKER_NAME: &'static str = "ingestion";
     const KIND: &'static str = "ingestion";
@@ -189,7 +212,55 @@ impl Job for IngestionJob {
         ))
     }
 
+    fn origin_id(&self) -> IngestionRunId {
+        self.run_id.clone()
+    }
+
+    async fn submit(
+        &self,
+        _: &JobContext,
+        input: &Self::Input,
+    ) -> Result<JobOutcome<()>, JobFailure<Self::Error>> {
+        self.perform(input)
+            .await
+            .map(JobOutcome::Done)
+            .map_err(|err| {
+                error!(error=%err, run_id=%self.run_id, "ingestion could not persist its outcome");
+                JobFailure::Transient(PersistenceFailure)
+            })
+    }
+
+    async fn reconcile(
+        &self,
+        _: &JobContext,
+        input: &Self::Input,
+    ) -> Result<Reconciliation<()>, JobFailure<Self::Error>> {
+        // Fetches are read-only and archive writes merge by timestamp.
+        match self.run_still_running(&input.run_store).await {
+            Ok(true) => Ok(Reconciliation::NotSubmitted),
+            Ok(false) => Ok(Reconciliation::Settled(())),
+            Err(_) => Err(JobFailure::Transient(PersistenceFailure)),
+        }
+    }
+}
+
+impl IngestionJob {
     async fn perform(&self, context: &IngestionJobContext) -> Result<(), IngestionJobError> {
+        // Leave time to release the running slot before the worker cancels us.
+        // Recovery resumes from committed markets even on a long cold start.
+        let budget = event_sorcery::JobWorkerConfig::default()
+            .execution_timeout
+            .saturating_sub(std::time::Duration::from_secs(10));
+        self.perform_until(context, tokio::time::Instant::now() + budget)
+            .await
+    }
+
+    #[instrument(name="ingestion", skip_all, fields(run_id = %self.run_id))]
+    async fn perform_until(
+        &self,
+        context: &IngestionJobContext,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), IngestionJobError> {
         let store = &context.run_store;
         let services = &context.services;
 
@@ -217,7 +288,11 @@ impl Job for IngestionJob {
             services.history_mode,
         );
 
-        match ingest_work(self.work, &candle_ingester, &funding_ingester, services).await {
+        let work = ingest_work(self.work, &candle_ingester, &funding_ingester, services);
+        match tokio::time::timeout_at(deadline, work)
+            .await
+            .unwrap_or(Err(RefreshError::WindowElapsed))
+        {
             Ok((last_record, batch_outcome)) => {
                 self.record_ingestion_success(store, last_record, batch_outcome)
                     .await?;
@@ -248,12 +323,12 @@ async fn ingest_work(
     let batch_outcome = match work {
         IngestionWork::Funding => {
             funding_ingester
-                .ingest_with_markets(&services.data_dir, &markets)
+                .ingest_with_markets(&services.funding, &markets)
                 .await?
         }
         IngestionWork::Candles { timeframe } => {
             candle_ingester
-                .ingest_with_markets(timeframe, &services.data_dir, &markets)
+                .ingest_with_markets(timeframe, &services.candles, &markets)
                 .await?
         }
     };
@@ -268,7 +343,7 @@ async fn holds_one_running_slot(
     projection: &Projection<IngestionRun>,
     run_id: &IngestionRunId,
     work: IngestionWork,
-) -> Result<bool, ProjectionError<IngestionRun>> {
+) -> Result<bool, MaterializedViewError<IngestionRun>> {
     Ok(matches!(
         running_runs_for_work(projection, work).await?.as_slice(),
         [(winner, _)] if winner == run_id
@@ -364,6 +439,25 @@ mod tests {
             "a new run must replace the failed status in the aggregate view"
         );
         assert!(logs_contain_at(Level::ERROR, &["ingestion failed", "1h"]));
+    }
+
+    #[traced_test]
+    #[tokio::test]
+    async fn expired_funding_window_releases_the_running_slot() {
+        let (store, projection, pool) = ingestion_store().await;
+        let work = IngestionWork::Funding;
+        let run_id = create_run(&store, &projection, work).await.unwrap();
+        let context = job_context(&store, &projection, test_services().await);
+        IngestionJob::new(run_id, work)
+            .perform_until(&context, tokio::time::Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            latest_status(&pool).await.unwrap(),
+            Some(IngestionRunStatus::Failed)
+        );
+        assert!(logs_contain_at(Level::ERROR, &["ingestion window elapsed"]));
+        create_run(&store, &projection, work).await.unwrap();
     }
 
     #[traced_test]

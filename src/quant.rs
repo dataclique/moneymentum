@@ -7,18 +7,13 @@ use chrono::{DateTime, ParseError, Utc};
 use polars::prelude::{DataFrame, DataType, Float64Chunked, PolarsError, StringChunked};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::task::{JoinError, spawn_blocking};
 use tracing::warn;
 
-use crate::{
-    AppState,
-    dataframe::{self, DataFrameError},
-    funding,
-    timeframe::Timeframe,
-};
+use crate::{AppState, dataframe::DataFrameError, funding, timeframe::Timeframe};
 use signals::{blend, score};
 
 const HOUR: i64 = 3_600_000;
@@ -61,6 +56,8 @@ enum RankingError {
     #[error(transparent)]
     Archive(#[from] DataFrameError),
     #[error(transparent)]
+    Candle(#[from] crate::candle::CandleError),
+    #[error(transparent)]
     Column(#[from] PolarsError),
     #[error(transparent)]
     Worker(#[from] JoinError),
@@ -85,7 +82,8 @@ impl RankingError {
             Self::IncompleteHistory | Self::MissingArchive => {
                 (StatusCode::UNPROCESSABLE_ENTITY, self.to_string())
             }
-            Self::Archive(_)
+            Self::Candle(_)
+            | Self::Archive(_)
             | Self::Column(_)
             | Self::Worker(_)
             | Self::Timestamp(_)
@@ -104,23 +102,21 @@ pub(super) async fn picks(
     State(state): State<Arc<AppState>>,
     Json(settings): Json<Settings>,
 ) -> Result<Json<Report>, (StatusCode, String)> {
-    compute(&state.config.data_dir, settings)
+    compute(&state.database_pool, settings)
         .await
         .map(Json)
         .map_err(RankingError::response)
 }
 
-async fn compute(directory: &Path, settings: Settings) -> Result<Report, RankingError> {
+async fn compute(pool: &sqlx::PgPool, settings: Settings) -> Result<Report, RankingError> {
     let step = settings.bar_millis()?;
-    let load = |file| dataframe::read_csv(directory.join(file));
-    let (prices, funding) = tokio::try_join!(
-        load(settings.interval.file_name()),
-        load(funding::file_name())
-    )?;
-
+    let (prices, funding) = tokio::join!(
+        crate::candle::read(pool, settings.interval, None),
+        funding::read(pool, false)
+    );
     let archives = Archives {
-        prices: prices.ok_or(RankingError::MissingArchive)?,
-        funding: funding.ok_or(RankingError::MissingArchive)?,
+        prices: prices?.ok_or(RankingError::MissingArchive)?,
+        funding: funding?.ok_or(RankingError::MissingArchive)?,
     };
 
     spawn_blocking(move || archives.latest_report(&settings, step, Utc::now().timestamp_millis()))
@@ -450,14 +446,11 @@ fn returns(prices: &Series, rates: &Series, step: i64, end: i64, count: u32) -> 
 #[cfg(test)]
 mod tests {
     use std::fmt::Write;
-    use std::fs;
-    use tempfile::tempdir;
 
     use super::*;
 
     #[tokio::test]
     async fn archive_filters_builders_and_incomplete_history() {
-        let archive_dir = tempdir().unwrap();
         let mut candles = String::from("timestamp,ticker,close\n");
         let mut funding = String::from("timestamp,symbol,funding_rate\n");
 
@@ -484,11 +477,12 @@ mod tests {
         candles.push_str("2026-01-01T05:00:00.000Z,BTC,105.0\n");
         candles = candles.replace("00:00:00.000Z,A,", "00:00:00.000Z,a,");
         funding = funding.replace(",B,", ",b,");
-        fs::write(archive_dir.path().join("ohlcv_1h.csv"), candles).unwrap();
-        fs::write(archive_dir.path().join("funding_rate1h.csv"), funding).unwrap();
+        let pool = crate::persistence::test_pool().await;
+        crate::candle::fixture(&pool, Timeframe::OneHour, &candles).await;
+        funding::fixture(&pool, &funding).await;
 
         let report = compute(
-            archive_dir.path(),
+            &pool,
             Settings {
                 interval: Timeframe::OneHour,
                 benchmark: "BTC".into(),

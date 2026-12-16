@@ -1,6 +1,8 @@
+use crate::persistence::Store;
 use chrono::{DateTime, Utc};
 use event_sorcery::{
-    Column, DomainEvent, EventSourced, JobQueue, ProjectionError, SendError, Store, Table,
+    Column, CompactionPolicy, DispatchEvent, DispatchOutcome, DomainEvent, Effect, EventSourced,
+    MaterializedViewError, SendError, Table, fx, uneventful,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -35,6 +37,7 @@ pub(crate) struct IngestionRun {
 /// The immutable facts of an ingestion run's lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum IngestionRunEvent {
+    WorkerSettled,
     Started {
         started_at: DateTime<Utc>,
         schedule_key: String,
@@ -53,9 +56,28 @@ pub(crate) enum IngestionRunEvent {
     },
 }
 
+impl From<DispatchOutcome<IngestionJob>> for IngestionRunCommand {
+    fn from(_: DispatchOutcome<IngestionJob>) -> Self {
+        Self::Settled
+    }
+}
+
+impl From<DispatchEvent<IngestionJob>> for IngestionRunEvent {
+    fn from(event: DispatchEvent<IngestionJob>) -> Self {
+        match event {
+            DispatchEvent::Dispatched { job, .. } => Self::Started {
+                started_at: job.started_at,
+                schedule_key: job.work.schedule_key().to_owned(),
+            },
+            DispatchEvent::Confirmed(_) | DispatchEvent::Failed(_) => Self::WorkerSettled,
+        }
+    }
+}
+
 impl DomainEvent for IngestionRunEvent {
     fn event_type(&self) -> String {
         match self {
+            Self::WorkerSettled => "IngestionRunEvent::WorkerSettled",
             Self::Started { .. } => "IngestionRunEvent::Started",
             Self::Completed { .. } => "IngestionRunEvent::Completed",
             Self::Failed { .. } => "IngestionRunEvent::Failed",
@@ -72,6 +94,7 @@ impl DomainEvent for IngestionRunEvent {
 /// Intent expressed against an ingestion run.
 #[derive(Debug, Clone)]
 pub(crate) enum IngestionRunCommand {
+    Settled,
     Start {
         run_id: IngestionRunId,
         started_at: DateTime<Utc>,
@@ -102,6 +125,7 @@ pub(crate) enum IngestionRunError {
     AlreadyTerminal,
 }
 
+#[async_trait::async_trait]
 impl EventSourced for IngestionRun {
     type Id = IngestionRunId;
     type Event = IngestionRunEvent;
@@ -111,7 +135,9 @@ impl EventSourced for IngestionRun {
     type Materialized = Table;
 
     const AGGREGATE_TYPE: &'static str = "IngestionRun";
-    const PROJECTION: Table = Table("ingestion_run_view");
+    const SNAPSHOT_SIZE: usize = 10;
+    const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
+    const MATERIALIZED_VIEW: Table = Table("ingestion_run_view");
     const SCHEMA_VERSION: u64 = 2;
 
     fn originate(event: &IngestionRunEvent) -> Option<Self> {
@@ -124,7 +150,8 @@ impl EventSourced for IngestionRun {
                 started_at: *started_at,
                 schedule_key: schedule_key.clone(),
             }),
-            IngestionRunEvent::Completed { .. }
+            IngestionRunEvent::WorkerSettled
+            | IngestionRunEvent::Completed { .. }
             | IngestionRunEvent::Failed { .. }
             | IngestionRunEvent::Abandoned { .. } => None,
         }
@@ -143,45 +170,41 @@ impl EventSourced for IngestionRun {
         };
 
         match event {
-            IngestionRunEvent::Started { .. } => Ok(None),
+            IngestionRunEvent::WorkerSettled | IngestionRunEvent::Started { .. } => Ok(None),
             IngestionRunEvent::Completed { .. } => terminal(IngestionRunStatus::Completed),
             IngestionRunEvent::Failed { .. } => terminal(IngestionRunStatus::Failed),
             IngestionRunEvent::Abandoned { .. } => terminal(IngestionRunStatus::Abandoned),
         }
     }
 
-    fn initialize(
-        command: IngestionRunCommand,
-        jobs: &mut JobQueue<Self::Jobs>,
-    ) -> Result<Vec<IngestionRunEvent>, IngestionRunError> {
+    async fn initialize(command: IngestionRunCommand) -> Result<Effect<Self>, IngestionRunError> {
         match command {
             IngestionRunCommand::Start {
                 run_id,
                 started_at,
                 work,
-            } => {
-                // Enqueue the ingestion job on the same handle the framework
-                // flushes inside the event-commit transaction, so the job is
-                // queued iff the `Started` event commits -- there is no window
-                // where a run is Running with no job behind it (issue #404).
-                jobs.push(IngestionJob::new(run_id, work));
-                Ok(vec![IngestionRunEvent::Started {
-                    started_at,
-                    schedule_key: work.schedule_key().to_string(),
-                }])
-            }
-            IngestionRunCommand::Complete { .. }
+            } => fx(IngestionJob::start(run_id, work, started_at)),
+            IngestionRunCommand::Settled
+            | IngestionRunCommand::Complete { .. }
             | IngestionRunCommand::Fail { .. }
             | IngestionRunCommand::Abandon { .. } => Err(IngestionRunError::NotStarted),
         }
     }
 
-    fn transition(
+    async fn transition(
         &self,
         command: IngestionRunCommand,
-        _jobs: &mut JobQueue<Self::Jobs>,
-    ) -> Result<Vec<IngestionRunEvent>, IngestionRunError> {
+    ) -> Result<Effect<Self>, IngestionRunError> {
         match command {
+            // The worker commits the domain result before acknowledging. Only
+            // exhausted persistence retries can leave a settled job running.
+            IngestionRunCommand::Settled if self.status == IngestionRunStatus::Running => {
+                fx(IngestionRunEvent::Failed {
+                    reason: "Ingestion worker exhausted its retries".to_owned(),
+                    failed_at: Utc::now(),
+                })
+            }
+            IngestionRunCommand::Settled => uneventful(),
             IngestionRunCommand::Start { .. } => Err(IngestionRunError::AlreadyStarted),
             IngestionRunCommand::Complete { .. }
             | IngestionRunCommand::Fail { .. }
@@ -193,17 +216,17 @@ impl EventSourced for IngestionRun {
             IngestionRunCommand::Complete {
                 last_record_at,
                 completed_at,
-            } => Ok(vec![IngestionRunEvent::Completed {
+            } => fx(vec![IngestionRunEvent::Completed {
                 last_record_at,
                 completed_at,
             }]),
             IngestionRunCommand::Fail { reason, failed_at } => {
-                Ok(vec![IngestionRunEvent::Failed { reason, failed_at }])
+                fx(vec![IngestionRunEvent::Failed { reason, failed_at }])
             }
             IngestionRunCommand::Abandon {
                 reason,
                 reconciled_at,
-            } => Ok(vec![IngestionRunEvent::Abandoned {
+            } => fx(vec![IngestionRunEvent::Abandoned {
                 reason,
                 reconciled_at,
             }]),
@@ -254,17 +277,17 @@ pub(crate) async fn fail_run(
 }
 
 pub(crate) async fn running_runs(
-    projection: &event_sorcery::Projection<IngestionRun>,
-) -> Result<Vec<(IngestionRunId, IngestionRun)>, ProjectionError<IngestionRun>> {
+    projection: &crate::persistence::Projection<IngestionRun>,
+) -> Result<Vec<(IngestionRunId, IngestionRun)>, MaterializedViewError<IngestionRun>> {
     projection
         .filter(RUN_STATUS, &IngestionRunStatus::Running)
         .await
 }
 
 pub(crate) async fn running_runs_for_work(
-    projection: &event_sorcery::Projection<IngestionRun>,
+    projection: &crate::persistence::Projection<IngestionRun>,
     work: IngestionWork,
-) -> Result<Vec<(IngestionRunId, IngestionRun)>, ProjectionError<IngestionRun>> {
+) -> Result<Vec<(IngestionRunId, IngestionRun)>, MaterializedViewError<IngestionRun>> {
     let schedule_key = work.schedule_key();
     running_runs(projection).await.map(|runs| {
         runs.into_iter()
@@ -351,7 +374,7 @@ mod tests {
         let started_at = instant();
         let run_id = IngestionRunId::new(started_at);
 
-        TestHarness::<IngestionRun>::with()
+        TestHarness::<IngestionRun>::new()
             .given(vec![])
             .when(IngestionRunCommand::Start {
                 run_id,
@@ -366,7 +389,7 @@ mod tests {
     async fn starting_an_existing_run_returns_already_started() {
         let started_at = instant();
         let run_id = IngestionRunId::new(started_at);
-        let error = TestHarness::<IngestionRun>::with()
+        let error = TestHarness::<IngestionRun>::new()
             .given(vec![started_event(started_at)])
             .when(IngestionRunCommand::Start {
                 run_id,
@@ -384,7 +407,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_before_start_returns_not_started() {
-        let error = TestHarness::<IngestionRun>::with()
+        let error = TestHarness::<IngestionRun>::new()
             .given(vec![])
             .when(IngestionRunCommand::Complete {
                 last_record_at: instant(),
@@ -453,7 +476,7 @@ mod tests {
 
     #[tokio::test]
     async fn completing_a_running_run_emits_completed() {
-        TestHarness::<IngestionRun>::with()
+        TestHarness::<IngestionRun>::new()
             .given(vec![started_event(instant())])
             .when(IngestionRunCommand::Complete {
                 last_record_at: instant(),
@@ -468,7 +491,7 @@ mod tests {
 
     #[tokio::test]
     async fn finalizing_a_finished_run_is_refused() {
-        let error = TestHarness::<IngestionRun>::with()
+        let error = TestHarness::<IngestionRun>::new()
             .given(vec![
                 started_event(instant()),
                 IngestionRunEvent::Completed {
@@ -491,7 +514,7 @@ mod tests {
 
     #[tokio::test]
     async fn failing_a_running_run_emits_failed() {
-        TestHarness::<IngestionRun>::with()
+        TestHarness::<IngestionRun>::new()
             .given(vec![started_event(instant())])
             .when(IngestionRunCommand::Fail {
                 reason: "boom".to_string(),
@@ -506,7 +529,7 @@ mod tests {
 
     #[tokio::test]
     async fn abandoning_a_running_run_emits_abandoned() {
-        TestHarness::<IngestionRun>::with()
+        TestHarness::<IngestionRun>::new()
             .given(vec![started_event(instant())])
             .when(IngestionRunCommand::Abandon {
                 reason: ABANDONED_RUN_REASON.to_string(),

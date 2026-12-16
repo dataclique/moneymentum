@@ -14,7 +14,7 @@ use reqwest::{Client, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{SqlitePool, query, query_scalar};
+use sqlx::{PgPool, query, query_scalar};
 use std::{sync::Arc, time::Duration};
 use url::{Url, form_urlencoded};
 use uuid::Uuid;
@@ -81,11 +81,11 @@ async fn challenge(
         "{host} wants you to sign in with your Ethereum account:\n{address}\n\nManage Moneymentum sleeve drafts. This does not authorize trades.\n\nURI: {url}/portfolio\nVersion: 1\nChain ID: {chain}\nNonce: {nonce}\nIssued At: {now}"
     );
     let pool = &state.database_pool;
-    query("DELETE FROM sleeve_auth WHERE expires<=unixepoch()")
+    query("DELETE FROM sleeve_auth WHERE expires<=EXTRACT(EPOCH FROM now())::bigint")
         .execute(pool)
         .await
         .map_err(|_| INTERNAL)?;
-    query("INSERT INTO sleeve_auth VALUES(?,?,?,unixepoch()+300)")
+    query("INSERT INTO sleeve_auth VALUES($1,$2,$3,EXTRACT(EPOCH FROM now())::bigint+300)")
         .bind(digest(&message))
         .bind(address)
         .bind(url)
@@ -111,8 +111,8 @@ async fn login(
     );
     let pool = &state.database_pool;
     let used = query(
-        "DELETE FROM sleeve_auth WHERE digest=? AND wallet=?
- AND challenge=? AND expires>unixepoch()",
+        "DELETE FROM sleeve_auth WHERE digest=$1 AND wallet=$2
+ AND challenge=$3 AND expires>EXTRACT(EPOCH FROM now())::bigint",
     )
     .bind(digest(&proof.message))
     .bind(&wallet)
@@ -124,7 +124,7 @@ async fn login(
         return Err(DENIED);
     }
     let token = Uuid::new_v4().to_string();
-    query("INSERT INTO sleeve_auth VALUES(?,?,NULL,unixepoch()+3600)")
+    query("INSERT INTO sleeve_auth VALUES($1,$2,NULL,EXTRACT(EPOCH FROM now())::bigint+3600)")
         .bind(digest(&token))
         .bind(&wallet)
         .execute(pool)
@@ -132,15 +132,15 @@ async fn login(
         .map_err(|_| INTERNAL)?;
     Ok(Json(json!({"token":token,"wallet":wallet})))
 }
-async fn owner(pool: &SqlitePool, headers: &HeaderMap) -> Result<String, StatusCode> {
+async fn owner(pool: &PgPool, headers: &HeaderMap) -> Result<String, StatusCode> {
     let token = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .ok_or(DENIED)?;
     query_scalar(
-        "SELECT wallet FROM sleeve_auth WHERE digest=?
- AND challenge IS NULL AND expires>unixepoch()",
+        "SELECT wallet FROM sleeve_auth WHERE digest=$1
+ AND challenge IS NULL AND expires>EXTRACT(EPOCH FROM now())::bigint",
     )
     .bind(digest(token))
     .fetch_optional(pool)
@@ -148,7 +148,7 @@ async fn owner(pool: &SqlitePool, headers: &HeaderMap) -> Result<String, StatusC
     .map_err(|_| INTERNAL)?
     .ok_or(DENIED)
 }
-async fn save(pool: &SqlitePool, wallet: &str, update: &Update) -> Result<(), StatusCode> {
+async fn save(pool: &PgPool, wallet: &str, update: &Update) -> Result<(), StatusCode> {
     if !update.book.get("sleeves").is_some_and(Value::is_array)
         || !update.book.get("gross").is_some_and(Value::is_number)
     {
@@ -156,14 +156,12 @@ async fn save(pool: &SqlitePool, wallet: &str, update: &Update) -> Result<(), St
     }
     let result = query(
         "INSERT INTO sleeve_books(wallet,revision,book)
- SELECT ?,?+1,? WHERE ?=(
- SELECT coalesce(max(revision),0) FROM sleeve_books WHERE wallet=?)",
+ SELECT lower($1),$2::bigint+1,$3::jsonb WHERE $2=(
+ SELECT coalesce(max(revision),0) FROM sleeve_books WHERE wallet=lower($1)) ON CONFLICT DO NOTHING",
     )
     .bind(wallet)
     .bind(update.revision)
-    .bind(update.book.to_string())
-    .bind(update.revision)
-    .bind(wallet)
+    .bind(sqlx::types::Json(&update.book))
     .execute(pool)
     .await
     .map_err(|_| INTERNAL)?;
@@ -186,7 +184,7 @@ async fn sync(
         ));
     }
     let row: Option<(i64, String)> = sqlx::query_as(
-        "SELECT revision,book FROM sleeve_books WHERE wallet=? ORDER BY revision DESC LIMIT 1",
+        "SELECT revision,book::text FROM sleeve_books WHERE wallet=lower($1) ORDER BY revision DESC LIMIT 1",
     )
     .bind(&wallet)
     .fetch_optional(pool)
@@ -682,24 +680,18 @@ mod tests {
     use super::{Update, save};
     use axum::http::StatusCode;
     use serde_json::json;
-    use sqlx::SqlitePool;
+
     use tracing_test::traced_test;
 
     #[tokio::test]
     #[traced_test]
     async fn revisions_are_wallet_scoped_and_reject_stale_writes() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::raw_sql(include_str!(
-            "../migrations/20261214023042_wallet_sleeves.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
+        let pool = crate::persistence::test_pool().await;
         let draft = || Update {
             revision: 0,
             book: json!({"gross":916,"sleeves":[]}),
         };
-        save(&pool, "a", &draft()).await.unwrap();
+        save(&pool, "A", &draft()).await.unwrap();
         save(&pool, "b", &draft()).await.unwrap();
         assert_eq!(save(&pool, "a", &draft()).await, Err(StatusCode::CONFLICT));
     }

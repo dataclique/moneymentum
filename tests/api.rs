@@ -8,12 +8,13 @@
     clippy::manual_assert
 )]
 
+mod common;
 use moneymentum::{Config, app};
 use reqwest::StatusCode;
-use rust_decimal::Decimal;
+
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::fs::read_to_string;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -132,6 +133,17 @@ impl TestApp {
     }
 }
 
+// Reuse the same schema when a test restarts the server.
+async fn test_database(dir: &std::path::Path) -> String {
+    let path = dir.join("test-database");
+    if path.exists() {
+        return std::fs::read_to_string(path).unwrap();
+    }
+    let url = common::test_url().await;
+    std::fs::write(path, &url).unwrap();
+    url
+}
+
 async fn spawn_test_app(mock_server: &MockServer, data_dir: &TempDir) -> TestApp {
     spawn_test_app_with_retries(mock_server, data_dir, 2).await
 }
@@ -150,12 +162,12 @@ async fn spawn_test_app_with_networks(
     data_dir: &TempDir,
     max_retries: usize,
 ) -> TestApp {
-    let database_path = data_dir.path().join("moneymentum-test.db");
+    let database_url = test_database(data_dir.path()).await;
     let toml_str = format!(
         r#"
         port = 0
         data_dir = "{}"
-        database_url = "sqlite://{}?mode=rwc"
+        database_url = "{}"
         hyperliquid_base_url = "{}"
         hyperliquid_testnet_base_url = "{}"
         log_level = "debug"
@@ -163,7 +175,7 @@ async fn spawn_test_app_with_networks(
         max_retries = {max_retries}
         "#,
         data_dir.path().display(),
-        database_path.display(),
+        database_url,
         mainnet_server.uri(),
         testnet_server.uri()
     );
@@ -198,18 +210,21 @@ async fn poll_for_status(app: &TestApp, status: &str, max_polls: usize, interval
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ingestion_status_is_idle_on_fresh_start() {
+async fn fresh_start_recovers_missing_archives() {
     let mock_server = MockServer::start().await;
-    mount_meta_mock(&mock_server).await;
-
+    mount_successful_ingestion_mocks(&mock_server).await;
     let data_dir = TempDir::new().unwrap();
     let app = spawn_test_app(&mock_server, &data_dir).await;
-
-    let response = app.get("/ingestion/status").await;
-    assert!(response.status().is_success());
-
-    let body = response.text().await.unwrap();
-    assert_eq!(body, "null");
+    assert!(poll_for_status(&app, "Completed", 60, 200).await);
+    let candles = data_dir.path().join("ohlcv_1h.csv");
+    for _ in 0..60 {
+        if app.get("/candles/1h").await.status().is_success() {
+            assert!(!candles.exists());
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("hourly candle projection was not populated");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -218,12 +233,12 @@ async fn local_ingest_writes_candles() {
     mount_successful_ingestion_mocks(&mock_server).await;
 
     let data_dir = TempDir::new().unwrap();
-    let database_path = data_dir.path().join("moneymentum-test.db");
+    let database_url = test_database(data_dir.path()).await;
     let toml_str = format!(
         r#"
         port = 0
         data_dir = '{}'
-        database_url = 'sqlite://{}?mode=rwc'
+        database_url = '{}'
         hyperliquid_base_url = "{}"
         hyperliquid_testnet_base_url = "{}"
         log_level = "debug"
@@ -231,61 +246,38 @@ async fn local_ingest_writes_candles() {
         max_retries = 2
         "#,
         data_dir.path().display(),
-        database_path.display(),
+        database_url,
         mock_server.uri(),
         mock_server.uri()
     );
     let config: Config = toml::from_str(&toml_str).unwrap();
     moneymentum::run_local_ingest(config).await.unwrap();
 
-    let candles_csv = read_to_string(data_dir.path().join("ohlcv_1h.csv"))
-        .expect("local ingest should write the 1h candle csv");
-    let mut candle_lines = candles_csv.lines().filter(|line| !line.is_empty());
-    let candle_header = candle_lines
-        .next()
-        .expect("candle csv should include a header");
-    for column in [
-        "timestamp",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "symbol",
-        "ticker",
-    ] {
-        assert!(
-            candle_header.split(',').any(|name| name == column),
-            "candle csv missing column {column}: {candle_header}"
-        );
-    }
-    let candle_row = candle_lines
-        .next()
-        .expect("candle csv should include at least one data row");
-    assert!(
-        candle_row.contains("BTC") && candle_row.contains("42000"),
-        "candle row should carry BTC open from the mock: {candle_row}"
-    );
+    assert!(!data_dir.path().join("ohlcv_1h.csv").exists());
+    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE aggregate_type='HyperliquidCandles' AND aggregate_id='1h'").fetch_one(&pool).await.unwrap();
+    assert!(events > 0);
+    let open: f64 = sqlx::query_scalar(
+        "SELECT open FROM candle_projection WHERE timeframe='1h' AND ticker='BTC'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!((open - 42000.).abs() < f64::EPSILON);
 
-    let funding_csv = read_to_string(data_dir.path().join("funding_rate1h.csv"))
-        .expect("local ingest should write the funding csv");
-    let mut funding_lines = funding_csv.lines().filter(|line| !line.is_empty());
-    let funding_header = funding_lines
-        .next()
-        .expect("funding csv should include a header");
-    for column in ["timestamp", "funding_rate", "symbol"] {
-        assert!(
-            funding_header.split(',').any(|name| name == column),
-            "funding csv missing column {column}: {funding_header}"
-        );
+    assert!(!data_dir.path().join("funding_rate1h.csv").exists());
+    for _ in 0..2 {
+        let rates: Vec<f64> =
+            sqlx::query_scalar("SELECT rate::float8 FROM funding_projection WHERE symbol='BTC'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rates, [0.0001]);
+        sqlx::query("SELECT rebuild_funding_projection()")
+            .execute(&pool)
+            .await
+            .unwrap();
     }
-    let funding_row = funding_lines
-        .next()
-        .expect("funding csv should include at least one data row");
-    assert!(
-        funding_row.contains("BTC") && funding_row.contains("0.0001"),
-        "funding row should carry BTC rate from the mock: {funding_row}"
-    );
 }
 
 async fn assert_active_history_requests(mock_server: &MockServer) {
@@ -362,12 +354,12 @@ async fn builder_history_persists_distinct_same_underlying_contracts() {
     }
 
     let data_dir = TempDir::new().unwrap();
-    let database_path = data_dir.path().join("moneymentum-test.db");
+    let database_url = test_database(data_dir.path()).await;
     let toml_str = format!(
         r#"
         port = 0
         data_dir = '{}'
-        database_url = 'sqlite://{}?mode=rwc'
+        database_url = '{}'
         hyperliquid_base_url = "{}"
         hyperliquid_testnet_base_url = "{}"
         log_level = "debug"
@@ -375,7 +367,7 @@ async fn builder_history_persists_distinct_same_underlying_contracts() {
         max_retries = 2
         "#,
         data_dir.path().display(),
-        database_path.display(),
+        database_url,
         mock_server.uri(),
         mock_server.uri()
     );
@@ -384,41 +376,21 @@ async fn builder_history_persists_distinct_same_underlying_contracts() {
 
     assert_active_history_requests(&mock_server).await;
 
-    for (file, key, metric, expected) in [
-        ("ohlcv_1h.csv", "ticker", "close", ["101", "102"]),
-        (
-            "funding_rate1h.csv",
-            "symbol",
-            "funding_rate",
-            ["0.0002", "0.0003"],
-        ),
-    ] {
-        let csv = read_to_string(data_dir.path().join(file)).unwrap();
-        let header = csv.lines().next().unwrap();
-        let column = |name: &str| header.split(',').position(|field| field == name).unwrap();
-        let symbol_column = column(key);
-        let metric_column = column(metric);
-
-        for (ticker, expected_value) in ["xyz-NVDA", "io-NVDA"].into_iter().zip(expected) {
-            let observations = csv
-                .lines()
-                .skip(1)
-                .filter(|row| row.split(',').nth(symbol_column) == Some(ticker))
-                .map(|row| {
-                    row.split(',')
-                        .nth(metric_column)
-                        .unwrap()
-                        .parse::<Decimal>()
-                        .unwrap()
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                observations,
-                [expected_value.parse::<Decimal>().unwrap()],
-                "{file}: {csv}"
-            );
-        }
-    }
+    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let prices:Vec<(String,f64)>=sqlx::query_as("SELECT ticker,close FROM candle_projection WHERE timeframe='1h' AND ticker IN ('xyz-NVDA','io-NVDA') ORDER BY ticker").fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        prices,
+        [("io-NVDA".to_owned(), 102.), ("xyz-NVDA".to_owned(), 101.)]
+    );
+    let rates:Vec<(String,f64)>=sqlx::query_as("SELECT symbol,rate::float8 FROM funding_projection WHERE symbol IN ('xyz-NVDA','io-NVDA') ORDER BY symbol").fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        rates,
+        [
+            ("io-NVDA".to_owned(), 0.0003),
+            ("xyz-NVDA".to_owned(), 0.0002)
+        ]
+    );
+    assert!(!data_dir.path().join("funding_rate1h.csv").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

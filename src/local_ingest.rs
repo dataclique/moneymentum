@@ -5,10 +5,11 @@
 //! exits. Intended for local operator use from a terminal when the main server
 //! is not running.
 
-use event_sorcery::{Projection, Store, StoreBuilder};
-use sqlx::SqlitePool;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
-use std::str::FromStr;
+use crate::persistence::{Projection, Store};
+use event_sorcery::{JobRuntime, StoreBuilder};
+use postgr_es::PostgresBackend;
+use sqlx::PgPool;
+
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -91,34 +92,28 @@ async fn bootstrap_local_ingest(config: &Config) -> Result<LocalIngestRuntime, L
     // slots would allow duplicate writers.
     let owner_lease = IngestionOwnerLease::try_acquire(&config.database_url).await?;
 
-    let database_options = SqliteConnectOptions::from_str(&config.database_url)
-        .map_err(local_ingest_err)?
-        .journal_mode(SqliteJournalMode::Wal)
-        .busy_timeout(Duration::from_secs(5));
-    let pool = SqlitePool::connect_with(database_options)
+    let pool = PgPool::connect(&config.database_url)
         .await
         .map_err(local_ingest_err)?;
-    debug!("database connected");
+    crate::persistence::migrate(&pool)
+        .await
+        .map_err(local_ingest_err)?;
+    let runtime = JobRuntime::build(PostgresBackend { pool: pool.clone() })
+        .await
+        .map_err(local_ingest_err)?;
 
-    let mut migrations = sqlx::migrate!("./migrations");
-    migrations
-        .set_ignore_missing(true)
-        .run(&pool)
-        .await
-        .map_err(local_ingest_err)?;
-    debug!(count = migrations.iter().count(), "migrations applied");
-
-    let (ingestion_store, ingestion_projection) = StoreBuilder::<IngestionRun>::new(pool.clone())
-        .build()
-        .await
-        .map_err(local_ingest_err)?;
+    let (ingestion_store, ingestion_projection) =
+        StoreBuilder::<IngestionRun, _>::with_backend(PostgresBackend { pool: pool.clone() })
+            .build()
+            .await
+            .map_err(local_ingest_err)?;
     let (market_catalog, market_catalog_projection) =
-        StoreBuilder::<MarketCatalog>::new(pool.clone())
+        StoreBuilder::<MarketCatalog, _>::with_backend(PostgresBackend { pool: pool.clone() })
             .build()
             .await
             .map_err(local_ingest_err)?;
     let (_market_enablement, market_enablement_projection) =
-        StoreBuilder::<MarketEnablement>::new(pool)
+        StoreBuilder::<MarketEnablement, _>::with_backend(PostgresBackend { pool: pool.clone() })
             .build()
             .await
             .map_err(local_ingest_err)?;
@@ -128,32 +123,30 @@ async fn bootstrap_local_ingest(config: &Config) -> Result<LocalIngestRuntime, L
         .await
         .map_err(local_ingest_err)?;
 
-    let apalis_options = apalis_sqlite::SqliteConnectOptions::from_str(&config.database_url)
-        .map_err(local_ingest_err)?
-        .busy_timeout(Duration::from_secs(5));
-    let apalis_pool = apalis_sqlite::SqlitePool::connect_with(apalis_options)
-        .await
-        .map_err(local_ingest_err)?;
-    debug!("apalis storage pool connected");
-
     let hyperliquid_clients = HyperliquidClients::from_config(
         config.hyperliquid_base_url.as_ref(),
         config.hyperliquid_testnet_base_url.as_ref(),
+        config.max_concurrent_requests,
         config.max_retries,
     )
     .await
     .map_err(local_ingest_err)?;
     let services = IngestionServices {
+        candles: crate::candle::CandleStore::new(pool.clone())
+            .await
+            .map_err(local_ingest_err)?,
         history_mode: HistoryMode::Backfill,
         hyperliquid: Arc::clone(&hyperliquid_clients.mainnet),
-        data_dir: config.data_dir.clone(),
+        funding: crate::funding::FundingStore::new(pool.clone())
+            .await
+            .map_err(local_ingest_err)?,
         max_concurrent_requests: config.max_concurrent_requests,
         market_catalog: Arc::clone(&market_catalog),
         market_catalog_projection: Arc::clone(&market_catalog_projection),
         market_enablement_projection: Arc::clone(&market_enablement_projection),
     };
     let worker = spawn_ingestion_worker(
-        apalis_pool,
+        runtime,
         Arc::new(IngestionJobContext {
             run_store: Arc::clone(&ingestion_store),
             run_projection: Arc::clone(&ingestion_projection),
@@ -345,17 +338,11 @@ mod tests {
     use crate::timeframe::Timeframe;
 
     async fn test_runtime() -> LocalIngestRuntime {
-        let data_dir = tempfile::TempDir::new().unwrap();
-        let database_url = format!(
-            "sqlite://{}?mode=rwc",
-            data_dir.path().join("lease.db").display()
-        );
+        let database_url = crate::persistence::test_url().await;
         let owner_lease = IngestionOwnerLease::try_acquire(&database_url)
             .await
             .unwrap();
         let (ingestion_store, ingestion_projection, _pool) = ingestion_store().await;
-        // Keep the tempdir alive for the lease sidecar path for the test body.
-        std::mem::forget(data_dir);
 
         LocalIngestRuntime {
             owner_lease,
@@ -464,11 +451,7 @@ mod tests {
     #[traced_test]
     #[tokio::test]
     async fn wait_reports_worker_exit_while_runs_are_pending() {
-        let data_dir = tempfile::TempDir::new().unwrap();
-        let database_url = format!(
-            "sqlite://{}?mode=rwc",
-            data_dir.path().join("lease.db").display()
-        );
+        let database_url = crate::persistence::test_url().await;
         let owner_lease = IngestionOwnerLease::try_acquire(&database_url)
             .await
             .unwrap();
@@ -487,7 +470,6 @@ mod tests {
             ingestion_projection,
             worker: tokio::spawn(async {}),
         };
-        std::mem::forget(data_dir);
 
         let error = wait_for_local_ingest_completion(
             &mut runtime,

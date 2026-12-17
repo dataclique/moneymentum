@@ -369,3 +369,231 @@ it("restores the session automatically after a backend restart", async () => {
     vi.unstubAllGlobals()
   }
 })
+
+it("reconciles remote changes on session restore and uses the server revision", async () => {
+  localStorage.clear()
+  sessionStorage.clear()
+  const wallet = "restore-wallet"
+  const draftKey = "moneymentum.sleeves.v2." + wallet
+  const sessionKey = "moneymentum.session." + wallet
+  const localBook = {
+    gross: 100,
+    sleeves: [
+      {
+        name: "Local",
+        allocation: 100,
+        benchmark: "BTC",
+        legs: [],
+        adds: [],
+        anchor: 0,
+      },
+    ],
+  }
+  const remoteBook = {
+    gross: 200,
+    sleeves: [
+      {
+        name: "Remote",
+        allocation: 100,
+        benchmark: "BTC",
+        legs: [],
+        adds: [],
+        anchor: 0,
+      },
+    ],
+  }
+  localStorage.setItem(draftKey, JSON.stringify(localBook))
+  sessionStorage.setItem(
+    sessionKey,
+    JSON.stringify({ wallet, token: "fixture", revision: 1 }),
+  )
+  const request = vi.fn(async (_url: string, init?: { body?: string }) => {
+    const body = JSON.parse(init?.body ?? "null") as {
+      revision?: number
+      book?: unknown
+    } | null
+    if (body?.revision !== undefined) {
+      return Response.json({
+        wallet,
+        revision: body.revision + 1,
+        book: body.book ?? null,
+      })
+    }
+    return Response.json({ wallet, revision: 5, book: remoteBook })
+  })
+  vi.stubGlobal("fetch", request)
+  try {
+    render(() => <SleevePanel wallet={wallet} />)
+    expect(await screen.findByRole("dialog")).toHaveTextContent(
+      "Load your saved portfolio and replace this browser draft?",
+    )
+    fireEvent.click(screen.getByRole("button", { name: "Replace draft" }))
+    expect(await screen.findByLabelText("Sleeve name")).toHaveValue("Remote")
+    fireEvent.click(screen.getByText("Save"))
+    await vi.waitFor(() => {
+      expect(request).toHaveBeenCalledTimes(2)
+    })
+    const saveBody = JSON.parse(
+      (request.mock.calls[1][1] as { body: string }).body,
+    ) as { revision: number }
+    expect(saveBody.revision).toBe(5)
+  } finally {
+    sessionStorage.removeItem(sessionKey)
+    vi.unstubAllGlobals()
+  }
+})
+
+it("prompts before replacing an explicitly saved empty sleeve list", async () => {
+  localStorage.clear()
+  sessionStorage.clear()
+  const wallet = "empty-draft-wallet"
+  const draftKey = "moneymentum.sleeves.v2." + wallet
+  const sessionKey = "moneymentum.session." + wallet
+  localStorage.setItem(draftKey, JSON.stringify({ gross: 0, sleeves: [] }))
+  sessionStorage.setItem(
+    sessionKey,
+    JSON.stringify({ wallet, token: "fixture" }),
+  )
+  const remoteBook = {
+    gross: 100,
+    sleeves: [
+      {
+        name: "Deleted Sleeve",
+        allocation: 100,
+        benchmark: "BTC",
+        legs: [],
+        adds: [],
+        anchor: 0,
+      },
+    ],
+  }
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ wallet, revision: 3, book: remoteBook })),
+  )
+  try {
+    render(() => <SleevePanel wallet={wallet} />)
+    expect(await screen.findByRole("dialog")).toHaveTextContent(
+      "Load your saved portfolio and replace this browser draft?",
+    )
+    fireEvent.click(screen.getByText("Cancel"))
+    expect(screen.queryByLabelText("Sleeve name")).toBeNull()
+  } finally {
+    sessionStorage.removeItem(sessionKey)
+    vi.unstubAllGlobals()
+  }
+})
+
+it("keeps revision unset when saving a remote book to localStorage fails", async () => {
+  localStorage.clear()
+  sessionStorage.clear()
+  const wallet = "quota-wallet"
+  const sessionKey = "moneymentum.session." + wallet
+  sessionStorage.setItem(
+    sessionKey,
+    JSON.stringify({ wallet, token: "fixture" }),
+  )
+  const remoteBook = {
+    gross: 100,
+    sleeves: [
+      {
+        name: "Remote",
+        allocation: 100,
+        benchmark: "BTC",
+        legs: [],
+        adds: [],
+        anchor: 0,
+      },
+    ],
+  }
+  const request = vi.fn(async () =>
+    Response.json({ wallet, revision: 4, book: remoteBook }),
+  )
+  vi.stubGlobal("fetch", request)
+  const setItem = vi
+    .spyOn(localStorage, "setItem")
+    .mockImplementation(() => {
+      throw Error("QuotaExceededError")
+    })
+  try {
+    render(() => <SleevePanel wallet={wallet} />)
+    expect(
+      await screen.findByText(
+        "Draft not saved. Check numbers and browser storage.",
+      ),
+    ).toBeVisible()
+    fireEvent.click(screen.getByText("Save"))
+    expect(
+      await screen.findByText("Sign in to load your latest revision."),
+    ).toBeVisible()
+    expect(request).toHaveBeenCalledTimes(1)
+  } finally {
+    setItem.mockRestore()
+    sessionStorage.removeItem(sessionKey)
+    vi.unstubAllGlobals()
+  }
+})
+
+it("optimizes two-factor sleeves with more than two legs into whole percentages", async () => {
+  localStorage.clear()
+  sessionStorage.clear()
+  const legs = [
+    { ticker: "ETH", weight: 50, market: null, rates: null },
+    { ticker: "BTC", weight: -30, market: null, rates: null },
+    { ticker: "para:2Y", weight: -20, market: null, rates: null },
+  ]
+  localStorage.setItem(
+    "moneymentum.sleeves.v2.guest",
+    JSON.stringify({
+      gross: 1000,
+      sleeves: [
+        {
+          name: "ThreeLeg",
+          allocation: 100,
+          benchmark: "BTC",
+          legs,
+          adds: [],
+          anchor: 0,
+        },
+      ],
+    }),
+  )
+  const end = Math.floor(Date.now() / 86400000) - 1
+  const series = [
+    [100, 102, 101, 104, 103, 106],
+    [200, 202, 200, 204, 203, 207],
+    [4.0, 4.05, 4.02, 4.1, 4.08, 4.15],
+  ]
+  const lines = series.flatMap((prices, j) =>
+    prices.map((close, i) =>
+      JSON.stringify({
+        ticker: legs[j].ticker.replace(":", "-"),
+        close,
+        timestamp: new Date((end - 5 + i) * 86400000).toISOString(),
+      }),
+    ),
+  )
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) =>
+      url.includes("/funding")
+        ? Response.json(
+            legs.flatMap(l => [0, 1, 2, 3, 4].map(i => [l.ticker, end - i, 0])),
+          )
+        : new Response(lines.join("\n")),
+    ),
+  )
+  try {
+    render(() => <SleevePanel />)
+    await screen.findAllByText("1.0000")
+    fireEvent.click(screen.getByText("Optimize"))
+    fireEvent.click(await screen.findByText("Apply"))
+    const weights = screen
+      .getAllByLabelText("Weight %")
+      .map(el => Number((el as HTMLInputElement).value))
+    expect(weights.every(w => Number.isInteger(w))).toBe(true)
+    expect(weights.reduce((a, b) => a + b, 0)).toBe(100)
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})

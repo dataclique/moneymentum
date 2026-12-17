@@ -126,6 +126,19 @@ export const snapshot = (s: Sleeve, catalog: Catalog) => ({
   name: s.name,
   legs: whole(s, catalog),
 })
+const parseDecimal = (raw: string): readonly [bigint, bigint] => {
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(
+    raw.trim(),
+  )
+  if (!match) throw Error("Invalid decimal value: " + raw)
+  const [, sign, whole, frac = "", expStr = "0"] = match
+  const digits = BigInt((sign === "-" ? "-" : "") + whole + frac)
+  const exp = Number(expStr) - frac.length
+  return exp >= 0
+    ? [digits * 10n ** BigInt(exp), 1n]
+    : [digits, 10n ** BigInt(-exp)]
+}
+const ceilDiv = (num: bigint, den: bigint): bigint => (num + den - 1n) / den
 export const minimums = (
   s: Sleeve,
   catalog: Catalog,
@@ -135,7 +148,8 @@ export const minimums = (
     const item = catalog.find(
       i => i.base === l.ticker && i.tradeability.status === "tradable",
     )
-    const price = Number(mids[l.ticker])
+    const rawPrice = mids[l.ticker]
+    const price = Number(rawPrice)
     if (!item || !Number.isFinite(price) || price <= 0) {
       throw Error("Missing tradable contract or mid for " + l.ticker)
     }
@@ -144,8 +158,18 @@ export const minimums = (
     if (min === null || !(step > 0) || minBuffer < 0) {
       throw Error("Missing size rules for " + l.ticker)
     }
-    const required = Math.max(10, min) / (l.weight < 0 ? 0.99 : 1)
-    return Math.ceil((Math.ceil(required / step) * step + minBuffer) * 100)
+    const [pNum, pDen] = parseDecimal(rawPrice)
+    const [qNum, qDen] = parseDecimal(String(item.precision.quantity.step))
+    const sNum = pNum * qNum
+    const sDen = pDen * qDen
+    const [mNum, mDen] = parseDecimal(String(Math.max(10, min)))
+    const reqNum = l.weight < 0 ? mNum * 100n : mNum
+    const reqDen = l.weight < 0 ? mDen * 99n : mDen
+    const lots = ceilDiv(reqNum * sDen, reqDen * sNum)
+    const [bNum, bDen] = parseDecimal(String(minBuffer))
+    return Number(
+      ceilDiv((lots * sNum * bDen + bNum * sDen) * 100n, sDen * bDen),
+    )
   })
 export const quotes = async (s: Sleeve) => {
   const dexes = [

@@ -101,6 +101,14 @@ export const SleevePanel = (props: {
       return empty
     }
   }
+  const readHasLocalDraft = () => {
+    try {
+      return localStorage.getItem(key) !== null
+    } catch {
+      return false
+    }
+  }
+  const [hasLocalDraft, setHasLocalDraft] = createSignal(readHasLocalDraft())
   const { ask, Confirmation } = createConfirmation()
   const [deleted, remember] = createSignal<{ sleeve: Sleeve; index: number }>()
   const [draft, setDraft] = createSignal(load())
@@ -108,6 +116,7 @@ export const SleevePanel = (props: {
   const save = (next: Book) => {
     try {
       localStorage.setItem(key, JSON.stringify(S.decodeUnknownSync(book)(next)))
+      setHasLocalDraft(true)
       propose(undefined)
       remember(undefined)
       setDraft(next)
@@ -293,47 +302,39 @@ export const SleevePanel = (props: {
   }
   const [restoring, setRestoring] = createSignal(false)
   let disposed = false
+  const isDisposed = () => disposed
   onCleanup(() => {
     disposed = true
   })
-  const login = async (
-    session: Session,
-    mode: "manual" | "restore" = "manual",
-  ) => {
+  const login = async (session: Session) => {
     if (session.wallet.toLowerCase() !== wallet) {
       throw Error("Reconnect the portfolio wallet and sign in again.")
     }
     choose("")
     setAccess("")
     setRevision(undefined)
-    const before = draft()
     const remote = await sync(session)
-    if (disposed) return
-    if (mode === "restore" && (draft().sleeves.length || draft() !== before)) {
-      const saved = JSON.parse(sessionStorage.getItem(sessionKey) ?? "{}") as {
-        revision?: number
-      }
-      setRevision(saved.revision)
-      setUser(session)
-      return
-    }
-    setRevision(remote.revision)
+    if (isDisposed()) return
     setUser(session)
     if (
       remote.book &&
       JSON.stringify(remote.book) !== JSON.stringify(draft())
     ) {
-      if (
-        !draft().sleeves.length ||
+      const replace =
+        !hasLocalDraft() ||
         (await ask("Load your saved portfolio and replace this browser draft?"))
-      ) {
-        save(remote.book)
-        select(0)
+      if (isDisposed()) return
+      if (replace) {
+        if (save(remote.book)) {
+          setRevision(remote.revision)
+          select(0)
+        }
       } else {
-        setRevision(undefined)
         notify("Export your local draft before loading the remote version.")
       }
+      return
     }
+    setRevision(remote.revision)
   }
   createEffect(() => {
     const session = user()
@@ -370,7 +371,7 @@ export const SleevePanel = (props: {
         const restoreSession = async (delay: number): Promise<void> => {
           try {
             const session = S.decodeUnknownSync(S.parseJson(sessionSchema))(raw)
-            await login(session, "restore")
+            await login(session)
           } catch (error) {
             if (disposed) return
             if (
@@ -618,19 +619,6 @@ export const SleevePanel = (props: {
     const daily = data.error ? undefined : data()
     if (mode === "optimize" && !s.sample) {
       throw Error(fit()?.message ?? "Waiting for daily returns.")
-    }
-    if (
-      mode === "optimize" &&
-      s.legs.some(l => l.ticker === s.benchmark) &&
-      s.legs.some(l => l.ticker === "para:2Y") &&
-      s.legs.length > 2
-    ) {
-      const minima =
-        user() && total() ? (await inspect(s)).minima : s.legs.map(() => 1000)
-      const target = optimize(s, total(), "fractional", minima)
-      propose({ ...target, anchor: 0 })
-      describe([])
-      return
     }
     if (mode === "optimize" && (!user() || !total())) {
       const result = total()
